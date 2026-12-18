@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
+import torch
 import torch.nn as nn
 
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -11,6 +15,19 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
+
+    def __init__(self, vllm_config, device, req_states=None):
+        super().__init__(vllm_config, device)
+        self.suffix_speculator = None
+        if os.environ.get("VLLM_MTP_SUFFIX_HYBRID") == "1":
+            assert req_states is not None
+            assert not getattr(self, "use_draft_logits", False)
+            self.suffix_speculator = SuffixSpeculator(
+                vllm_config, device, req_states
+            )
+            self.suffix_match_threshold = int(
+                os.environ.get("VLLM_MTP_SUFFIX_MIN_MATCH", "4")
+            )
 
     def load_draft_model(
         self,
@@ -61,3 +78,97 @@ class MTPSpeculator(TargetDependentARSpeculator):
     def on_multi_step_decode_end(self, num_reqs: int) -> None:
         if self.share_mtp_topk_indices:
             self.model.model.set_skip_topk(False)
+
+    def on_requests_finished(self, finished_req_ids):
+        super().on_requests_finished(finished_req_ids)
+        if self.suffix_speculator is not None:
+            self.suffix_speculator.on_requests_finished(finished_req_ids)
+
+    def add_request(self, req_index, new_req_data):
+        super().add_request(req_index, new_req_data)
+        if self.suffix_speculator is not None:
+            self.suffix_speculator.add_request(req_index, new_req_data)
+
+    def reset_state(self):
+        super().reset_state()
+        if self.suffix_speculator is not None:
+            self.suffix_speculator.reset_state()
+
+    @torch.inference_mode()
+    def propose(
+        self,
+        input_batch,
+        attn_metadata,
+        slot_mappings,
+        last_hidden_states,
+        aux_hidden_states,
+        num_sampled,
+        num_rejected,
+        last_sampled,
+        next_prefill_tokens,
+        temperature,
+        seeds,
+        dp_sync_state=None,
+        dummy_run=False,
+        skip_attn_for_dummy_run=False,
+        mm_inputs=None,
+        is_profile=False,
+        num_speculative_tokens=None,
+    ):
+        suffix = self.suffix_speculator
+        if suffix is not None and not dummy_run and not is_profile:
+            suffix.propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync_state,
+                dummy_run,
+                skip_attn_for_dummy_run,
+                mm_inputs,
+                is_profile,
+                num_speculative_tokens,
+            )
+        draft_tokens = super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state,
+            dummy_run,
+            skip_attn_for_dummy_run,
+            mm_inputs,
+            is_profile,
+            num_speculative_tokens,
+        )
+        if suffix is not None and not dummy_run and not is_profile:
+            num_reqs = input_batch.num_reqs
+            n = (
+                num_speculative_tokens
+                if num_speculative_tokens is not None
+                else self.num_speculative_steps
+            )
+            if n > 0:
+                use_suffix = (
+                    suffix.match_lens[:num_reqs] >= self.suffix_match_threshold
+                )
+                draft_tokens[:num_reqs, :n] = torch.where(
+                    use_suffix.unsqueeze(1),
+                    suffix.drafts[:num_reqs, :n],
+                    draft_tokens[:num_reqs, :n],
+                )
+        return draft_tokens

@@ -271,6 +271,7 @@ def _suffix_finalize_kernel(
     stats_ptr,  # *int64  [2 * _NUM_LEN_BUCKETS, K, 2]  (accepted, observed)
     last_bucket_ptr,  # *int32  [max_num_reqs]  (output)
     last_valid_ptr,  # *int32  [max_num_reqs]  (output)
+    match_len_ptr,  # *int32  [max_num_reqs]  (output)
     conf_ptr,  # *fp32  [B, K]  (output)
     HAS_CORPUS: tl.constexpr,
     ADAPTIVE: tl.constexpr,
@@ -330,6 +331,7 @@ def _suffix_finalize_kernel(
         match_len = l_len
         source = tl.zeros((), tl.int64)
 
+    tl.store(match_len_ptr + b, tl.where(num_sampled > 0, match_len, 0).to(tl.int32))
     draft_ok = draft_ok & (num_sampled > 0)
     num_valid = tl.sum(draft_ok.to(tl.int32), axis=0)
     # Invalid slots fall back to the last sampled token; they are verified as
@@ -576,6 +578,10 @@ class SuffixSpeculator(BaseSpeculator):
         self.num_valid = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
+        # Longest suffix match length per batch row (hybrid MTP+suffix).
+        self.match_lens = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
 
         # Adaptive verification (optional): per-slot confidences from
         # acceptance statistics learned online.
@@ -761,6 +767,7 @@ class SuffixSpeculator(BaseSpeculator):
             self.accept_stats,
             self.last_bucket,
             self.last_valid,
+            self.match_lens,
             self.draft_token_confidence_probs,
             HAS_CORPUS=self.has_corpus,
             ADAPTIVE=self.enable_adaptive_verification,
