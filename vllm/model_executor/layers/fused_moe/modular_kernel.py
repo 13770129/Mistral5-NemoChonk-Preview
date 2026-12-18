@@ -7,6 +7,7 @@ from enum import Enum
 from math import prod
 from typing import TYPE_CHECKING, Any, final
 
+import os
 import torch
 
 import vllm.envs as envs
@@ -1375,13 +1376,14 @@ class FusedMoEKernelModularImpl:
         # Idle collective ranks still need the workspace manager initialized.
         max_shape_size = max(1, prod(workspace13_shape), prod(fused_out_shape))
 
-        if current_platform.is_cpu():
-            # Every CPU FusedMoEExpertsModular kernel reports zero-sized
-            # workspace13/workspace2 (it manages its own scratch space
-            # internally) and just needs the output buffer, so skip the
-            # workspace manager entirely here -- it's the one part of this
-            # call graph Dynamo can't trace (ContextVar-based lane lookup),
-            # and CPU never actually needs its cross-chunk memory reuse.
+        use_private_humming_ws = (
+            os.getenv("VLLM_MISTRAL_ROUTED_MOE_OVERLAP", "0") == "1"
+            and type(self.fused_experts).__name__ == "HummingIndexedExperts"
+        )
+        if current_platform.is_cpu() or use_private_humming_ws:
+            # Skip WorkspaceManager on CPU or when HummingIndexedExperts runs
+            # concurrently on a CUDA side stream (so it cannot race with the
+            # attention mixer's WorkspaceManager buffers).
             common_workspace = torch.empty(
                 (max_shape_size,), dtype=workspace_dtype, device=device
             )
@@ -1389,8 +1391,15 @@ class FusedMoEKernelModularImpl:
                 workspace2_shape, dtype=workspace_dtype, device=device
             )
             workspace13 = _resize_cache(common_workspace, workspace13_shape)
-            fused_out = _resize_cache(common_workspace, fused_out_shape)
-            return workspace13, workspace2, fused_out, False
+            if fused_out_alias is None:
+                fused_out = _resize_cache(common_workspace, fused_out_shape)
+            else:
+                assert fused_out_alias.shape == fused_out_shape
+                assert fused_out_alias.dtype == workspace_dtype
+                assert fused_out_alias.device == device
+                assert fused_out_alias.is_contiguous()
+                fused_out = fused_out_alias
+            return workspace13, workspace2, fused_out, fused_out_alias is not None
 
         common_workspace, workspace2 = current_workspace_manager().get_simultaneous(
             ((max_shape_size,), workspace_dtype),

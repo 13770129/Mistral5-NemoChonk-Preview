@@ -262,7 +262,10 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
             quant_config is not None
             and moe_config.moe_backend == "auto"
             and current_platform.is_cuda()
-            and current_platform.is_device_capability(90)
+            and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(80)
+            )
         ):
             moe_config.moe_backend = "humming"
         if (

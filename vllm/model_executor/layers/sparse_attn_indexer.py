@@ -612,6 +612,210 @@ def should_skip_indexer_scoring(
 
 
 @eager_break_during_capture
+def _sparse_attn_indexer_bf16(
+    *,
+    hidden_states: torch.Tensor,
+    kv_cache: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor | None,
+    weights: torch.Tensor,
+    topk_tokens: int,
+    head_dim: int,
+    topk_indices_buffer: torch.Tensor,
+    attn_metadata_narrowed: DeepseekV32IndexerMetadata,
+    skip_k_cache_insert: bool,
+    skip_topk_buffer_clear: bool,
+) -> torch.Tensor:
+    """SM80/BF16 fallback for DSA sparse indexer (no FP8 Triton or DeepGEMM)."""
+    slot_mapping = attn_metadata_narrowed.slot_mapping
+    num_tokens = slot_mapping.shape[0]
+    is_fp8_cache = kv_cache.dtype == torch.uint8
+    row_width = kv_cache.shape[-1]
+    kv_3d = kv_cache.view(-1, kv_cache.shape[1], row_width)
+    block_size = kv_3d.shape[1]
+    kv_flat = kv_3d.view(-1, row_width)
+
+    if not skip_k_cache_insert and not is_fp8_cache and k is not None:
+        k_act = k[:num_tokens].to(kv_flat.dtype)
+        safe_slots = slot_mapping.clamp(min=0)
+        valid_mask = (slot_mapping >= 0).unsqueeze(-1)
+        existing = kv_flat.index_select(0, safe_slots)
+        kv_flat.index_copy_(0, safe_slots, torch.where(valid_mask, k_act, existing))
+
+    if not skip_topk_buffer_clear:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
+
+    prefill_metadata = attn_metadata_narrowed.prefill
+    has_prefill = prefill_metadata is not None and bool(prefill_metadata.chunks)
+    if has_prefill:
+        assert prefill_metadata is not None
+        for chunk in prefill_metadata.chunks:
+            row_start, row_end = chunk.token_start, chunk.token_end
+            if chunk.local_total_seq_lens == 0 or row_end <= row_start:
+                continue
+            q_slice = q[row_start:row_end]
+            w_slice = weights[row_start:row_end]
+            cu_ks = chunk.cu_seqlen_ks
+            cu_ke = chunk.cu_seqlen_ke
+            assert chunk.local_cu_seq_lens is not None
+            local_cu = chunk.local_cu_seq_lens
+            num_seqs = local_cu.shape[0] - 1
+            out_slice = topk_indices_buffer[row_start:row_end, :topk_tokens]
+            if is_fp8_cache:
+                from vllm.models.mistral.mistral_large5.nvidia.bf16_indexer_triton import (
+                    triton_fp8_paged_mqa_logits,
+                )
+                for i in range(num_seqs):
+                    s0 = int(local_cu[i].item())
+                    s1 = int(local_cu[i + 1].item())
+                    slen = s1 - s0
+                    if slen <= 0:
+                        continue
+                    row_mask = cu_ks == s0
+                    row_idxs = torch.nonzero(row_mask, as_tuple=False).squeeze(-1)
+                    if row_idxs.numel() == 0:
+                        continue
+                    bt_i = chunk.block_table[i : i + 1]
+                    k_eff = min(topk_tokens, slen)
+                    for r0 in range(0, row_idxs.numel(), 128):
+                        sub_idx = row_idxs[r0 : r0 + 128]
+                        q_sub = q_slice[sub_idx].unsqueeze(0)
+                        w_sub = w_slice[sub_idx].unsqueeze(0)
+                        row_lens = (cu_ke[sub_idx] - cu_ks[sub_idx]).to(torch.int32).unsqueeze(0)
+                        logits = triton_fp8_paged_mqa_logits(q_sub, kv_3d, w_sub, bt_i, row_lens, slen)
+                        vals, idx = torch.topk(logits, k_eff, dim=-1)
+                        idx = idx.to(torch.int32)
+                        idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
+                        out_slice[sub_idx, :k_eff] = idx
+            else:
+                k_chunk = kv_flat.new_empty((chunk.local_total_seq_lens, head_dim))
+                for i in range(num_seqs):
+                    s0 = int(local_cu[i].item())
+                    s1 = int(local_cu[i + 1].item())
+                    slen = s1 - s0
+                    if slen <= 0:
+                        continue
+                    n_blk = (slen + block_size - 1) // block_size
+                    k_chunk[s0:s1] = kv_3d[chunk.block_table[i, :n_blk]].reshape(
+                        -1, head_dim
+                    )[:slen]
+                # Process sequence-by-sequence (all rows in seq i share cu_ks == local_cu[i])
+                for i in range(num_seqs):
+                    s0 = int(local_cu[i].item())
+                    s1 = int(local_cu[i + 1].item())
+                    slen = s1 - s0
+                    if slen <= 0:
+                        continue
+                    row_mask = cu_ks == s0
+                    row_idxs = torch.nonzero(row_mask, as_tuple=False).squeeze(-1)
+                    if row_idxs.numel() == 0:
+                        continue
+                    from vllm.models.mistral.mistral_large5.nvidia.bf16_indexer_triton import (
+                        triton_bf16_prefill_mqa_logits,
+                    )
+                    k_seq = k_chunk[s0:s1]  # (L, D) bf16
+                    k_eff = min(topk_tokens, slen)
+                    for r0 in range(0, row_idxs.numel(), 128):
+                        sub_idx = row_idxs[r0 : r0 + 128]
+                        q_sub = q_slice[sub_idx]
+                        w_sub = w_slice[sub_idx]
+                        row_lens = (cu_ke[sub_idx] - cu_ks[sub_idx]).to(torch.int32)
+                        logits = triton_bf16_prefill_mqa_logits(q_sub, k_seq, w_sub, row_lens)
+                        vals, idx = torch.topk(logits, k_eff, dim=-1)
+                        idx = idx.to(torch.int32)
+                        idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
+                        out_slice[sub_idx, :k_eff] = idx
+
+    if attn_metadata_narrowed.num_decodes > 0:
+        decode_metadata = attn_metadata_narrowed.decode
+        assert decode_metadata is not None
+        num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+        decode_lens = decode_metadata.decode_lens
+        batch_size = decode_lens.shape[0]
+        seq_lens = decode_metadata.seq_lens[:batch_size]
+        block_table = decode_metadata.block_table[:batch_size]
+        max_ctx = block_table.shape[1] * block_size
+        if max_ctx > 0 and num_decode_tokens > 0:
+            max_active = min(max_ctx, attn_metadata_narrowed.max_seq_len)
+            if max_active > 0:
+                n_active_blocks = (max_active + block_size - 1) // block_size
+                pos = torch.arange(max_active, device=q.device)
+                k_eff = min(topk_tokens, max_active)
+                needs_padded = decode_metadata.requires_padding or (
+                    num_decode_tokens % batch_size != 0
+                )
+                if not needs_padded:
+                    from vllm.models.mistral.mistral_large5.nvidia.bf16_indexer_triton import (
+                        triton_bf16_indexer_decode_topk,
+                        triton_fp8_indexer_decode_topk,
+                    )
+                    next_n = num_decode_tokens // batch_size
+                    q_dec = q[:num_decode_tokens].reshape(
+                        batch_size, next_n, q.shape[1], head_dim
+                    )
+                    w_dec = weights[:num_decode_tokens].reshape(
+                        batch_size, next_n, weights.shape[1]
+                    )
+                    decode_fn = (
+                        triton_fp8_indexer_decode_topk
+                        if is_fp8_cache
+                        else triton_bf16_indexer_decode_topk
+                    )
+                    decode_fn(
+                        q_dec,
+                        kv_3d,
+                        w_dec,
+                        block_table,
+                        seq_lens,
+                        max_active,
+                        topk_indices_buffer,
+                        num_decode_tokens,
+                        topk_tokens,
+                    )
+                else:
+                    tok_off = 0
+                    for b in range(batch_size):
+                        dlen = int(decode_lens[b].item())
+                        if dlen <= 0:
+                            continue
+                        sl_b = seq_lens[b, :dlen] if seq_lens.ndim == 2 else seq_lens[b].view(1)
+                        seq_max = min(max_ctx, int(sl_b.max().item()))
+                        if seq_max <= 0:
+                            tok_off += dlen
+                            continue
+                        q_b = q[tok_off : tok_off + dlen]
+                        w_b = weights[tok_off : tok_off + dlen]
+                        if is_fp8_cache:
+                            from vllm.models.mistral.mistral_large5.nvidia.bf16_indexer_triton import (
+                                triton_fp8_paged_mqa_logits,
+                            )
+                            logits = triton_fp8_paged_mqa_logits(
+                                q_b.unsqueeze(0),
+                                kv_3d,
+                                w_b.unsqueeze(0),
+                                block_table[b : b + 1],
+                                sl_b.unsqueeze(0).to(torch.int32),
+                                seq_max,
+                            )
+                        else:
+                            nb = (seq_max + block_size - 1) // block_size
+                            k_b = kv_3d[block_table[b, :nb]].reshape(-1, head_dim)[:seq_max]
+                            scores = torch.matmul(q_b, k_b.transpose(0, 1)).float()
+                            scores = torch.relu(scores)
+                            logits = (scores * w_b.float().unsqueeze(-1)).sum(dim=1)
+                            p_b = torch.arange(seq_max, device=q.device)
+                            logits = logits.masked_fill(p_b.unsqueeze(0) >= sl_b.unsqueeze(-1), float("-inf"))
+                        ke = min(topk_tokens, seq_max)
+                        vals, idx = torch.topk(logits, ke, dim=-1)
+                        idx = idx.to(torch.int32).masked_fill(
+                            torch.isinf(vals) & (vals < 0), -1
+                        )
+                        topk_indices_buffer[tok_off : tok_off + dlen, :ke] = idx
+                        tok_off += dlen
+
+    return topk_indices_buffer
+
+
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
     k_cache_prefix: LayerNameType,
@@ -778,6 +982,20 @@ def sparse_attn_indexer(
         )
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+    if q_quant.dtype == torch.bfloat16:
+        return _sparse_attn_indexer_bf16(
+            hidden_states=hidden_states,
+            kv_cache=kv_cache,
+            q=q_quant,
+            k=k,
+            weights=weights,
+            topk_tokens=topk_tokens,
+            head_dim=head_dim,
+            topk_indices_buffer=topk_indices_buffer,
+            attn_metadata_narrowed=attn_metadata_narrowed,
+            skip_k_cache_insert=skip_k_cache_insert,
+            skip_topk_buffer_clear=skip_topk_buffer_clear,
+        )
     slot_mapping = attn_metadata_narrowed.slot_mapping
     has_decode = attn_metadata_narrowed.num_decodes > 0
     prefill_metadata = attn_metadata_narrowed.prefill

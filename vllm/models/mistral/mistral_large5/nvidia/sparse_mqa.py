@@ -225,7 +225,7 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10)
+        return capability.major in (8, 9, 10)
 
     @classmethod
     def is_sparse(cls) -> bool:
@@ -328,17 +328,22 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         )
         query_start_loc = common_attn_metadata.query_start_loc_cpu.numpy()
         if num_prefills:
-            # Precise for prefill requests, without a device sync.
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            assert seq_lens_cpu is not None
-            prefills = slice(num_decodes, num_decodes + num_prefills)
-            num_short = num_fp8_prefills(
-                np.diff(query_start_loc[num_decodes : prefills.stop + 1]),
-                seq_lens_cpu[prefills].numpy(),
-                self.rows_per_prefill_query,
-            )
-            num_decodes += num_short
-            num_prefills -= num_short
+            if self.workspace_rows == 0:
+                # No bf16 prefill workspace: run all prefills on FP8.
+                num_decodes += num_prefills
+                num_prefills = 0
+            else:
+                # Precise for prefill requests, without a device sync.
+                seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+                assert seq_lens_cpu is not None
+                prefills = slice(num_decodes, num_decodes + num_prefills)
+                num_short = num_fp8_prefills(
+                    np.diff(query_start_loc[num_decodes : prefills.stop + 1]),
+                    seq_lens_cpu[prefills].numpy(),
+                    self.rows_per_prefill_query,
+                )
+                num_decodes += num_short
+                num_prefills -= num_short
         # Requests [0, num_decodes) now run on the FP8 kernel.
         num_fp8_tokens = int(query_start_loc[num_decodes])
         return replace(
@@ -491,12 +496,16 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             vllm_config = get_current_vllm_config()
             self.prefill_kernel = bf16_kernel
             workspace_rows = _prefill_workspace_rows(vllm_config)
-            self.workspace_spec = (
-                (workspace_rows, 1, 2 * _HEAD_SIZE),
-                torch.bfloat16,
-            )
-            # Reserve it now, so that the memory profile counts it.
-            current_workspace_manager().get_simultaneous(self.workspace_spec)
+            if workspace_rows == 0:
+                # No bf16 prefill workspace: route all prefills to FP8.
+                self.workspace_spec = None
+            else:
+                self.workspace_spec = (
+                    (workspace_rows, 1, 2 * _HEAD_SIZE),
+                    torch.bfloat16,
+                )
+                # Reserve it now, so that the memory profile counts it.
+                current_workspace_manager().get_simultaneous(self.workspace_spec)
             text_config = vllm_config.model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
                 getattr(text_config, "dsa_fp8_kv_cache_scale_floor", 0.0)

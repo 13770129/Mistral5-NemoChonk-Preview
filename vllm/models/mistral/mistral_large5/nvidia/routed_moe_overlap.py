@@ -64,6 +64,9 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import MoERunner
 from vllm.models.mistral.mistral_large5.nvidia.cute_dsl_moe import override_clc
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingIndexedExperts,
+)
 from vllm.models.mistral.mistral_large5.nvidia.flashinfer_cutedsl_mxfp4_moe import (
     FlashInferCuteDSLMxfp4Experts,
 )
@@ -114,7 +117,7 @@ class _OverlapPolicy:
 
 
 CONFIGS_DIR = Path(__file__).with_name("routed_moe_overlap_configs")
-_SUPPORTED_EXPERTS = (FlashInferCuteDSLMxfp4Experts,)
+_SUPPORTED_EXPERTS = (FlashInferCuteDSLMxfp4Experts, HummingIndexedExperts)
 
 
 def _config_device_name() -> str:
@@ -163,6 +166,14 @@ def _policy_for(experts_cls: type | None, moe_config: Any) -> _OverlapPolicy | N
             "with a FlashInfer release that has the swap-AB idle-warp fix."
         )
         return None
+    if experts_cls is HummingIndexedExperts:
+        # Side-prologue CUDA side stream for SM80 Humming (private scratch in
+        # FusedMoEModularKernel; no Hopper/Blackwell CLC or green contexts).
+        return _OverlapPolicy(
+            side_all_reduce_max_tokens=0,
+            green_min_tokens=10**9,
+            clc_min_tokens=10**9,
+        )
     file_name = policy_file_name(
         experts_cls,
         moe_config.num_experts,

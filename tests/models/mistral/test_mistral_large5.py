@@ -674,18 +674,35 @@ def test_ml5_vision_config_builds_pixtral_encoder_args(size: str):
 
 @pytest.mark.parametrize("size", list(ML5_SIZES))
 @pytest.mark.parametrize("fp8_indexer", [True, False])
-def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
+@pytest.mark.parametrize("sm80", [True, False])
+def test_ml5_indexer_prefill_buffer_size(
+    size: str,
+    fp8_indexer: bool,
+    sm80: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vllm.models.mistral.mistral_large5.nvidia import indexer as indexer_mod
     from vllm.models.mistral.mistral_large5.nvidia.indexer import (
         _max_prefill_buffer_size,
         indexer_cache_row,
     )
 
+    # The cache row dtype and the prefill buffer bound are capability-gated;
+    # pin both branches (SM90+ = not sm80, SM80 = sm80).
+    monkeypatch.setattr(
+        indexer_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            has_device_capability=lambda cap: cap <= (9, 0) and not sm80,
+        ),
+    )
     params = ML5_SIZES[size][0](with_vision=False)
     params["dsa"]["fp8_indexer"] = fp8_indexer
     text = adapt_config_dict(params, defaults={})
     head_dim, dtype = indexer_cache_row(text)
     assert (head_dim, dtype) == (
-        (132, torch.uint8) if fp8_indexer else (128, torch.bfloat16)
+        (132, torch.uint8) if fp8_indexer and not sm80 else (128, torch.bfloat16)
     )
 
     def vllm_config(hf_text_config: Any) -> SimpleNamespace:
@@ -696,16 +713,20 @@ def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
             attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
         )
 
-    # ML5 has no MLA latent: DeepSeek-V3.2's sizing, as upstream does.
+    # ML5 has no MLA latent: DeepSeek-V3.2's sizing, as upstream does. On
+    # SM80 the BF16 indexer fallback never touches the FP8 gather workspace
+    # reserved from this bound, so only the whole-longest-request floor is
+    # kept there.
     assert _max_prefill_buffer_size(vllm_config(text), head_dim, dtype) == (
-        65536 * (576 * 2 // 132) * 5
+        65536 if sm80 else 65536 * (576 * 2 // 132) * 5
     )
     # With an MLA latent, the budget is counted in entries of the cache row and
     # always holds at least one full-length request.
     mla = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
     entry_bytes = head_dim * dtype.itemsize
-    expected = 65536 * max(1, (576 * 2 // entry_bytes) * 5)
-    assert _max_prefill_buffer_size(vllm_config(mla), head_dim, dtype) == expected
+    assert _max_prefill_buffer_size(vllm_config(mla), head_dim, dtype) == (
+        65536 if sm80 else 65536 * max(1, (576 * 2 // entry_bytes) * 5)
+    )
     tiny = SimpleNamespace(kv_lora_rank=1, qk_rope_head_dim=1)
     assert _max_prefill_buffer_size(vllm_config(tiny), head_dim, dtype) == 65536
 
@@ -1289,12 +1310,25 @@ def test_ml5_hopper_mxfp4_quant_dispatch(
 
 
 def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):
+    from vllm.models.mistral.mistral_large5.nvidia import indexer as indexer_mod
     from vllm.models.mistral.mistral_large5.nvidia import mtp as mtp_mod
     from vllm.models.mistral.mistral_large5.nvidia.indexer import (
         _max_prefill_buffer_size,
     )
     from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
         _prefill_workspace_rows,
+    )
+
+    # Size the prefill buffer as on an FP8-capable platform; the capability
+    # gating of the bound itself is covered by
+    # test_ml5_indexer_prefill_buffer_size.
+    monkeypatch.setattr(
+        indexer_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            has_device_capability=lambda cap: cap <= (9, 0),
+        ),
     )
 
     draft_hf = SimpleNamespace(

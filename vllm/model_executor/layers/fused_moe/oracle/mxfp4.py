@@ -604,16 +604,18 @@ def _humming_lacks_activation(
     activation_key: QuantKey | None, activation_override_is_set: bool
 ) -> bool:
     """MXFP4 activations need SM100. Hopper's WGMMA kernels need FP32 input
-    scales, so they run only a checkpoint's MXFP8, as block FP8."""
+    scales, so they run only a checkpoint's MXFP8, as block FP8. Ampere and
+    older CUDA devices cannot run either MXFP4 or FP8 activation schemas."""
     if envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
         return False
     if activation_key == kMxfp4Dynamic:
         return not current_platform.has_device_capability(100)
-    return (
-        activation_key == kMxfp8Dynamic
-        and activation_override_is_set
-        and current_platform.is_device_capability_family(90)
-    )
+    if activation_key in (kMxfp8Dynamic, kFp8Dynamic128Sym):
+        return not current_platform.has_device_capability(90) or (
+            activation_override_is_set
+            and current_platform.is_device_capability_family(90)
+        )
+    return False
 
 
 def _resolve_humming_activation_key(
