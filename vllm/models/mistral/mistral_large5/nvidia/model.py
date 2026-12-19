@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, cast
 
 import regex as re
+import os
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
@@ -1251,6 +1252,15 @@ class MistralLarge5ForConditionalGeneration(
                 vllm_config.model_config.hf_text_config.rms_norm_eps
             )
         self._sync_moe_metadata_from_language_model()
+        self._vco_enabled = os.environ.get("VLLM_MISTRAL_VISION_CPU_OFFLOAD") == "1"
+        self._vco = None
+        if self._vco_enabled:
+            from vllm.models.mistral.mistral_large5.nvidia.vision_cpu_offload import (
+                VisionStreamingOffload,
+            )
+            self._vco = VisionStreamingOffload(self)
+            if vllm_config.compilation_config.compile_mm_encoder:
+                vllm_config.compilation_config.compile_mm_encoder = False
 
     def _sync_moe_metadata_from_language_model(self) -> None:
         lm = self.language_model
@@ -1287,4 +1297,23 @@ class MistralLarge5ForConditionalGeneration(
         self._sync_moe_metadata_from_language_model()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return super().load_weights(self._trainer_vision_mapper.apply(weights))
+        loaded = super().load_weights(self._trainer_vision_mapper.apply(weights))
+        if self._vco is not None:
+            self._vco.offload()
+        return loaded
+
+    def embed_multimodal(self, **kwargs: object):
+        if self._vco is not None and self._vco.active:
+            return self._vco.encode(super().embed_multimodal, **kwargs)
+        return super().embed_multimodal(**kwargs)
+
+    def get_encoder_cudagraph_config(self):
+        if self._vco is not None and self._vco.active:
+            from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=self.config.text_config.hidden_size,
+            )
+        return super().get_encoder_cudagraph_config()
