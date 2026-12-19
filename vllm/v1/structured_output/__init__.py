@@ -109,6 +109,14 @@ class StructuredOutputManager:
                     reasoning_parser
                 )
 
+            if (
+                self.reasoner_cls is not None
+                and getattr(self.tokenizer, "is_tekken", False)
+                and getattr(self.tokenizer, "supports_grammar", False)
+            ):
+                # Prime guidance LLTokenizer; cold first-request build ~1.2s.
+                self.tokenizer.llg_tokenizer  # noqa: B018
+
         self.enable_in_reasoning = (
             self.vllm_config.structured_outputs_config.enable_in_reasoning
         )
