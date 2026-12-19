@@ -18,6 +18,24 @@ class MTPSpeculator(TargetDependentARSpeculator):
 
     def __init__(self, vllm_config, device, req_states=None):
         super().__init__(vllm_config, device)
+        # Asymmetric hybrid MTP: MTP drafts for a limited, adaptively chosen
+        # number of steps while the suffix proposer fills the full
+        # num_speculative_steps.
+        self.mtp_min_steps = int(os.environ.get("VLLM_MTP_MIN_STEPS", "3"))
+        self.mtp_max_steps = int(os.environ.get("VLLM_MTP_MAX_STEPS", "0"))
+        if self.mtp_max_steps <= 0:
+            self.mtp_max_steps = self.num_speculative_steps
+        self.mtp_max_steps = min(
+            max(self.mtp_max_steps, 1), self.num_speculative_steps
+        )
+        self.adaptive_mtp = os.environ.get("VLLM_MTP_ADAPTIVE_STEPS") == "1"
+        self._acc_ema = 0.65
+        self._cur_mtp_steps = (
+            min(self.mtp_min_steps, self.mtp_max_steps)
+            if self.adaptive_mtp
+            else self.mtp_max_steps
+        )
+        self._prev_mtp_steps = self._cur_mtp_steps
         self.suffix_speculator = None
         if os.environ.get("VLLM_MTP_SUFFIX_HYBRID") == "1":
             assert req_states is not None
@@ -116,6 +134,45 @@ class MTPSpeculator(TargetDependentARSpeculator):
         num_speculative_tokens=None,
     ):
         suffix = self.suffix_speculator
+        n = (
+            num_speculative_tokens
+            if num_speculative_tokens is not None
+            else self.num_speculative_steps
+        )
+
+        # Adapt the MTP draft depth from a host-side acceptance mirror when
+        # one exists. Never sync the GPU just to read acceptance; without a
+        # host mirror, keep the configured maximum depth.
+        if (
+            self.adaptive_mtp
+            and not dummy_run
+            and not is_profile
+            and self.mtp_max_steps > self.mtp_min_steps
+        ):
+            num_rejected_np = getattr(input_batch, "num_rejected_np", None)
+            num_sampled_np = getattr(input_batch, "num_sampled_np", None)
+            if num_rejected_np is not None and num_sampled_np is not None:
+                num_accepted = (num_sampled_np - 1).clip(min=0).sum()
+                num_rejected = int(num_rejected_np.sum())
+                num_drafted = int(num_accepted) + num_rejected
+                if num_drafted > 0:
+                    self._acc_ema = 0.9 * self._acc_ema + 0.1 * (
+                        int(num_accepted) / num_drafted
+                    )
+                    if self._acc_ema >= 0.75:
+                        self._cur_mtp_steps = min(
+                            self._cur_mtp_steps + 1, self.mtp_max_steps
+                        )
+                    elif self._acc_ema <= 0.55:
+                        self._cur_mtp_steps = max(
+                            self._cur_mtp_steps - 1, self.mtp_min_steps
+                        )
+            else:
+                # No host mirror: keep the maximum depth, no host sync.
+                self._cur_mtp_steps = self.mtp_max_steps
+            self._prev_mtp_steps = self._cur_mtp_steps
+        n_mtp = min(n, self._cur_mtp_steps)
+
         if suffix is not None and not dummy_run and not is_profile:
             suffix.propose(
                 input_batch,
@@ -153,22 +210,31 @@ class MTPSpeculator(TargetDependentARSpeculator):
             skip_attn_for_dummy_run,
             mm_inputs,
             is_profile,
-            num_speculative_tokens,
+            n_mtp,
         )
         if suffix is not None and not dummy_run and not is_profile:
             num_reqs = input_batch.num_reqs
-            n = (
-                num_speculative_tokens
-                if num_speculative_tokens is not None
-                else self.num_speculative_steps
-            )
             if n > 0:
+                # MTP rows carry drafts only up to n_mtp; mark the tail
+                # columns as rejected placeholders so suffix rows keep all n
+                # draft tokens while MTP rows expose n_mtp drafts.
+                if n_mtp < n:
+                    draft_tokens[:num_reqs, n_mtp:n] = -1
                 use_suffix = (
-                    suffix.match_lens[:num_reqs] >= self.suffix_match_threshold
+                    suffix.match_lens[:num_reqs]
+                    >= self.suffix_match_threshold
                 )
                 draft_tokens[:num_reqs, :n] = torch.where(
                     use_suffix.unsqueeze(1),
                     suffix.drafts[:num_reqs, :n],
                     draft_tokens[:num_reqs, :n],
                 )
+                if (
+                    n_mtp < n
+                    and getattr(self, "enable_adaptive_verification", False)
+                    and hasattr(self, "draft_token_confidence_probs")
+                ):
+                    self.draft_token_confidence_probs[:num_reqs, n_mtp:n][
+                        ~use_suffix
+                    ] = 0.0
         return draft_tokens

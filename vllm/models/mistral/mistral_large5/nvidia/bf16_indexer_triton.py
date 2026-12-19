@@ -87,7 +87,12 @@ def _bf16_mqa_logits_kernel(
         mask=offs_h[None, :] < num_heads,
         other=0.0,
     )
-    k = tl.load(k_ptrs, mask=l_mask[:, None], other=0.0)
+    k = tl.load(
+        k_ptrs,
+        mask=l_mask[:, None],
+        other=0.0,
+        eviction_policy="evict_first" if PAGED else "",
+    )
     scores = tl.maximum(tl.dot(k, q), 0.0)
     w = tl.load(w_ptr + row * stride_w_row + offs_h, mask=offs_h < num_heads, other=0.0)
     logits = tl.sum(scores * w[None, :].to(tl.float32), axis=1)
@@ -312,11 +317,21 @@ def _fp8_paged_mqa_logits_kernel(
     block_base = block_ids * stride_k_block
 
     k_ptrs = k_u8_ptr + block_base[:, None] + tok_offs[:, None] * HEAD_DIM + offs_d[None, :]
-    k_u8 = tl.load(k_ptrs, mask=l_mask[:, None], other=0)
+    k_u8 = tl.load(
+        k_ptrs,
+        mask=l_mask[:, None],
+        other=0,
+        eviction_policy="evict_first",
+    )
     k_fp16 = _e4m3fn_u8_to_fp16(k_u8)
 
     scale_idx = (block_base + block_size.to(tl.int64) * HEAD_DIM) // 4 + tok_offs
-    scales = tl.load(k_scale_f32_ptr + scale_idx, mask=l_mask, other=0.0)
+    scales = tl.load(
+        k_scale_f32_ptr + scale_idx,
+        mask=l_mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    )
 
     q = tl.load(
         q_ptr + row * stride_q_row + offs_h[None, :] * HEAD_DIM + offs_d[:, None],
