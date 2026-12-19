@@ -623,11 +623,19 @@ def _sparse_attn_indexer_bf16(
     topk_tokens: int,
     head_dim: int,
     topk_indices_buffer: torch.Tensor,
-    attn_metadata_narrowed: DeepseekV32IndexerMetadata,
+    k_cache_prefix: str,
     skip_k_cache_insert: bool,
     skip_topk_buffer_clear: bool,
 ) -> torch.Tensor:
     """SM80/BF16 fallback for DSA sparse indexer (no FP8 Triton or DeepGEMM)."""
+    # Resolve at call time so CUDA-graph replays see the runtime metadata,
+    # not the capture-time dummy batch.
+    attn_metadata = get_forward_context().attn_metadata
+    assert isinstance(attn_metadata, dict), (
+        "sparse_attn_indexer requires attention metadata"
+    )
+    attn_metadata_narrowed = attn_metadata[k_cache_prefix]
+    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
     slot_mapping = attn_metadata_narrowed.slot_mapping
     num_tokens = slot_mapping.shape[0]
     is_fp8_cache = kv_cache.dtype == torch.uint8
@@ -1005,8 +1013,6 @@ def sparse_attn_indexer(
             candidate_block_size=candidate_block_size,
             candidate_write=candidate_write,
         )
-    attn_metadata_narrowed = attn_metadata[k_cache_prefix]
-    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
     if q_quant.dtype == torch.bfloat16:
         return _sparse_attn_indexer_bf16(
             hidden_states=hidden_states,
@@ -1017,10 +1023,12 @@ def sparse_attn_indexer(
             topk_tokens=topk_tokens,
             head_dim=head_dim,
             topk_indices_buffer=topk_indices_buffer,
-            attn_metadata_narrowed=attn_metadata_narrowed,
+            k_cache_prefix=k_cache_prefix,
             skip_k_cache_insert=skip_k_cache_insert,
             skip_topk_buffer_clear=skip_topk_buffer_clear,
         )
+    attn_metadata_narrowed = attn_metadata[k_cache_prefix]
+    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
     slot_mapping = attn_metadata_narrowed.slot_mapping
     has_decode = attn_metadata_narrowed.num_decodes > 0
     prefill_metadata = attn_metadata_narrowed.prefill
