@@ -306,7 +306,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 num_reqs=num_reqs,
                 num_query_per_req=1,
                 seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-                step=1,
+                step=num_speculative_steps,
             )
 
         self._fused_multi_step_decode(

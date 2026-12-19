@@ -1988,8 +1988,16 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         else:
             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
         decode.decode_lens.fill_(1)
+        if metadata.num_decode_tokens < self.decode_seq_lens_buffer.shape[0]:
+            self.decode_seq_lens_buffer[metadata.num_decode_tokens :] = 0
+        if metadata.num_decode_tokens < self.expanded_block_table_buffer.shape[0]:
+            self.expanded_block_table_buffer[metadata.num_decode_tokens :, 0] = 0
 
-        if current_platform.is_cuda() and has_deep_gemm():
+        if (
+            current_platform.is_cuda()
+            and current_platform.has_device_capability((8, 9))
+            and has_deep_gemm()
+        ):
             # One slot per SM: drafts decode one token, so no KV multicast.
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,

@@ -272,6 +272,7 @@ class SparseMQAMetadata(AttentionMetadata):
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_update_block_table = True
+    supports_draft_decode_metadata_update = True
 
     def __init__(
         self,
@@ -287,6 +288,11 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             dtype=torch.int32,
             device=device,
         )
+        self._draft_token_to_req_arange = torch.arange(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            dtype=torch.int32,
+            device=device,
+        )
         self.is_fp8 = kv_cache_spec.dtype == torch.uint8
         if self.is_fp8:
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
@@ -295,6 +301,12 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
                 vllm_config.parallel_config
             )
             self.rows_per_prefill_query = _rows_per_prefill_query(local_heads)
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        # Draft prefill shares self.token_to_req_buffer and writes multi-token
+        # request ids; restore the uniform 1-token/req mapping in place.
+        n = metadata.num_actual_tokens
+        metadata.token_to_req[:n].copy_(self._draft_token_to_req_arange[:n])
 
     def build(
         self,
