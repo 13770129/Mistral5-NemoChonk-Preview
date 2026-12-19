@@ -1,3 +1,4 @@
+import os
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom Sparse Attention Indexer layers."""
@@ -665,28 +666,52 @@ def _sparse_attn_indexer_bf16(
                 from vllm.models.mistral.mistral_large5.nvidia.bf16_indexer_triton import (
                     triton_fp8_paged_mqa_logits,
                 )
-                for i in range(num_seqs):
-                    s0 = int(local_cu[i].item())
-                    s1 = int(local_cu[i + 1].item())
-                    slen = s1 - s0
-                    if slen <= 0:
-                        continue
-                    row_mask = cu_ks == s0
-                    row_idxs = torch.nonzero(row_mask, as_tuple=False).squeeze(-1)
-                    if row_idxs.numel() == 0:
-                        continue
-                    bt_i = chunk.block_table[i : i + 1]
-                    k_eff = min(topk_tokens, slen)
-                    for r0 in range(0, row_idxs.numel(), 128):
-                        sub_idx = row_idxs[r0 : r0 + 128]
-                        q_sub = q_slice[sub_idx].unsqueeze(0)
-                        w_sub = w_slice[sub_idx].unsqueeze(0)
-                        row_lens = (cu_ke[sub_idx] - cu_ks[sub_idx]).to(torch.int32).unsqueeze(0)
-                        logits = triton_fp8_paged_mqa_logits(q_sub, kv_3d, w_sub, bt_i, row_lens, slen)
-                        vals, idx = torch.topk(logits, k_eff, dim=-1)
-                        idx = idx.to(torch.int32)
-                        idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
-                        out_slice[sub_idx, :k_eff] = idx
+                _max_mb = int(os.environ.get("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "64"))
+                if num_seqs == 1:
+                    # Single-sequence fast path: zero .item() / torch.nonzero host syncs.
+                    slen = int(chunk.local_total_seq_lens)
+                    n_rows = row_end - row_start
+                    if slen > 0 and n_rows > 0:
+                        bt_i = chunk.block_table[0:1]
+                        k_eff = min(topk_tokens, slen)
+                        row_step = max(128, min(1024, (_max_mb * 1024 * 1024) // max(slen * 4, 1)))
+                        all_row_lens = (cu_ke - cu_ks).to(torch.int32)
+                        for r0 in range(0, n_rows, row_step):
+                            r1 = min(r0 + row_step, n_rows)
+                            q_sub = q_slice[r0:r1].unsqueeze(0)
+                            w_sub = w_slice[r0:r1].unsqueeze(0)
+                            row_lens = all_row_lens[r0:r1].unsqueeze(0)
+                            logits = triton_fp8_paged_mqa_logits(q_sub, kv_3d, w_sub, bt_i, row_lens, slen)
+                            vals, idx = torch.topk(logits, k_eff, dim=-1)
+                            idx = idx.to(torch.int32)
+                            idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
+                            out_slice[r0:r1, :k_eff] = idx
+                else:
+                    local_cu_list = local_cu.tolist()
+                    for i in range(num_seqs):
+                        s0 = int(local_cu_list[i])
+                        s1 = int(local_cu_list[i + 1])
+                        slen = s1 - s0
+                        if slen <= 0:
+                            continue
+                        row_mask = cu_ks == s0
+                        row_idxs = torch.nonzero(row_mask, as_tuple=False).squeeze(-1)
+                        n_rows = row_idxs.numel()
+                        if n_rows == 0:
+                            continue
+                        bt_i = chunk.block_table[i : i + 1]
+                        k_eff = min(topk_tokens, slen)
+                        row_step = max(128, min(1024, (_max_mb * 1024 * 1024) // max(slen * 4, 1)))
+                        for r0 in range(0, n_rows, row_step):
+                            sub_idx = row_idxs[r0 : r0 + row_step]
+                            q_sub = q_slice[sub_idx].unsqueeze(0)
+                            w_sub = w_slice[sub_idx].unsqueeze(0)
+                            row_lens = (cu_ke[sub_idx] - cu_ks[sub_idx]).to(torch.int32).unsqueeze(0)
+                            logits = triton_fp8_paged_mqa_logits(q_sub, kv_3d, w_sub, bt_i, row_lens, slen)
+                            vals, idx = torch.topk(logits, k_eff, dim=-1)
+                            idx = idx.to(torch.int32)
+                            idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
+                            out_slice[sub_idx, :k_eff] = idx
             else:
                 k_chunk = kv_flat.new_empty((chunk.local_total_seq_lens, head_dim))
                 for i in range(num_seqs):
