@@ -84,6 +84,13 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
             safe_apply_chat_template, executor=self._executor
         )
 
+    def warmup(self, chat_params: ChatParams | None = None) -> None:
+        super().warmup(chat_params)
+        tokenizer = self.tokenizer
+        if tokenizer is not None and tokenizer.supports_grammar:
+            # Prime grammar factory; cold first-request build takes ~1s.
+            tokenizer.grammar_factory  # noqa: B018
+
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
         tokenizer = self.get_tokenizer()
         if not tokenizer.is_tekken and "prompt_special_tokens_mask" in prompt:
