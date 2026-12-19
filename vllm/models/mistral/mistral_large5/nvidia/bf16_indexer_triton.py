@@ -47,6 +47,7 @@ def _bf16_mqa_logits_kernel(
     HEAD_PAD: tl.constexpr,
     BLOCK_L: tl.constexpr,
     PAGED: tl.constexpr,
+    SKIP_TAIL_STORE: tl.constexpr,
 ):
     """One (row, L-tile) program computes
 
@@ -57,7 +58,8 @@ def _bf16_mqa_logits_kernel(
     can ride the tensor-core dot's N dimension; zero weights keep padded
     heads out of the sum."""
     row = tl.program_id(0)
-    offs_l = tl.program_id(1) * BLOCK_L + tl.arange(0, BLOCK_L)
+    block_start = tl.program_id(1) * BLOCK_L
+    offs_l = block_start + tl.arange(0, BLOCK_L)
     offs_d = tl.arange(0, HEAD_DIM)
     offs_h = tl.arange(0, HEAD_PAD)
     l_mask = offs_l < max_l
@@ -67,9 +69,23 @@ def _bf16_mqa_logits_kernel(
         seq_len = tl.load(
             seq_lens_ptr + b * stride_sl_row + (row % next_n) * stride_sl_tok
         )
+    else:
+        seq_len = tl.load(seq_lens_ptr + row * stride_sl_row)
+
+    if block_start >= seq_len:
+        if not SKIP_TAIL_STORE:
+            tl.store(
+                out_ptr + row.to(tl.int64) * stride_out_row + offs_l,
+                tl.full((BLOCK_L,), float("-inf"), dtype=tl.float32),
+                mask=l_mask,
+            )
+        return
+
+    active_mask = offs_l < tl.minimum(max_l, seq_len)
+    if PAGED:
         block_ids = tl.load(
             block_table_ptr + b * stride_bt_row + offs_l // block_size,
-            mask=l_mask,
+            mask=active_mask,
             other=0,
         ).to(tl.int64)
         k_ptrs = (
@@ -79,7 +95,6 @@ def _bf16_mqa_logits_kernel(
             + offs_d[None, :]
         )
     else:
-        seq_len = tl.load(seq_lens_ptr + row * stride_sl_row)
         k_ptrs = k_ptr + offs_l[:, None].to(tl.int64) * stride_k_block + offs_d[None, :]
 
     q = tl.load(
@@ -89,7 +104,7 @@ def _bf16_mqa_logits_kernel(
     )
     k = tl.load(
         k_ptrs,
-        mask=l_mask[:, None],
+        mask=active_mask[:, None],
         other=0.0,
         eviction_policy="evict_first" if PAGED else "",
     )
@@ -113,6 +128,7 @@ def _launch_bf16_mqa_logits(
     max_l: int,
     next_n: int,
     sl_stride_tok: int,
+    skip_tail_store: bool = False,
 ) -> torch.Tensor:
     """Shared launch for the paged (rows = B * next_n, k through
     `block_table`, k rows grouped in blocks of `block_size`) and dense
@@ -147,6 +163,7 @@ def _launch_bf16_mqa_logits(
         HEAD_PAD=max(16, triton.next_power_of_2(num_heads)),
         BLOCK_L=_BLOCK_L,
         PAGED=block_table is not None,
+        SKIP_TAIL_STORE=skip_tail_store,
         num_warps=4,
     )
     return logits
@@ -159,6 +176,7 @@ def triton_bf16_paged_mqa_logits(
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
     max_active: int,
+    skip_tail_store: bool = False,
 ) -> torch.Tensor:
     """Decode DSA indexer logits against the paged BF16 KV cache.
 
@@ -183,6 +201,7 @@ def triton_bf16_paged_mqa_logits(
         max_active,
         next_n,
         seq_lens.stride(1) if seq_lens.shape[-1] == next_n else 0,
+        skip_tail_store=skip_tail_store,
     )
 
 
@@ -223,7 +242,13 @@ def triton_bf16_indexer_decode_topk(
     to -1) as `sparse_attn_indexer` does. No host syncs; capture safe.
     """
     logits = triton_bf16_paged_mqa_logits(
-        q_dec, kv_3d, weights_dec, block_table, seq_lens, max_active
+        q_dec,
+        kv_3d,
+        weights_dec,
+        block_table,
+        seq_lens,
+        max_active,
+        skip_tail_store=True,
     )
     next_n = q_dec.shape[1]
     k_eff = min(topk_tokens, max_active)
@@ -290,6 +315,7 @@ def _fp8_paged_mqa_logits_kernel(
     HEAD_DIM: tl.constexpr,
     HEAD_PAD: tl.constexpr,
     BLOCK_L: tl.constexpr,
+    SKIP_TAIL_STORE: tl.constexpr,
 ):
     """Paged FP8 E4M3FN (132 B/row Hopper block layout) DSA indexer logits.
 
@@ -299,7 +325,8 @@ def _fp8_paged_mqa_logits_kernel(
     and multiplied by `scale * 256.0` in FP32. Zero host syncs; capture safe.
     """
     row = tl.program_id(0)
-    offs_l = tl.program_id(1) * BLOCK_L + tl.arange(0, BLOCK_L)
+    block_start = tl.program_id(1) * BLOCK_L
+    offs_l = block_start + tl.arange(0, BLOCK_L)
     offs_d = tl.arange(0, HEAD_DIM)
     offs_h = tl.arange(0, HEAD_PAD)
     l_mask = offs_l < max_l
@@ -308,9 +335,20 @@ def _fp8_paged_mqa_logits_kernel(
     seq_len = tl.load(
         seq_lens_ptr + b * stride_sl_row + (row % next_n) * stride_sl_tok
     )
+
+    if block_start >= seq_len:
+        if not SKIP_TAIL_STORE:
+            tl.store(
+                out_ptr + row.to(tl.int64) * stride_out_row + offs_l,
+                tl.full((BLOCK_L,), float("-inf"), dtype=tl.float32),
+                mask=l_mask,
+            )
+        return
+
+    active_mask = offs_l < tl.minimum(max_l, seq_len)
     block_ids = tl.load(
         block_table_ptr + b * stride_bt_row + offs_l // block_size,
-        mask=l_mask,
+        mask=active_mask,
         other=0,
     ).to(tl.int64)
     tok_offs = (offs_l % block_size).to(tl.int64)
@@ -319,7 +357,7 @@ def _fp8_paged_mqa_logits_kernel(
     k_ptrs = k_u8_ptr + block_base[:, None] + tok_offs[:, None] * HEAD_DIM + offs_d[None, :]
     k_u8 = tl.load(
         k_ptrs,
-        mask=l_mask[:, None],
+        mask=active_mask[:, None],
         other=0,
         eviction_policy="evict_first",
     )
@@ -328,7 +366,7 @@ def _fp8_paged_mqa_logits_kernel(
     scale_idx = (block_base + block_size.to(tl.int64) * HEAD_DIM) // 4 + tok_offs
     scales = tl.load(
         k_scale_f32_ptr + scale_idx,
-        mask=l_mask,
+        mask=active_mask,
         other=0.0,
         eviction_policy="evict_first",
     )
@@ -354,6 +392,7 @@ def triton_fp8_paged_mqa_logits(
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
     max_active: int,
+    skip_tail_store: bool = False,
 ) -> torch.Tensor:
     """Paged FP8 DSA indexer logits against `[num_blocks, block_size, 132]` uint8 cache."""
     batch_size, next_n, num_heads, head_dim = q_dec.shape
@@ -393,6 +432,7 @@ def triton_fp8_paged_mqa_logits(
         HEAD_DIM=head_dim,
         HEAD_PAD=max(16, triton.next_power_of_2(num_heads)),
         BLOCK_L=_BLOCK_L,
+        SKIP_TAIL_STORE=skip_tail_store,
         num_warps=4,
     )
     return logits
@@ -411,7 +451,13 @@ def triton_fp8_indexer_decode_topk(
 ) -> torch.Tensor:
     """Fused FP8 paged decode scoring + vLLM persistent top-k. Capture safe."""
     logits = triton_fp8_paged_mqa_logits(
-        q_dec, kv_3d, weights_dec, block_table, seq_lens, max_active
+        q_dec,
+        kv_3d,
+        weights_dec,
+        block_table,
+        seq_lens,
+        max_active,
+        skip_tail_store=True,
     )
     next_n = q_dec.shape[1]
     k_eff = min(topk_tokens, max_active)
