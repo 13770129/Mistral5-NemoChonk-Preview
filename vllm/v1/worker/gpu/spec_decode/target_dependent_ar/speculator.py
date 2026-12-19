@@ -461,7 +461,9 @@ def _prepare_prefill_inputs_kernel(
 ):
     req_idx = tl.program_id(0)
     num_reqs = tl.num_programs(0)
-    req_state_idx = tl.load(idx_mapping_ptr + req_idx)
+    # -1 marks rows the drafter must not act on (e.g. dummy runs); clamp so
+    # the request-state reads below stay in bounds.
+    req_state_idx = tl.maximum(tl.load(idx_mapping_ptr + req_idx), 0)
 
     query_start = tl.load(query_start_loc_ptr + req_idx)
     query_end = tl.load(query_start_loc_ptr + req_idx + 1)
