@@ -159,10 +159,15 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     # MTP shares topk_indices_buffer with the target model. We update
     # every module in the draft that holds a buffer reference so that
     # the per-layer indexer and sparse-attention backends all point to
-    # the target's buffer.
+    # the target's buffer. Drafts owning multiple distinct per-layer
+    # buffers keep them instead: their layers must read the per-layer
+    # indices their own step-0 pass wrote.
     if hasattr(target_inner, "topk_indices_buffer"):
         target_buffer = target_inner.topk_indices_buffer
-        if target_buffer is not None:
+        if (
+            target_buffer is not None
+            and len(getattr(draft_inner, "topk_indices_buffers", ())) <= 1
+        ):
             for _, module in draft_inner.named_modules():
                 if hasattr(module, "topk_indices_buffer"):
                     module.topk_indices_buffer = target_buffer

@@ -776,6 +776,7 @@ class MistralSparseMQAAttention(nn.Module):
         self.kv_size = self.num_kv_heads * head_dim
         self.v_size = self.num_kv_heads * v_head_dim
         self.scaling = head_dim**-0.5
+        self.skip_topk: bool = False
 
         self.o_proj = RowParallelLinear(
             total_num_heads * v_head_dim,
@@ -821,7 +822,7 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
-        if self.indexer is not None:
+        if self.indexer is not None and not self.skip_topk:
             indexer_input = (
                 normed_hidden_states
                 if normed_hidden_states is not None

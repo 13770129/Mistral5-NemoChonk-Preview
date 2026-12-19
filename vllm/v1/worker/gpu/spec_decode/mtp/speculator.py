@@ -68,7 +68,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
         # steps 1+ reuse them.
         self.share_mtp_topk_indices = (
             self.vllm_config.parallel_config.prefill_context_parallel_size == 1
-            and getattr(draft_hf_config, "index_share_for_mtp_iteration", False)
+            and (
+                getattr(draft_hf_config, "index_share_for_mtp_iteration", False)
+                or os.environ.get("VLLM_MTP_INDEX_SHARE") == "1"
+            )
             and hasattr(draft_model.model, "set_skip_topk")
             and hasattr(draft_model.model, "compact_topk_indices")
         )

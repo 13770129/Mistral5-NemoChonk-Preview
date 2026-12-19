@@ -309,13 +309,34 @@ class MistralLarge5MTPModel(nn.Module):
         )
 
         topk = getattr(config, "index_topk", None)
+        topk_width = topk if topk is not None else 1
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self.topk_indices_buffer = torch.empty(
-            max_tokens,
-            topk if topk is not None else 1,
-            dtype=torch.int32,
-            device=current_platform.device_type,
-        )
+        num_mtp_layers = config.num_hidden_layers
+        if num_mtp_layers == 1:
+            # Single-layer drafts share the target's buffer in
+            # `load_eagle_model`, so allocate only that one buffer.
+            self.topk_indices_buffer = torch.empty(
+                max_tokens,
+                topk_width,
+                dtype=torch.int32,
+                device=current_platform.device_type,
+            )
+            layer_buffers = [self.topk_indices_buffer]
+        else:
+            # Multi-layer drafts keep per-layer buffers, carved from one
+            # contiguous slab, so draft steps read per-layer indices.
+            slab = torch.empty(
+                num_mtp_layers * max_tokens,
+                topk_width,
+                dtype=torch.int32,
+                device=current_platform.device_type,
+            )
+            self.topk_indices_buffers = [
+                slab[i * max_tokens : (i + 1) * max_tokens]
+                for i in range(num_mtp_layers)
+            ]
+            self.topk_indices_buffer = self.topk_indices_buffers[0]
+            layer_buffers = self.topk_indices_buffers
 
         ffn_types = getattr(
             config, "ffn_layer_types", ["moe"] * config.num_hidden_layers
@@ -326,13 +347,30 @@ class MistralLarge5MTPModel(nn.Module):
                     vllm_config=vllm_config,
                     config=config,
                     is_moe=(ffn_types[i] == "moe"),
-                    topk_indices_buffer=self.topk_indices_buffer,
+                    topk_indices_buffer=layer_buffers[i],
                     prefix=maybe_prefix(prefix, f"layers.{layer_offset + i}"),
                 )
                 for i in range(config.num_hidden_layers)
             }
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
+
+    def set_skip_topk(self, skip: bool) -> None:
+        for layer in self.layers.values():
+            layer.self_attn.skip_topk = skip
+
+    def compact_topk_indices(self, slot_ids: torch.Tensor) -> None:
+        num_slots = slot_ids.numel()
+        if num_slots == 0:
+            return
+        compacted: set[int] = set()
+        for layer in self.layers.values():
+            buf = getattr(layer.self_attn.attn, "topk_indices_buffer", None)
+            if buf is None or id(buf) in compacted:
+                continue
+            compacted.add(id(buf))
+            safe = slot_ids.clamp(0, buf.shape[0] - 1)
+            buf[:num_slots] = buf[safe]
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

@@ -638,10 +638,9 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
 
     mtp = config.pop("mtp", None)
     if isinstance(mtp, dict) and mtp:
-        if mtp.get("index_share_for_mtp_iteration", False):
-            raise NotImplementedError(
-                "Mistral Large 5 MTP does not support index_share_for_mtp_iteration"
-            )
+        config["index_share_for_mtp_iteration"] = bool(
+            mtp.get("index_share_for_mtp_iteration", False)
+        )
         config["mtp_config"] = mtp
     config["model_type"] = "mistral_large5"
     return config
