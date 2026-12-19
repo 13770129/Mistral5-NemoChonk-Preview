@@ -794,6 +794,13 @@ def _choose_num_kv_splits(
     baseline = num_tokens * num_head_groups
     if baseline <= 0 or index_topk <= _MIN_TOPK_PER_SPLIT:
         return 1
+    if baseline <= 16 and index_topk > _MIN_TOPK_PER_SPLIT:
+        # Decode / MTP-verify: saturate on KV splits, while keeping each
+        # split comfortably above the BLOCK_N tile granularity.
+        num_splits = min(
+            16, triton.next_power_of_2(max(1, sm_count // baseline))
+        )
+        return min(num_splits, max(1, index_topk // (_MIN_TOPK_PER_SPLIT // 2)))
     max_useful = min(
         triton.next_power_of_2(max(1, index_topk // _MIN_TOPK_PER_SPLIT)),
         max(_KV_SPLITS_CANDIDATES),

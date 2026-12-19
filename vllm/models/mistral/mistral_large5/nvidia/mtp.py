@@ -3,6 +3,7 @@
 """vLLM-native sequential MTP drafter (`MistralLarge5MTP`) for Mistral Large 5."""
 
 import copy
+import os
 from collections.abc import Iterable
 from typing import ClassVar
 
@@ -14,11 +15,16 @@ from transformers import PreTrainedConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
+    VocabParallelEmbeddingShardIndices,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.interfaces import (
@@ -44,7 +50,10 @@ from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
 
 _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
 
@@ -99,6 +108,64 @@ def _shard_eagle_inputs(
     return torch.cat(
         (inputs_embeds[..., start:], hidden_states[..., : end - hidden_size]), dim=-1
     )
+
+
+def _draft_vocab_cap() -> int:
+    """Return `VLLM_MTP_DRAFT_VOCAB_CAP`, or 0 when disabled."""
+    return int(os.environ.get("VLLM_MTP_DRAFT_VOCAB_CAP", "0"))
+
+
+class _CappedParallelLMHead(nn.Module):
+    """Full-vocab lm_head view restricted to the Tekken v15 identity prefix.
+
+    Tekken v15 assigns IDs 0..999 to special tokens and 1000..1255 to the
+    256 bytes, followed by BPE merges in frequency order, so the capped
+    head can reuse token IDs verbatim -- no index remapping. LogitsProcessor
+    only needs `weight`, `quant_method`, `tp_size`, `shard_indices`, and
+    `bias`; the shared head itself is left untouched.
+    """
+
+    def __init__(self, base: VocabParallelEmbedding, cap: int) -> None:
+        super().__init__()
+        assert isinstance(base, VocabParallelEmbedding), type(base)
+        assert base.tp_size == 1, (
+            "VLLM_MTP_DRAFT_VOCAB_CAP needs a full-vocab lm_head "
+            f"(tp_size=1), got tp_size={base.tp_size}"
+        )
+        if not isinstance(
+            base.quant_method,
+            (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+        ):
+            raise ValueError(
+                "VLLM_MTP_DRAFT_VOCAB_CAP needs an unquantized lm_head"
+            )
+        self.base = base
+        self.cap = cap
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.base.weight[: self.cap]
+
+    @property
+    def quant_method(self):
+        return self.base.quant_method
+
+    @property
+    def tp_size(self) -> int:
+        return 1
+
+    @property
+    def shard_indices(self) -> VocabParallelEmbeddingShardIndices:
+        # The capped head owns rows [0, cap) with no padding, so the
+        # LogitsProcessor's outside-vocab masking is a no-op.
+        return VocabParallelEmbedding._get_indices(
+            self.cap, self.cap, self.cap, self.cap, 0, 1
+        )
+
+    @property
+    def bias(self) -> torch.Tensor | None:
+        bias = getattr(self.base, "bias", None)
+        return None if bias is None else bias[: self.cap]
 
 
 class MistralLarge5MTPInputProjection(RowParallelLinear):
@@ -358,6 +425,17 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.quant_config = target_quant_config
 
         # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
+        self.draft_vocab_cap = _draft_vocab_cap()
+        if 0 < self.draft_vocab_cap < draft_hf_config.vocab_size:
+            if self.draft_vocab_cap < 1256:
+                raise ValueError(
+                    "VLLM_MTP_DRAFT_VOCAB_CAP must be >= 1256 (1000 Tekken "
+                    "special tokens + 256 bytes) so that rows 0..cap-1 map "
+                    f"1:1 to token IDs, got {self.draft_vocab_cap}"
+                )
+        else:
+            self.draft_vocab_cap = 0
+
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
             draft_hf_config.hidden_size,
@@ -365,9 +443,18 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(
-            draft_hf_config.vocab_size,
+            self.draft_vocab_cap or draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        self._capped_lm_head = None
+        if self.draft_vocab_cap:
+            logger.info_once(
+                "VLLM_MTP_DRAFT_VOCAB_CAP=%d active: draft lm_head capped to "
+                "the Tekken identity prefix; the target still verifies over "
+                "the full %d-token vocabulary.",
+                self.draft_vocab_cap,
+                draft_hf_config.vocab_size,
+            )
 
     def embed_input_ids(
         self,
@@ -397,6 +484,17 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if self.draft_vocab_cap:
+            # `share_target_lm_head` swaps in the target head after `__init__`,
+            # so build/refresh the capped view lazily on the live head.
+            if (
+                self._capped_lm_head is None
+                or self._capped_lm_head.base is not self.lm_head
+            ):
+                self._capped_lm_head = _CappedParallelLMHead(
+                    self.lm_head, self.draft_vocab_cap
+                )
+            return self.logits_processor(self._capped_lm_head, hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
