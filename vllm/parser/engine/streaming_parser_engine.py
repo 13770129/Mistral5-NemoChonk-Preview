@@ -5,6 +5,7 @@ incremental lexing, and state-machine-driven semantic event emission."""
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -37,23 +38,21 @@ class _DropInfo:
     extra_token_ids: dict[int, str]
 
 
-def _build_drop_info(
-    config: ParserEngineConfig,
-    tokenizer,
+@functools.lru_cache(maxsize=8)
+def _build_drop_info_cached(
+    token_id_terminal_texts: tuple[str, ...],
+    terminal_literals: frozenset[str],
+    preserve_tokens: frozenset[str],
+    special_tokens: tuple[str, ...],
+    special_ids: tuple[int, ...],
+    terminal_defs: tuple[tuple[str, str], ...],
 ) -> _DropInfo | None:
-    try:
-        special_tokens: list[str] = list(tokenizer.all_special_tokens)
-        special_ids: list[int] = list(tokenizer.all_special_ids)
-    except (AttributeError, NotImplementedError):
-        return None
-
-    if not special_tokens:
-        return None
-
+    """Drop-terminal derivation keyed by content; terminal_defs are
+    (name, literal) pairs for the config's own terminals."""
     configured_texts = (
-        set(config.token_id_terminals.values())
-        | config.terminal_literals
-        | config.preserve_tokens
+        set(token_id_terminal_texts)
+        | terminal_literals
+        | preserve_tokens
     )
 
     extra_token_ids: dict[int, str] = {}
@@ -78,12 +77,45 @@ def _build_drop_info(
         for text in drop_texts
     ]
 
-    all_terminal_defs = list(config.terminal_defs) + drop_terminal_defs
-    lexer_shape = LexerShape(all_terminal_defs)
+    all_terminal_defs = [
+        TerminalDef(
+            name=name,
+            pattern=re.compile(re.escape(lit)),
+            is_literal=True,
+            literal=lit,
+        )
+        for name, lit in terminal_defs
+    ]
+    all_terminal_defs += drop_terminal_defs
 
     return _DropInfo(
-        lexer_shape=lexer_shape,
+        lexer_shape=LexerShape(all_terminal_defs),
         extra_token_ids=extra_token_ids,
+    )
+
+
+def _build_drop_info(
+    config: ParserEngineConfig,
+    tokenizer,
+) -> _DropInfo | None:
+    try:
+        special_tokens: tuple[str, ...] = tuple(tokenizer.all_special_tokens)
+        special_ids: tuple[int, ...] = tuple(tokenizer.all_special_ids)
+    except (AttributeError, NotImplementedError):
+        return None
+
+    if not special_tokens:
+        return None
+
+    return _build_drop_info_cached(
+        token_id_terminal_texts=tuple(config.token_id_terminals.values()),
+        terminal_literals=config.terminal_literals,
+        preserve_tokens=config.preserve_tokens,
+        special_tokens=special_tokens,
+        special_ids=special_ids,
+        terminal_defs=tuple(
+            (t.name, t.literal) for t in config.terminal_defs
+        ),
     )
 
 
