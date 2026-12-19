@@ -212,21 +212,21 @@ class MTPSpeculator(TargetDependentARSpeculator):
             is_profile,
             n_mtp,
         )
+        num_reqs = input_batch.num_reqs
+        if n > 0 and n_mtp < n:
+            # Fill MTP tail with valid token ID 0 (<unk>) even on warmup/dummy_run
+            # so target embed_tokens never hits an OOB gather; rejection sampling
+            # remains 100% strictly lossless.
+            draft_tokens[:num_reqs, n_mtp:n] = 0
         if suffix is not None and not dummy_run and not is_profile:
-            num_reqs = input_batch.num_reqs
             if n > 0:
-                # MTP rows carry drafts only up to n_mtp; mark the tail
-                # columns as rejected placeholders so suffix rows keep all n
-                # draft tokens while MTP rows expose n_mtp drafts.
-                if n_mtp < n:
-                    draft_tokens[:num_reqs, n_mtp:n] = -1
                 use_suffix = (
                     suffix.match_lens[:num_reqs]
                     >= self.suffix_match_threshold
                 )
                 draft_tokens[:num_reqs, :n] = torch.where(
                     use_suffix.unsqueeze(1),
-                    suffix.drafts[:num_reqs, :n],
+                    suffix.drafts[:num_reqs, :n].clamp(min=0),
                     draft_tokens[:num_reqs, :n],
                 )
                 if (
