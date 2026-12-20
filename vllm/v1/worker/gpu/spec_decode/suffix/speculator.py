@@ -251,7 +251,7 @@ def _corpus_draft(
     return best_len, best_chain, best_n
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_blocks"])
 def _suffix_finalize_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
@@ -282,7 +282,7 @@ def _suffix_finalize_kernel(
     DEPTH_PO2: tl.constexpr,
     K: tl.constexpr,
     K_PO2: tl.constexpr,
-    NB_PO2: tl.constexpr,
+    BLOCK_NB: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
@@ -292,11 +292,15 @@ def _suffix_finalize_kernel(
     row = token_ids_ptr + req * token_ids_stride
 
     # Best match in the request's own history.
-    nb = tl.arange(0, NB_PO2).to(tl.int64)
-    l_score = tl.max(
-        tl.load(scratch_ptr + b * scratch_stride + nb, mask=nb < num_blocks, other=0),
-        axis=0,
-    )
+    l_score = tl.zeros((), dtype=tl.int64)
+    for nb_start in range(0, num_blocks, BLOCK_NB):
+        nb = nb_start + tl.arange(0, BLOCK_NB).to(tl.int64)
+        vals = tl.load(
+            scratch_ptr + b * scratch_stride + nb,
+            mask=nb < num_blocks,
+            other=0,
+        )
+        l_score = tl.maximum(l_score, tl.max(vals, axis=0))
     l_len = l_score // Lp1
     l_pos = l_score - l_len * Lp1
 
@@ -714,6 +718,15 @@ class SuffixSpeculator(BaseSpeculator):
         total_len = self.req_states.total_len.gpu
         idx_mapping = input_batch.idx_mapping
         k_po2 = max(1, triton.next_power_of_2(self.num_speculative_steps))
+        max_len = (
+            int(input_batch.seq_lens_cpu_upper_bound[:num_reqs].max())
+            if num_reqs
+            else 0
+        )
+        num_blocks = min(
+            self.n_blocks,
+            triton.cdiv(max_len + self.num_speculative_steps + 1, self.block_l),
+        )
 
         if self.enable_adaptive_verification:
             if self.new_slots:
@@ -735,7 +748,7 @@ class SuffixSpeculator(BaseSpeculator):
             if self.num_steps % _STATS_HALF_LIFE == 0:
                 self.accept_stats.bitwise_right_shift_(1)
 
-        _suffix_local_scan_kernel[(num_reqs, self.n_blocks)](
+        _suffix_local_scan_kernel[(num_reqs, num_blocks)](
             token_ids,
             token_ids.stride(0),
             idx_mapping,
@@ -757,7 +770,7 @@ class SuffixSpeculator(BaseSpeculator):
             last_sampled.view(-1),
             self.scratch,
             self.scratch.stride(0),
-            self.n_blocks,
+            num_blocks,
             self.max_model_len + 1,
             self.corpus,
             self.corpus.shape[0],
@@ -778,7 +791,7 @@ class SuffixSpeculator(BaseSpeculator):
             DEPTH_PO2=triton.next_power_of_2(self.max_depth),
             K=self.num_speculative_steps,
             K_PO2=k_po2,
-            NB_PO2=max(1, triton.next_power_of_2(self.n_blocks)),
+            BLOCK_NB=256,
             num_warps=4,
         )
         return self.drafts[:num_reqs]
