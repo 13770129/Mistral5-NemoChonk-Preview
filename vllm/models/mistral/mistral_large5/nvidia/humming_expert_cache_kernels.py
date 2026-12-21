@@ -18,10 +18,12 @@ def _mark_active_kernel(
 def _classify_and_evict_kernel(
     active_ptr, slot_of_ptr, owner_ptr, usage_ptr, last_step_ptr, step_ptr,
     fetch_slots_ptr, fetch_experts_ptr, fetch_count_ptr, stats_ptr,
-    layer_idx, n_slots,
+    layer_idx, active_n_slots_ptr,
     NUM_EXPERTS: tl.constexpr, BLOCK_S: tl.constexpr, DEMOTE: tl.constexpr,
     HIT_BONUS: tl.constexpr, MAX_BONUS: tl.constexpr,
 ):
+    # Load dynamic pool size so CUDA-graph captures observe growth/shrink.
+    n_slots = tl.load(active_n_slots_ptr)
     cur_step = tl.load(step_ptr) + 1
     cur_step = tl.maximum(cur_step, 2)
     tl.store(step_ptr, cur_step)
@@ -80,6 +82,27 @@ def _classify_and_evict_kernel(
     tl.store(stats_ptr + 0, tl.load(stats_ptr + 0) + 1)
     tl.store(stats_ptr + 1, tl.load(stats_ptr + 1) + n_active.to(tl.int64))
     tl.store(stats_ptr + 2, tl.load(stats_ptr + 2) + n_miss.to(tl.int64))
+
+
+@triton.jit
+def _invalidate_tail_slots_kernel(
+    slot_of_ptr, owner_ptr, usage_ptr, last_step_ptr, active_n_slots_ptr,
+    new_n_slots, old_n_slots, BLOCK_S: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    s_base_offs = tl.arange(0, BLOCK_S)
+    s0 = new_n_slots
+    while s0 < old_n_slots:
+        s = s0 + s_base_offs
+        m = s < old_n_slots
+        old_owner = tl.load(owner_ptr + s, mask=m, other=-1)
+        tl.store(slot_of_ptr + old_owner, -1, mask=m & (old_owner >= 0))
+        tl.store(owner_ptr + s, -1, mask=m)
+        tl.store(usage_ptr + s, 0, mask=m)
+        tl.store(last_step_ptr + s, 0, mask=m)
+        s0 += BLOCK_S
+    if pid == 0:
+        tl.store(active_n_slots_ptr, new_n_slots)
 
 
 @triton.jit

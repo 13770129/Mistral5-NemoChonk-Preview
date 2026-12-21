@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import torch
 
@@ -49,6 +49,7 @@ class BlockTables:
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
     ):
+        self._on_block_ids: Callable[[tuple[list[int], ...]], None] | None = None
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
         self.max_num_batched_tokens = max_num_batched_tokens
@@ -141,6 +142,8 @@ class BlockTables:
         new_block_ids: tuple[list[int], ...],
         overwrite: bool,
     ) -> None:
+        if self._on_block_ids is not None:
+            self._on_block_ids(new_block_ids)
         for i in range(self.num_kv_cache_groups):
             start = self.num_blocks.np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]

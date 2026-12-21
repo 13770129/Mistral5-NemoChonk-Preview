@@ -12,7 +12,12 @@ from vllm.logger import init_logger
 from vllm.models.mistral.mistral_large5.nvidia.humming_expert_cache_kernels import (
     _classify_and_evict_kernel,
     _fetch_experts_kernel,
+    _invalidate_tail_slots_kernel,
     _mark_active_kernel,
+)
+from vllm.models.mistral.mistral_large5.nvidia.humming_vmm_pool import (
+    HummingVmmPool,
+    register_elastic_cache,
 )
 from vllm.triton_utils import triton
 
@@ -27,18 +32,41 @@ class HummingExpertCache:
         layers_data: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         n_slots: int,
         device: torch.device,
+        *,
+        elastic_max_slots: int = 0,
     ) -> None:
         self.device = device
         self.num_layers = len(layers_data)
-        self.n_slots = int(n_slots)
 
         w13_0, w2_0, s13_0, s2_0 = layers_data[0]
         self.num_experts = int(w13_0.shape[0])
 
-        self.pool_w13 = torch.empty((self.n_slots, *w13_0.shape[1:]), dtype=w13_0.dtype, device=device)
-        self.pool_w2 = torch.empty((self.n_slots, *w2_0.shape[1:]), dtype=w2_0.dtype, device=device)
-        self.pool_s13 = torch.empty((self.n_slots, *s13_0.shape[1:]), dtype=s13_0.dtype, device=device)
-        self.pool_s2 = torch.empty((self.n_slots, *s2_0.shape[1:]), dtype=s2_0.dtype, device=device)
+        if elastic_max_slots > n_slots:
+            self._vmm_pool = HummingVmmPool(
+                [w13_0[0], w2_0[0], s13_0[0], s2_0[0]],
+                base_slots=n_slots,
+                max_slots=elastic_max_slots,
+                device=device,
+            )
+            self.pool_w13 = self._vmm_pool.pool_w13
+            self.pool_w2 = self._vmm_pool.pool_w2
+            self.pool_s13 = self._vmm_pool.pool_s13
+            self.pool_s2 = self._vmm_pool.pool_s2
+            self.n_slots = self._vmm_pool.max_slots
+            self.active_slots = self._vmm_pool.active_slots
+            register_elastic_cache(device.index or 0, self)
+        else:
+            self._vmm_pool = None
+            self.n_slots = int(n_slots)
+            self.active_slots = int(n_slots)
+            self.pool_w13 = torch.empty((self.n_slots, *w13_0.shape[1:]), dtype=w13_0.dtype, device=device)
+            self.pool_w2 = torch.empty((self.n_slots, *w2_0.shape[1:]), dtype=w2_0.dtype, device=device)
+            self.pool_s13 = torch.empty((self.n_slots, *s13_0.shape[1:]), dtype=s13_0.dtype, device=device)
+            self.pool_s2 = torch.empty((self.n_slots, *s2_0.shape[1:]), dtype=s2_0.dtype, device=device)
+
+        self.active_n_slots_dev = torch.tensor(
+            [self.active_slots], dtype=torch.int32, device=device
+        )
 
         self.pool_w13_i32 = self.pool_w13.view(torch.int32).reshape(-1)
         self.pool_w2_i32 = self.pool_w2.view(torch.int32).reshape(-1)
@@ -59,7 +87,7 @@ class HummingExpertCache:
         owner_cpu = torch.full((self.n_slots,), -1, dtype=torch.int32)
         usage_cpu = torch.zeros((self.n_slots,), dtype=torch.int64)
 
-        n_init = min(self.n_slots, self.num_layers * self.num_experts)
+        n_init = min(self.active_slots, self.num_layers * self.num_experts)
         for slot in range(n_init):
             l_idx = slot % self.num_layers
             e_idx = slot // self.num_layers
@@ -112,7 +140,7 @@ class HummingExpertCache:
         _classify_and_evict_kernel[(1,)](
             self.active_buf, self.slot_of, self.owner, self.usage, self.last_step, self.step,
             self.fetch_slots, self.fetch_experts, self.fetch_count, self.stats,
-            layer_idx, self.n_slots,
+            layer_idx, self.active_n_slots_dev,
             NUM_EXPERTS=self.num_experts, BLOCK_S=512, DEMOTE=demote,
             HIT_BONUS=64, MAX_BONUS=512, num_warps=4,
         )
@@ -164,7 +192,7 @@ class HummingExpertCache:
             fetch_slots=self.fetch_slots,
             fetch_experts=self.fetch_experts,
             fetch_count=self.fetch_count,
-            n_slots=self.n_slots,
+            active_n_slots_dev=self.active_n_slots_dev,
         )
 
     def finish_layer_hybrid(
@@ -184,6 +212,66 @@ class HummingExpertCache:
                 BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
             )
         self._cpu_moe.join(output, num_tokens)
+
+    def _invalidate_tail_slots(self, new_slots: int, old_slots: int) -> None:
+        _invalidate_tail_slots_kernel[(1,)](
+            self.slot_of, self.owner, self.usage, self.last_step,
+            self.active_n_slots_dev, new_slots, old_slots,
+            BLOCK_S=512, num_warps=4,
+        )
+
+    def elastic_grow_to_available(
+        self,
+        reserve_bytes: int = 384 << 20,
+        max_vram_target_bytes: int = 0,
+    ) -> int:
+        if self._vmm_pool is None:
+            return self.active_slots
+        free_b, total_b = torch.cuda.mem_get_info(self.device)
+        if max_vram_target_bytes > 0:
+            budget = max(
+                0, max_vram_target_bytes - (total_b - free_b) - reserve_bytes
+            )
+        else:
+            budget = max(0, free_b - reserve_bytes)
+        n_slabs = budget // self._vmm_pool.bytes_per_slab
+        if n_slabs > 0:
+            old_active = self.active_slots
+            new_active = self._vmm_pool.grow_slabs(int(n_slabs))
+            self.active_slots = new_active
+            self.active_n_slots_dev.fill_(new_active)
+            logger.info(
+                "HummingExpertCache elastic VMM expanded: %d -> %d/%d slots"
+                " (%.1f%%, %.2f GiB)",
+                old_active, new_active, self.n_slots,
+                100.0 * new_active / self.n_slots,
+                self._vmm_pool.physical_bytes / 1024**3,
+            )
+        return self.active_slots
+
+    def shrink_to_free(self, needed_bytes: int) -> int:
+        if self._vmm_pool is None or needed_bytes <= 0:
+            return 0
+        n_slabs = (
+            needed_bytes + self._vmm_pool.bytes_per_slab - 1
+        ) // self._vmm_pool.bytes_per_slab
+        old_slots = self.active_slots
+        new_slots = self._vmm_pool.shrink_slabs(
+            int(n_slabs), self._invalidate_tail_slots
+        )
+        self.active_slots = new_slots
+        freed = (
+            (old_slots - new_slots)
+            // self._vmm_pool.slab_slots
+            * self._vmm_pool.bytes_per_slab
+        )
+        if freed > 0:
+            logger.info(
+                "HummingExpertCache elastic VMM shrunk: %d -> %d slots"
+                " (freed %.2f GiB for KV)",
+                old_slots, new_slots, freed / 1024**3,
+            )
+        return freed
 
 
 def maybe_init_humming_expert_cache(
@@ -224,36 +312,51 @@ def maybe_init_humming_expert_cache(
     bytes_per_expert = sum(int(t[0].nbytes) for t in layers_data[0])
     max_slots = len(matched) * num_experts
 
+    pp_rank = get_pp_group().rank_in_group if model_parallel_is_initialized() else 0
+    plan = get_cached_pp_topology_plan()
+    if plan is not None and pp_rank < len(plan.required_kv_gib_per_rank):
+        kv_b = int(plan.required_kv_gib_per_rank[pp_rank] * 1024**3)
+    else:
+        kv_b = int(4.5 * 1024**3)
+    spec_config = vllm_config.speculative_config
+    if (
+        spec_config is not None
+        and spec_config.method not in (None, "mtp", "ngram", "suffix")
+    ):
+        kv_b += int(1.6 * 1024**3)
+
     override = int(os.getenv("VLLM_HUMMING_EXPERT_CACHE_SLOTS", "0"))
+    target_b = 0
     if override > 0:
         n_slots = max(num_experts, min(max_slots, override))
     else:
         free_b, total_b = torch.cuda.mem_get_info(device)
         util = float(vllm_config.cache_config.gpu_memory_utilization)
         target_b = int(total_b * util)
-        pp_rank = get_pp_group().rank_in_group if model_parallel_is_initialized() else 0
-        plan = get_cached_pp_topology_plan()
-        if plan is not None and pp_rank < len(plan.required_kv_gib_per_rank):
-            kv_b = int(plan.required_kv_gib_per_rank[pp_rank] * 1024**3)
-        else:
-            kv_b = int(4.5 * 1024**3)
-        spec_config = vllm_config.speculative_config
-        if (
-            spec_config is not None
-            and spec_config.method not in (None, "mtp", "ngram", "suffix")
-        ):
-            kv_b += int(1.6 * 1024**3)
         runtime_b = int(2.2 * 1024**3)
         used_b = total_b - free_b
         avail_b = max(0, target_b - used_b - kv_b - runtime_b)
         n_slots = max(num_experts, min(max_slots, avail_b // bytes_per_expert))
 
-    cache = HummingExpertCache(layers_data, n_slots, device)
+    elastic = os.getenv("VLLM_HUMMING_VMM_ELASTIC", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if elastic:
+        elastic_max_slots = min(max_slots, n_slots + int(kv_b // bytes_per_expert))
+        cache = HummingExpertCache(
+            layers_data, n_slots, device, elastic_max_slots=elastic_max_slots
+        )
+        cache._vram_target_b = target_b
+    else:
+        cache = HummingExpertCache(layers_data, n_slots, device)
+
     for idx, (_, _m, fe) in enumerate(matched):
         fe._expert_cache = cache
         fe._cache_layer_idx = idx
-        fe.humming_configs["w13"] = dataclasses.replace(fe.humming_configs["w13"], num_experts=n_slots)
-        fe.humming_configs["w2"] = dataclasses.replace(fe.humming_configs["w2"], num_experts=n_slots)
+        fe.humming_configs["w13"] = dataclasses.replace(fe.humming_configs["w13"], num_experts=cache.n_slots)
+        fe.humming_configs["w2"] = dataclasses.replace(fe.humming_configs["w2"], num_experts=cache.n_slots)
         fe.w13_tuning_config = _hm.get_heuristics_config(
             layer_config=fe.humming_configs["w13"],
             use_f16_accum=fe.compute_config["use_f16_accum"],
@@ -269,10 +372,11 @@ def maybe_init_humming_expert_cache(
         fe.w13_tuning_config_str = json.dumps(fe.w13_tuning_config)
         fe.w2_tuning_config_str = json.dumps(fe.w2_tuning_config)
 
-    pool_gib = (n_slots * bytes_per_expert) / 1024**3
+    pool_gib = (cache.active_slots * bytes_per_expert) / 1024**3
     host_gib = (max_slots * bytes_per_expert) / 1024**3
     logger.info(
         "HummingExpertCache active: %d layers, %d/%d GPU slots (%.1f%%, %.2f GiB VRAM), %.2f GiB pinned UVA host bank.",
-        len(matched), n_slots, max_slots, 100.0 * n_slots / max_slots, pool_gib, host_gib,
+        len(matched), cache.active_slots, cache.n_slots,
+        100.0 * cache.active_slots / cache.n_slots, pool_gib, host_gib,
     )
     return cache

@@ -169,7 +169,7 @@ def _load_or_build_lib() -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p,
     ]
     lib.cuda_moe_launch_dispatch.restype = None
@@ -265,7 +265,7 @@ class HummingCpuMoe:
         fetch_slots: torch.Tensor,
         fetch_experts: torch.Tensor,
         fetch_count: torch.Tensor,
-        n_slots: int,
+        active_n_slots_dev: torch.Tensor,
     ) -> torch.Tensor:
         M, topk = int(topk_ids.size(0)), int(topk_ids.size(1))
         x = hidden_states if (hidden_states.is_contiguous() and hidden_states.dtype == torch.bfloat16) else hidden_states.to(torch.bfloat16).contiguous()
@@ -281,7 +281,8 @@ class HummingCpuMoe:
             int(layer_idx), int(num_experts), M, topk, self.k1,
             owner.data_ptr(), miss_count.data_ptr(), fetch_slots.data_ptr(),
             fetch_experts.data_ptr(), fetch_count.data_ptr(),
-            int(n_slots), self.promote_thresh, self.max_promote,
+            ctypes.c_void_p(active_n_slots_dev.data_ptr()),
+            self.promote_thresh, self.max_promote,
             stream,
         )
         return hit_ids

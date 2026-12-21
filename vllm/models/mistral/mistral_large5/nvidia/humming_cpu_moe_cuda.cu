@@ -59,7 +59,8 @@ __global__ void hybrid_dispatch_kernel(
     int32_t* __restrict__ fetch_experts,
     int32_t* __restrict__ fetch_count,
     int layer_idx, int num_experts, int M, int topk, int K,
-    int n_slots, int promote_thresh, int max_promote
+    const int32_t* __restrict__ active_n_slots_ptr,
+    int promote_thresh, int max_promote
 ) {
     __shared__ int s_n_miss;
     __shared__ int64_t s_cur_step;
@@ -69,6 +70,9 @@ __global__ void hybrid_dispatch_kernel(
     const int tid = threadIdx.x;
     const int total_x = M * K;
     const int layer_base = layer_idx * num_experts;
+    // Per-launch dynamic slot count so CUDA-graph captures observe
+    // elastic VMM growth/shrink without recapturing.
+    const int n_slots = *active_n_slots_ptr;
 
     if (tid == 0) {
         int64_t cur_step = *step_ptr + 1;
@@ -191,7 +195,8 @@ __global__ void hybrid_dispatch_kernel(
             for (int p = 0; p < n_promo; ++p) {
                 // 256-thread shared-memory tree reduction over slots: find the
                 // minimum key ((uint64_t)usage[s] << 16) | s among slots that
-                // have been idle since cur_step.
+                // have been idle since cur_step. Empty elastic-VMM slots win
+                // automatically with usage==0 as the minimum key.
                 uint64_t my_key = 0x3FFFFFFFFFFFFFFFULL;
                 for (int s = tid; s < n_slots; s += blockDim.x) {
                     if (last_step[s] < cur_step) {
@@ -301,7 +306,8 @@ void cuda_moe_launch_dispatch(
     void* dev_seq, void* stats, void* mb_dev_ptr,
     int layer_idx, int num_experts, int M, int topk, int K,
     void* owner, void* miss_count, void* fetch_slots, void* fetch_experts,
-    void* fetch_count, int n_slots, int promote_thresh, int max_promote,
+    void* fetch_count, const int32_t* __restrict__ active_n_slots_ptr,
+    int promote_thresh, int max_promote,
     void* cuda_stream
 ) {
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
@@ -312,7 +318,7 @@ void cuda_moe_launch_dispatch(
         (int32_t*)owner, (int32_t*)miss_count,
         (int32_t*)fetch_slots, (int32_t*)fetch_experts, (int32_t*)fetch_count,
         layer_idx, num_experts, M, topk, K,
-        n_slots, promote_thresh, max_promote
+        active_n_slots_ptr, promote_thresh, max_promote
     );
 }
 
