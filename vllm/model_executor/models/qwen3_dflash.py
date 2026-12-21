@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+import os
 from collections.abc import Iterable
 
 import regex as re
@@ -196,6 +197,10 @@ def _resolve_layer_attention(
                 "DFlash sliding attention requires a window size configured in "
                 "dflash_config.swa_window_size or the top-level sliding_window."
             )
+    else:
+        cap = int(os.environ.get("VLLM_DFLASH_FULL_ATTN_WINDOW", "0"))
+        if cap > 0:
+            sliding_window = cap
 
     return sliding_window, _dflash_layer_causal(config, layer_idx)
 
@@ -294,6 +299,7 @@ class DFlashQwen3Attention(nn.Module):
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
         query_pre_quantized: bool = False,
+        use_rope: bool = True,
     ) -> None:
         super().__init__()
         self.layer_name = prefix
@@ -357,6 +363,7 @@ class DFlashQwen3Attention(nn.Module):
             query_pre_quantized=query_pre_quantized,
         )
         self.causal = causal
+        self.use_rope = use_rope
         if current_platform.is_rocm():
             from vllm.platforms.rocm import on_gfx1x
             from vllm.v1.attention.backends.rocm_segmented_attn import (
@@ -383,6 +390,8 @@ class DFlashQwen3Attention(nn.Module):
     def can_fuse_qknorm_rope_kv_insert(self) -> bool:
         """Whether `dflash_qknorm_rope_kv_insert` implements this layer's QK norm,
         RoPE and KV cache write (the stock ops on a FlashInfer cache)."""
+        if not self.use_rope:
+            return False
         attn, rope = self.attn, self.rotary_emb
         return (
             current_platform.is_cuda()
@@ -436,7 +445,8 @@ class DFlashQwen3Attention(nn.Module):
             k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
         ).view(k_shape)
 
-        q, k = self.rotary_emb(positions, q, k)
+        if self.use_rope:
+            q, k = self.rotary_emb(positions, q, k)
 
         if self.v_scale is not None:
             v = v * self.v_scale
@@ -472,6 +482,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # Resolve this layer's attention mode (full vs sliding window, causal vs
         # non-causal) from the draft config.
         sliding_window, causal = _resolve_layer_attention(config, layer_idx)
+        no_rope_layers = set(getattr(config, "no_rope_layers", None) or ())
 
         # RoPE layout. The rotation applies to the draft's own Q/K, so this is
         # fixed by how the head was distilled, not by the target: a neox-trained
@@ -491,6 +502,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
             v_scale=dflash_config.get("attention_value_scale"),
             sliding_window=sliding_window,
             causal=causal,
+            use_rope=(layer_idx not in no_rope_layers),
             is_neox_style=is_neox_style,
             head_dim=getattr(config, "head_dim", None),
             cache_config=cache_config,
@@ -751,6 +763,10 @@ class DFlashQwen3Model(nn.Module):
         GEMM for all layers at once. Also aliases the weight of the hidden_norm.
         """
         layers_attn = [layer.self_attn for layer in self.layers]
+        self._rope_layer_indices = [
+            i for i, a in enumerate(layers_attn)
+            if getattr(a, "use_rope", True)
+        ]
         attn0 = layers_attn[0]
         has_bias = attn0.qkv_proj.bias is not None
 
@@ -883,22 +899,46 @@ class DFlashQwen3Model(nn.Module):
     def _apply_context_rope(
         self, all_k: torch.Tensor, context_positions: torch.Tensor
     ) -> None:
-        """Apply RoPE in place to the context K of every layer, one fused call."""
+        """Apply RoPE in place to the context K of the rope layers."""
         num_layers, num_ctx = all_k.shape[:2]
-        # View as [L * num_ctx, kv] so RoPE sees one big batch (no copy).
-        # In-place RoPE: pass K as the "query" arg with key=None.
-        all_k_flat = all_k.view(num_layers * num_ctx, -1)
+        rope_layer_indices = self._rope_layer_indices
         cos_sin_cache = self._rope_cos_sin_cache
-        if cos_sin_cache.dtype != all_k_flat.dtype:
-            cos_sin_cache = cos_sin_cache.to(dtype=all_k_flat.dtype)
-        ops.rotary_embedding(
-            context_positions.repeat(num_layers),
-            all_k_flat,
-            None,
-            self._rope_head_size,
-            cos_sin_cache,
-            self._rope_is_neox,
-        )
+        if cos_sin_cache.dtype != all_k.dtype:
+            cos_sin_cache = cos_sin_cache.to(dtype=all_k.dtype)
+
+        if len(rope_layer_indices) == num_layers:
+            # View as [L * num_ctx, kv] so RoPE sees one big batch (no copy).
+            # In-place RoPE: pass K as the "query" arg with key=None.
+            all_k_flat = all_k.view(num_layers * num_ctx, -1)
+            ops.rotary_embedding(
+                context_positions.repeat(num_layers),
+                all_k_flat,
+                None,
+                self._rope_head_size,
+                cos_sin_cache,
+                self._rope_is_neox,
+            )
+        elif rope_layer_indices == list(range(len(rope_layer_indices))):
+            k = len(rope_layer_indices)
+            if k > 0:
+                ops.rotary_embedding(
+                    context_positions.repeat(k),
+                    all_k[:k].view(k * num_ctx, -1),
+                    None,
+                    self._rope_head_size,
+                    cos_sin_cache,
+                    self._rope_is_neox,
+                )
+        else:
+            for i in rope_layer_indices:
+                ops.rotary_embedding(
+                    context_positions,
+                    all_k[i].view(num_ctx, -1),
+                    None,
+                    self._rope_head_size,
+                    cos_sin_cache,
+                    self._rope_is_neox,
+                )
 
     def _normalize_context_k(self, all_k: torch.Tensor) -> torch.Tensor:
         # --- Grouped RMSNorm K across all layers ([L, num_ctx, nkv, hd]) ---

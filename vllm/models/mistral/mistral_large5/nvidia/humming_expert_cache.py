@@ -237,6 +237,12 @@ def maybe_init_humming_expert_cache(
             kv_b = int(plan.required_kv_gib_per_rank[pp_rank] * 1024**3)
         else:
             kv_b = int(4.5 * 1024**3)
+        spec_config = vllm_config.speculative_config
+        if (
+            spec_config is not None
+            and spec_config.method not in (None, "mtp", "ngram", "suffix")
+        ):
+            kv_b += int(1.6 * 1024**3)
         runtime_b = int(2.2 * 1024**3)
         used_b = total_b - free_b
         avail_b = max(0, target_b - used_b - kv_b - runtime_b)

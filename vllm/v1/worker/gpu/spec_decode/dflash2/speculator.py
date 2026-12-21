@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import Any
 
 import torch
@@ -8,12 +9,15 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
 )
+from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
 
 @triton.jit
@@ -112,6 +116,43 @@ def _cache_draft_logits_kernel(
     tl.store(cached_candidate_ptr + cache_base + offsets, token_ids, mask=mask)
 
 
+@triton.jit
+def _override_suffix_draft_logits_kernel(
+    draft_logits_ptr,
+    cached_candidate_ptr,
+    suffix_tokens_ptr,
+    use_suffix_ptr,
+    idx_mapping_ptr,
+    draft_logits_row_mapping_ptr,
+    draft_logits_stride_0,
+    draft_logits_stride_1,
+    suffix_stride_0,
+    num_steps: tl.constexpr,
+    top_k: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    flat = tl.program_id(0)
+    req_idx = flat // num_steps
+    step = flat % num_steps
+    if tl.load(use_suffix_ptr + req_idx) == 0:
+        return
+    req_state = tl.load(idx_mapping_ptr + req_idx)
+    row = draft_logits_row(req_state, draft_logits_row_mapping_ptr)
+    if row < 0:
+        return
+    offsets = tl.arange(0, BLOCK_K)
+    k_mask = offsets < top_k
+    cache_base = (row * num_steps + step) * top_k
+    old_ids = tl.load(cached_candidate_ptr + cache_base + offsets, mask=k_mask)
+    logits_base = (
+        draft_logits_ptr + row * draft_logits_stride_0 + step * draft_logits_stride_1
+    )
+    tl.store(logits_base + old_ids, -float("inf"), mask=k_mask)
+    tok = tl.load(suffix_tokens_ptr + req_idx * suffix_stride_0 + step)
+    tl.store(logits_base + tok, 0.0)
+    tl.store(cached_candidate_ptr + cache_base + offsets, tok, mask=k_mask)
+
+
 class CandidateSampler:
     """The shared DFlash2/LiLiCorr candidate walk and realized proposal cache."""
 
@@ -197,13 +238,136 @@ class DFlash2Speculator(DFlashSpeculator):
     _speculator_name = "DFlash2"
     _candidate_top_k_key = "selector_top_k"
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+    def __init__(
+        self, vllm_config: VllmConfig, device: torch.device, req_states=None
+    ):
         super().__init__(vllm_config, device)
         draft_config = self.draft_model_config.hf_config.dflash_config
         self.top_k = int(draft_config[self._candidate_top_k_key])
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+        if (
+            os.environ.get("VLLM_DFLASH_SUFFIX_HYBRID") == "1"
+            or os.environ.get("VLLM_MTP_SUFFIX_HYBRID") == "1"
+        ) and req_states is not None:
+            self.suffix_speculator = SuffixSpeculator(vllm_config, device, req_states)
+            self.suffix_match_threshold = int(
+                os.environ.get(
+                    "VLLM_DFLASH_SUFFIX_MIN_MATCH",
+                    os.environ.get("VLLM_MTP_SUFFIX_MIN_MATCH", "4"),
+                )
+            )
+        else:
+            self.suffix_speculator = None
+
+    def on_requests_finished(self, finished_req_ids):
+        if self.suffix_speculator is not None:
+            self.suffix_speculator.on_requests_finished(finished_req_ids)
+
+    def add_request(self, req_index, new_req_data):
+        if self.suffix_speculator is not None:
+            self.suffix_speculator.add_request(req_index, new_req_data)
+
+    def reset_state(self):
+        if self.suffix_speculator is not None:
+            self.suffix_speculator.reset_state()
+
+    @torch.inference_mode()
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: DPSyncState | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        suffix = self.suffix_speculator
+        if suffix is not None and not dummy_run and not is_profile:
+            suffix.propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync_state,
+                dummy_run,
+                skip_attn_for_dummy_run,
+                mm_inputs,
+                is_profile,
+                num_speculative_tokens,
+            )
+        draft_tokens = super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state,
+            dummy_run,
+            skip_attn_for_dummy_run,
+            mm_inputs,
+            is_profile,
+            num_speculative_tokens,
+        )
+        if suffix is not None and not dummy_run and not is_profile:
+            n = (
+                num_speculative_tokens
+                if num_speculative_tokens is not None
+                else self.num_speculative_steps
+            )
+            num_reqs = input_batch.num_reqs
+            if n > 0 and num_reqs > 0:
+                use_suffix = (
+                    suffix.match_lens[:num_reqs] >= self.suffix_match_threshold
+                )
+                suffix_toks = suffix.drafts[:num_reqs, :n].clamp(min=0).contiguous()
+                draft_tokens[:num_reqs, :n] = torch.where(
+                    use_suffix.unsqueeze(1),
+                    suffix_toks,
+                    draft_tokens[:num_reqs, :n],
+                )
+                if self.draft_logits is not None:
+                    _override_suffix_draft_logits_kernel[(num_reqs * n,)](
+                        self.draft_logits.values,
+                        self.candidate_sampler.cached_candidate_ids,
+                        suffix_toks,
+                        use_suffix.to(torch.int32),
+                        input_batch.idx_mapping[:num_reqs].contiguous(),
+                        self.draft_logits.row_mapping,
+                        self.draft_logits.values.stride(0),
+                        self.draft_logits.values.stride(1),
+                        suffix_toks.stride(0),
+                        num_steps=self.num_speculative_steps,
+                        top_k=self.top_k,
+                        BLOCK_K=triton.next_power_of_2(self.top_k),
+                        num_warps=1,
+                    )
+        return draft_tokens
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same

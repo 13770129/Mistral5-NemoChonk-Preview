@@ -268,7 +268,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
-            config_format=target.config_format,
+            config_format="auto" if target.config_format == "mistral" and spec.model != target.model else target.config_format,
         )
 
         config_cls = _resolve_checkpoint_config_class(spec, cls)

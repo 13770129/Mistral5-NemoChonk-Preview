@@ -77,6 +77,87 @@ def _probe_local_gpu(gpu_memory_utilization: float) -> dict[str, Any]:
     }
 
 
+def _estimate_external_draft_cost(
+    vllm_config: VllmConfig,
+    embed_gib: float,
+    max_len: int,
+    max_seqs: int,
+) -> tuple[float, float]:
+    """Estimate draft weight/KV GiB for external speculative draft models."""
+    spec = vllm_config.speculative_config
+    if (
+        spec is None
+        or spec.draft_model_config is None
+        or spec.method == "mtp"
+    ):
+        return 0.0, 0.0
+
+    draft_hf = spec.draft_model_config.hf_text_config
+    hidden = draft_hf.hidden_size
+    inter = getattr(draft_hf, "intermediate_size", hidden * 4)
+    n_heads = draft_hf.num_attention_heads
+    n_kv_heads = getattr(draft_hf, "num_key_value_heads", 1)
+    head_dim = getattr(draft_hf, "head_dim", hidden // n_heads)
+
+    # Weights: sum local safetensors shards, else estimate analytically.
+    if spec.model is not None and os.path.isdir(spec.model):
+        draft_gib = sum(
+            os.path.getsize(os.path.join(root, name))
+            for root, _, files in os.walk(spec.model)
+            for name in files
+            if name.endswith(".safetensors")
+        ) / 1024**3
+    else:
+        draft_gib = (
+            draft_hf.num_hidden_layers
+            * (
+                3 * hidden * inter
+                + hidden * (n_heads + 2 * n_kv_heads) * head_dim
+                + n_heads * head_dim * hidden
+            )
+            * 2
+            / 1024**3
+        )
+    q = str(spec.quantization or "").lower()
+    if "4" in q:
+        draft_gib *= 0.35
+    elif "8" in q:
+        draft_gib *= 0.58
+    if (
+        vllm_config.parallel_config.pipeline_parallel_size > 1
+        and spec.uses_target_hidden_states
+    ):
+        # Last PP rank keeps target embed_tokens for hidden-state drafters.
+        draft_gib += embed_gib
+
+    # Reserve 0.65 GiB for PyTorch activation/reservation overhead.
+    draft_gib += 0.65
+
+    # KV cache: per-layer effective token span, 1 byte/elem for fp8.
+    draft_kv_dtype = (
+        spec.kv_cache_dtype or vllm_config.cache_config.cache_dtype
+    )
+    kv_bytes = 1 if "fp8" in str(draft_kv_dtype) else 2
+    layer_types = getattr(draft_hf, "layer_types", None)
+    sliding_window = getattr(draft_hf, "sliding_window", None)
+    full_cap = int(os.environ.get("VLLM_DFLASH_FULL_ATTN_WINDOW", "0"))
+    draft_kv_gib = 0.0
+    for i in range(draft_hf.num_hidden_layers):
+        if (
+            layer_types is not None
+            and i < len(layer_types)
+            and layer_types[i] == "sliding_attention"
+        ):
+            span = min(max_len, max_seqs * (sliding_window or 4096))
+        elif full_cap > 0:
+            span = min(max_len, max_seqs * full_cap)
+        else:
+            span = max_len
+        draft_kv_gib += (span * 2 * kv_bytes * n_kv_heads * head_dim) / 1024**3
+
+    return draft_gib, draft_kv_gib
+
+
 def _estimate_model_block_costs(
     vllm_config: VllmConfig,
 ) -> tuple[list[float], list[float], list[float], float, float, float, float]:
@@ -144,8 +225,13 @@ def _estimate_model_block_costs(
             vllm_config.speculative_config is not None
             and vllm_config.speculative_config.method == "mtp"
         )
-        mtp_gib = (mxfp4_exp_gib + shared_gib + mqa_gib) if has_mtp else 0.0
-        mtp_kv_gib = kv_mqa_gib if has_mtp else 0.0
+        if has_mtp:
+            mtp_gib = mxfp4_exp_gib + shared_gib + mqa_gib
+            mtp_kv_gib = kv_mqa_gib
+        else:
+            mtp_gib, mtp_kv_gib = _estimate_external_draft_cost(
+                vllm_config, embed_gib, max_len, max_seqs
+            )
 
         block_weight_gib, block_moe_gib, block_kv_gib = [], [], []
         for m, f in zip(mixers, ffns):
@@ -193,7 +279,18 @@ def _estimate_model_block_costs(
     block_weight_gib = [(attn_bytes + mlp_bytes) / 1024**3] * n_layers
     block_moe_gib = [0.0] * n_layers
     block_kv_gib = [kv_mqa_gib] * n_layers
-    return block_weight_gib, block_moe_gib, block_kv_gib, embed_gib, lm_head_gib, 0.0, 0.0
+    mtp_gib, mtp_kv_gib = _estimate_external_draft_cost(
+        vllm_config, embed_gib, max_len, max_seqs
+    )
+    return (
+        block_weight_gib,
+        block_moe_gib,
+        block_kv_gib,
+        embed_gib,
+        lm_head_gib,
+        mtp_gib,
+        mtp_kv_gib,
+    )
 
 
 def _greedy_contiguous_cut(n_blocks: int, weights: list[float]) -> list[int]:

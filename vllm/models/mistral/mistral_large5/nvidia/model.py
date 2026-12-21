@@ -49,9 +49,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsEagle3,
     SupportsMambaPrefixCaching,
     SupportsPP,
 )
@@ -687,10 +689,11 @@ class MistralLarge5DecoderLayer(nn.Module):
 
 
 @support_torch_compile
-class MistralLarge5Model(nn.Module):
+class MistralLarge5Model(nn.Module, EagleModelMixin):
     """ML5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
 
     sp_residual: SPResidual | None = None
+    supports_aux_hidden_states_over_pp = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -699,6 +702,10 @@ class MistralLarge5Model(nn.Module):
         self.layer_specs = get_ml5_layer_specs(config)
         self.num_residual_streams = config.num_residual_streams
         self.residual_in_fp32 = bool(getattr(config, "residual_in_fp32", False))
+        self._aux_dtype = vllm_config.model_config.dtype
+        self._aux_tap_mode = os.environ.get(
+            "VLLM_ML5_AUX_TAP_MODE", "readout"
+        ).strip().lower()
 
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -748,11 +755,19 @@ class MistralLarge5Model(nn.Module):
             prefix=maybe_prefix(prefix, "layers"),
         )
 
-        if get_pp_group().is_last_rank:
-            self.wide_residual_readout = WideResidualReadout(self.num_residual_streams)
-            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        if get_pp_group().is_last_rank or (
+            vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.uses_aux_hidden_states
+        ):
+            self.wide_residual_readout = WideResidualReadout(
+                self.num_residual_streams
+            )
         else:
             self.wide_residual_readout = PPMissingLayer()
+
+        if get_pp_group().is_last_rank:
+            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        else:
             self.norm = PPMissingLayer()
 
         # Wire cross-block wide-residual write+read fusion.
@@ -781,13 +796,41 @@ class MistralLarge5Model(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _read_aux_hidden_state(
+        self,
+        residual_streams: torch.Tensor,
+        block_input: tuple[WideReadResult, ...] | None,
+    ) -> torch.Tensor:
+        mode = self._aux_tap_mode
+        if mode == "mean":
+            return (
+                residual_streams.unflatten(-1, (self.num_residual_streams, -1))
+                .mean(dim=-2)
+                .to(self._aux_dtype)
+            )
+        if mode == "sum":
+            return (
+                residual_streams.unflatten(-1, (self.num_residual_streams, -1))
+                .sum(dim=-2)
+                .to(self._aux_dtype)
+            )
+        if (
+            mode == "readout_normed"
+            and block_input is not None
+            and block_input[0][0] is not None
+        ):
+            return block_input[0][0].to(self._aux_dtype)
+        return self.wide_residual_readout.read(residual_streams).to(self._aux_dtype)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> (
+        torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
+    ):
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -815,21 +858,43 @@ class MistralLarge5Model(nn.Module):
             gather, _ = sp_residual_ops(num_tokens)
             return gather(block_input[0][0])
 
+        aux_hidden_states: list[torch.Tensor] = []
         block_input = None
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
             residual_streams, block_input = layer(
                 positions, residual_streams, block_input
             )
+            if (
+                self.aux_hidden_state_layers
+                and (idx + 1) >= self._aux_first_local_layer
+                and (idx + 1) in self.aux_hidden_state_layers
+            ):
+                aux_hidden_states.append(
+                    self._read_aux_hidden_state(residual_streams, block_input)
+                )
 
         if not get_pp_group().is_last_rank:
+            if self.aux_hidden_state_layers:
+                return IntermediateTensors(
+                    {
+                        "hidden_states": residual_streams,
+                        **self.pack_local_aux_hidden_states(aux_hidden_states),
+                    }
+                )
             return IntermediateTensors({"hidden_states": residual_streams})
 
         if block_input is not None:
             output = block_input[0][0]
             assert output is not None
-            return output
-        return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        else:
+            output = self.wide_residual_readout.read_normed(
+                residual_streams, self.norm
+            )
+
+        if self.aux_hidden_state_layers:
+            return output, aux_hidden_states
+        return output
 
 
 class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
@@ -1037,6 +1102,7 @@ class MistralLarge5ForCausalLM(
     MistralLarge5HybridState,
     SupportsPP,
     MixtureOfExperts,
+    SupportsEagle3,
 ):
     """vLLM-native text CausalLM for Mistral Large 5."""
 
@@ -1148,6 +1214,16 @@ class MistralLarge5ForCausalLM(
             layer.expert_map_manager.num_redundant_experts = self.num_redundant_experts
             layer.update_expert_map()
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model._set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return (
+            1,
+            len(self.model.layer_specs) // 2,
+            len(self.model.layer_specs) - 1,
+        )
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
@@ -1157,7 +1233,9 @@ class MistralLarge5ForCausalLM(
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> (
+        torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
+    ):
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -303,6 +304,20 @@ def init_attn_backend(
         kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
 
     # Phase 3: create metadata builders and determine cudagraph support.
+
+    # Draft attention groups honor speculative_config.kv_cache_dtype, which may
+    # differ from the target's (e.g. fp8 vs fp8_ds_mla).
+    draft_vllm_config = vllm_config
+    if (
+        draft_layer_names is not None
+        and vllm_config.speculative_config is not None
+        and vllm_config.speculative_config.kv_cache_dtype is not None
+    ):
+        draft_cache_config = copy.copy(vllm_config.cache_config)
+        draft_cache_config.cache_dtype = vllm_config.speculative_config.kv_cache_dtype
+        draft_vllm_config = copy.copy(vllm_config)
+        draft_vllm_config.cache_config = draft_cache_config
+
     attn_backend_workspace: torch.Tensor | None = None
     for kv_cache_group_id, groups in enumerate(attn_groups):
         kernel_block_size: int | None = None
@@ -310,7 +325,12 @@ def init_attn_backend(
             kernel_block_size = kernel_block_sizes[kv_cache_group_id]
         for group in groups:
             group.create_metadata_builders(
-                vllm_config=vllm_config,
+                vllm_config=(
+                    draft_vllm_config
+                    if draft_layer_names
+                    and set(group.layer_names).issubset(draft_layer_names)
+                    else vllm_config
+                ),
                 device=device,
                 kernel_block_size=kernel_block_size,
                 kv_cache_group=kv_cache_config.kv_cache_groups[kv_cache_group_id],
