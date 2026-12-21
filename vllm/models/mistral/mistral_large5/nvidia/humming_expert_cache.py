@@ -77,6 +77,11 @@ class HummingExpertCache:
         self.slot_of = slot_of_cpu.to(device)
         self.owner = owner_cpu.to(device)
         self.usage = usage_cpu.to(device)
+        self.miss_count = torch.zeros(
+            (self.num_layers * self.num_experts,),
+            dtype=torch.int32,
+            device=device,
+        )
         self.last_step = torch.zeros((self.n_slots,), dtype=torch.int64, device=device)
         self.step = torch.tensor([2], dtype=torch.int64, device=device)
         self.active_buf = torch.zeros((self.num_experts,), dtype=torch.int32, device=device)
@@ -85,6 +90,15 @@ class HummingExpertCache:
         self.fetch_count = torch.zeros((1,), dtype=torch.int32, device=device)
         self.stats = torch.zeros((3,), dtype=torch.int64, device=device)
         self.fetch_grid = min(64, torch.cuda.get_device_properties(device).multi_processor_count)
+        self._cpu_moe = None
+        if os.getenv('VLLM_HUMMING_CPU_HYBRID', '0').strip().lower() in ('1', 'true', 'yes'):
+            # Infer N1, K1 from Humming SM86 repacked shapes: w13 is [E, K1/16, 2*N1] int32
+            k1 = int(w13_0.shape[1]) * 16
+            n1 = int(w13_0.shape[2]) // 2
+            if k1 <= 768 and n1 <= 4096 and w13_0.dtype == torch.int32 and s13_0.element_size() == 1:
+                from vllm.models.mistral.mistral_large5.nvidia.humming_cpu_moe import HummingCpuMoe
+                n_threads = int(os.getenv('VLLM_HUMMING_CPU_THREADS', '12'))
+                self._cpu_moe = HummingCpuMoe(layers_data, n1=n1, k1=k1, device=device, num_threads=n_threads)
 
     def prepare_layer(self, layer_idx: int, topk_ids: torch.Tensor) -> None:
         flat_ids = topk_ids.reshape(-1)
@@ -118,6 +132,58 @@ class HummingExpertCache:
         safe_idx = expert_ids.clamp(0, self.num_experts - 1).long()
         mapped = layer_slots[safe_idx].clamp_min(0)
         return torch.where(valid, mapped, expert_ids)
+
+    def can_hybrid_decode(self, num_tokens: int, hidden_dim: int) -> bool:
+        return (
+            self._cpu_moe is not None
+            and 0 < num_tokens <= self._cpu_moe.MAX_M
+            and hidden_dim == self._cpu_moe.k1
+        )
+
+    def prepare_layer_hybrid(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self._cpu_moe is not None
+        return self._cpu_moe.dispatch(
+            layer_idx=layer_idx,
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            slot_of=self.slot_of,
+            usage=self.usage,
+            last_step=self.last_step,
+            step=self.step,
+            stats=self.stats,
+            num_experts=self.num_experts,
+            owner=self.owner,
+            miss_count=self.miss_count,
+            fetch_slots=self.fetch_slots,
+            fetch_experts=self.fetch_experts,
+            fetch_count=self.fetch_count,
+            n_slots=self.n_slots,
+        )
+
+    def finish_layer_hybrid(
+        self,
+        layer_idx: int,
+        output: torch.Tensor,
+        num_tokens: int,
+    ) -> None:
+        assert self._cpu_moe is not None
+        if self._cpu_moe.max_promote > 0:
+            _fetch_experts_kernel[(self.fetch_grid,)](
+                self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
+                self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
+                self.host_s13_u8[layer_idx], self.pool_s13_u8, self.s13_elems_u8,
+                self.host_s2_u8[layer_idx], self.pool_s2_u8, self.s2_elems_u8,
+                self.fetch_slots, self.fetch_experts, self.fetch_count,
+                BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
+            )
+        self._cpu_moe.join(output, num_tokens)
 
 
 def maybe_init_humming_expert_cache(

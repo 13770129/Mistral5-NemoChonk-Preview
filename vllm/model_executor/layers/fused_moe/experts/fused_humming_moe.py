@@ -1004,7 +1004,19 @@ class HummingIndexedExperts(HummingExpertsBase):
             activation,
         )
 
-        if self._expert_cache is not None:
+        use_hybrid_cpu = (
+            self._expert_cache is not None
+            and expert_map is None
+            and not self._uses_post_gemm2_hook(topk_ids.size(0))
+            and self._expert_cache.can_hybrid_decode(
+                topk_ids.size(0), hidden_states.size(-1)
+            )
+        )
+        if use_hybrid_cpu:
+            topk_ids = self._expert_cache.prepare_layer_hybrid(
+                self._cache_layer_idx, hidden_states, topk_ids, topk_weights
+            )
+        elif self._expert_cache is not None:
             self._expert_cache.prepare_layer(self._cache_layer_idx, topk_ids)
 
         moe_kwargs1, moe_kwargs2, scatter_idx = self.prepare_humming_moe_kwargs(
@@ -1093,6 +1105,11 @@ class HummingIndexedExperts(HummingExpertsBase):
             outputs=output,
             num_valid_tokens=valid_tokens,
         )
+
+        if use_hybrid_cpu:
+            self._expert_cache.finish_layer_hybrid(
+                self._cache_layer_idx, output, topk_ids.size(0)
+            )
 
 
 class HummingGroupedExperts(HummingExpertsBase):
