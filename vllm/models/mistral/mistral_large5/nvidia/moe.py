@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Latent shortcut MoE with clamped squared-ReLU activation for Mistral Large 5."""
 
+import os
 from collections.abc import Callable
 from functools import partial
-from typing import Literal, assert_never
+from typing import Any, Literal, assert_never
 
 import torch
 from torch import nn
@@ -382,6 +383,53 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results,
         )
+        self._early_cpu_doorbell_enabled = os.getenv(
+            "VLLM_HUMMING_CPU_EARLY_DOORBELL", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self._cached_humming_fe: Any = False
+
+    def _get_humming_fe(self):
+        """Resolve the humming fused-experts module, caching once its cache exists."""
+        if self._cached_humming_fe is not False:
+            return self._cached_humming_fe
+        qm = getattr(self.experts.routed_experts, "quant_method", None)
+        mk = getattr(qm, "moe_kernel", None) if qm is not None else None
+        fe = getattr(mk, "fused_experts", None) if mk is not None else None
+        if getattr(fe, "_expert_cache", None) is not None:
+            self._cached_humming_fe = fe
+        return fe
+
+    def maybe_early_cpu_doorbell(
+        self,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Pre-run gate/down-proj so CPU expert-cache misses overlap shared experts."""
+        if not self._early_cpu_doorbell_enabled:
+            return None
+        fe = self._get_humming_fe()
+        cache = getattr(fe, "_expert_cache", None) if fe is not None else None
+        num_tokens = router_input.shape[0]
+        if (
+            cache is None
+            or not cache.can_hybrid_decode(num_tokens, self.latent_size)
+            or fe._uses_post_gemm2_hook(num_tokens)
+        ):
+            return None
+        if getattr(self.experts.routed_experts.quant_method, "is_monolithic", False):
+            return None
+        router_logits, _ = self.gate(router_input)
+        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+        topk_weights, topk_ids = self.experts.router.select_experts(
+            hidden_states=routed_input,
+            router_logits=router_logits,
+            topk_indices_dtype=self.experts._quant_method.topk_indices_dtype,
+        )
+        hit_topk_ids = cache.prepare_layer_hybrid(
+            fe._cache_layer_idx, routed_input, topk_ids, topk_weights
+        )
+        fe._pre_dispatched_hit_topk_ids = hit_topk_ids
+        return routed_input, router_logits
 
     def routed_prologue(
         self,
@@ -437,9 +485,19 @@ class MistralLatentMoE(nn.Module):
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
         *,
+        early_routed: tuple[torch.Tensor, torch.Tensor] | None = None,
         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if early_routed is not None:
+            shared_output = self.shared_experts(ffn_input)
+            routed_input, router_logits = early_routed
+            routed_output = self.experts(routed_input, router_logits)
+            if scatter is not None:
+                routed_output = scatter(routed_output)
+            routed_output = self.routed_expert_norm(routed_output)
+            routed_output, _ = self.routed_expert_up_proj(routed_output)
+            return routed_output, shared_output
         if gather_routed is not None:
             router_logits = local_router_logits(self.gate, router_input)
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)

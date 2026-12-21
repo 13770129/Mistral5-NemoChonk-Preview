@@ -524,6 +524,18 @@ class MistralLarge5DecoderLayer(nn.Module):
                 layer_name,
             )
 
+        early_routed: tuple[torch.Tensor, torch.Tensor] | None = None
+        if (
+            overlap is None
+            and gather is None
+            and isinstance(self.mlp, MistralLatentMoE)
+        ):
+            early_shortcut, early_down_in = block_input[1]
+            assert early_shortcut is not None
+            early_routed = self.mlp.maybe_early_cpu_doorbell(
+                early_shortcut, early_down_in
+            )
+
         if isinstance(self.self_attn, MistralGDPAttention):
             assert normed is not None
             mixer_output = self.self_attn(
@@ -659,6 +671,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                         down_proj_input,
                         scatter=scatter,
                         gather_routed=gather if use_local_moe else None,
+                        early_routed=early_routed,
                     )
                     if scatter is not None:
                         shared_output = maybe_scatter_sublayer(
