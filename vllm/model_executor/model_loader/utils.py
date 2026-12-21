@@ -28,6 +28,7 @@ from vllm.model_executor.model_loader.reload import record_metadata_for_reloadin
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
+from vllm.model_executor.offloader.base import copy_to_pinned_cpu_tensor
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
     weights_already_processed,
@@ -334,11 +335,12 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
             if name in uva_offloaded_parameters and not getattr(
                 p, "_vllm_is_uva_offloaded", False
             ):
-                cpu_data = torch.empty_like(
-                    p.data, device="cpu", pin_memory=use_pin_memory
-                ).copy_(p.data)
+                cpu_data, backing = copy_to_pinned_cpu_tensor(
+                    p.data, pin_memory=use_pin_memory
+                )
                 p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
+                p._vllm_uva_backing = backing
 
 
 @contextmanager

@@ -2,12 +2,17 @@
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <map>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "humming_cpu_moe_shared.h"
@@ -30,24 +35,45 @@ static inline float round_to_bf16_f32(float x) {
     return f;
 }
 
-// Verified bit-exact (max_abs_diff=0.0) sequential K-outer Humming SM86 MXFP4 AVX2 GEMM.
-// Reads directly from Humming's repacked UVA host bank (0 GiB extra RAM).
-// W_hm: [K/16, 2*N] int32; S_hm: [K/32, N] uint8.
-template <int M>
-static void humming_mxfp4_gemm_seq(
-    const float* __restrict__ X,
-    const int32_t* __restrict__ W_hm,
-    const uint8_t* __restrict__ S_hm,
-    float* __restrict__ Y,
-    int N, int K,
-    bool apply_clamped_relu2
-) {
-    const int n_tiles = N / 64;
-    const int k_tiles = K / 16;
-    const int out_stride = 2 * N;
+constexpr int MAX_CCX = 16;
+constexpr int MAX_TASKS = 128;
 
-    alignas(32) float acc_buf[4096 * M];
-    std::memset(acc_buf, 0, sizeof(float) * size_t(N) * M);
+struct CpuMoeTask {
+    int task_id;
+    int miss_idx;
+    int nt_beg;
+    int nt_end;
+};
+
+// Fused single-pass chunk kernel. Phase A computes the exact Humming SM86
+// MXFP4 w13 GEMM on N-tiles [nt_beg, nt_end) across all K-tiles, applies
+// clamped_relu2, and writes h_slice. Phase B computes the w2 GEMM on the
+// chunk's K-tiles [nt_beg*4, nt_end*4) reading activations straight from
+// h_slice, so there is zero barrier between w13 and w2. Summing partial_Y
+// over all chunks of an expert equals the exact full w2 output.
+template <int M>
+static void humming_mxfp4_fused_chunk(
+    const float* __restrict__ X,
+    const int32_t* __restrict__ W13,
+    const uint8_t* __restrict__ S13,
+    const int32_t* __restrict__ W2,
+    const uint8_t* __restrict__ S2,
+    float* __restrict__ partial_Y,
+    int N1, int K1,
+    int nt_beg, int nt_end
+) {
+    const int nt_cnt = nt_end - nt_beg;
+    const int k_tiles = K1 / 16;
+    const int out_tiles = K1 / 64;
+
+    alignas(32) float h_slice[CPU_MOE_MAX_M * 4096];
+    std::memset(h_slice, 0, sizeof(float) * size_t(M) * nt_cnt * 64);
+    // Per-(nl,r) accumulators in [M,8] layout; sizes bound nt_cnt <= 64
+    // and out_tiles <= 12 (K1 <= 768).
+    alignas(32) float acc_w13[64 * 64 * M];
+    std::memset(acc_w13, 0, sizeof(float) * size_t(nt_cnt) * 64 * M);
+    alignas(32) float acc_w2[12 * 64 * M];
+    std::memset(acc_w2, 0, sizeof(float) * size_t(out_tiles) * 64 * M);
 
     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m128i mask = _mm_set1_epi8(0x0F);
@@ -55,19 +81,20 @@ static void humming_mxfp4_gemm_seq(
     const __m128i shuf_k0 = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
     const __m128i shuf_k1 = _mm_setr_epi8(2, 3, 6, 7, 10, 11, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1);
 
+    // Phase A: w13 on N-tiles [nt_beg, nt_end), kt = 0..K1/16-1.
     for (int kt = 0; kt < k_tiles; kt += 2) {
         const int k_grp = kt >> 1;
-        const uint8_t* sc_row = S_hm + size_t(k_grp) * N;
-        const int32_t* w_row0 = W_hm + size_t(kt) * out_stride;
-        const int32_t* w_row1 = W_hm + size_t(kt + 1) * out_stride;
+        const uint8_t* sc_row = S13 + size_t(k_grp) * N1;
+        const int32_t* w_row0 = W13 + size_t(kt) * (2 * N1);
+        const int32_t* w_row1 = W13 + size_t(kt + 1) * (2 * N1);
         const int k_off0 = kt * 16;
         const int k_off1 = (kt + 1) * 16;
 
-        for (int nt = 0; nt < n_tiles; ++nt) {
+        for (int nl = 0; nl < nt_cnt; ++nl) {
+            const int nt = nt_beg + nl;
             const uint8_t* sc_tile = sc_row + nt * 64;
             const int32_t* w0_tile = w_row0 + nt * 128;
             const int32_t* w1_tile = w_row1 + nt * 128;
-            float* acc_tile = acc_buf + nt * 64 * M;
 
             for (int r = 0; r < 8; ++r) {
                 __m128i sb = _mm_loadl_epi64((const __m128i*)(sc_tile + r * 8));
@@ -92,7 +119,7 @@ static void humming_mxfp4_gemm_seq(
                         __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vh, shuf_k1)));
                         const int kb = ko[sub] + kp * 2;
                         for (int m = 0; m < M; ++m) {
-                            const float* xm = X + m * K + kb;
+                            const float* xm = X + m * K1 + kb;
                             __m256 a = gacc[m];
                             a = _mm256_fmadd_ps(w0, _mm256_broadcast_ss(xm + 0), a);
                             a = _mm256_fmadd_ps(w1, _mm256_broadcast_ss(xm + 1), a);
@@ -102,47 +129,224 @@ static void humming_mxfp4_gemm_seq(
                         }
                     }
                 }
-                float* ar = acc_tile + r * 8 * M;
                 for (int m = 0; m < M; ++m) {
-                    __m256 cur = _mm256_load_ps(ar + m * 8);
-                    _mm256_store_ps(ar + m * 8, _mm256_fmadd_ps(gacc[m], vsc, cur));
+                    float* ar = acc_w13 + (size_t(nl) * 64 + r * 8) * M + m * 8;
+                    _mm256_store_ps(ar, _mm256_fmadd_ps(gacc[m], vsc, _mm256_load_ps(ar)));
                 }
             }
         }
     }
 
-    for (int nt = 0; nt < n_tiles; ++nt) {
-        const float* acc_tile = acc_buf + nt * 64 * M;
-        for (int m = 0; m < M; ++m) {
-            float* ym = Y + m * N + nt * 64;
+    // Transpose acc_w13 into h_slice, applying the exact clamped_relu2
+    // epilogue with round-to-bf16 once per element.
+    for (int nl = 0; nl < nt_cnt; ++nl) {
+        const float* abase = acc_w13 + size_t(nl) * 64 * M;
+        for (int i = 0; i < 8; ++i) {
             for (int r = 0; r < 8; ++r) {
-                const float* ar = acc_tile + r * 8 * M + m * 8;
-                if (apply_clamped_relu2) {
-                    for (int i = 0; i < 8; ++i) {
-                        float u = ar[i];
-                        if (u > 0.0f) {
-                            float clamped = round_to_bf16_f32(16.0f * tanhf(u * 0.0625f));
-                            ym[i * 8 + r] = round_to_bf16_f32(clamped * clamped);
-                        } else {
-                            ym[i * 8 + r] = 0.0f;
+                const float* ar = abase + (r * 8) * M + i;
+                for (int m = 0; m < M; ++m) {
+                    const float u = ar[m * 8];
+                    float v = 0.0f;
+                    if (u > 0.0f) {
+                        const float clamped = round_to_bf16_f32(16.0f * tanhf(u * 0.0625f));
+                        v = round_to_bf16_f32(clamped * clamped);
+                    }
+                    h_slice[m * (nt_cnt * 64) + nl * 64 + i * 8 + r] = v;
+                }
+            }
+        }
+    }
+
+    // Phase B: w2 on K-tiles [nt_beg*4, nt_end*4) step 2 across all output
+    // tiles of K1. k_grp = kt >> 1 indexes S2 + k_grp * K1. Activations are
+    // read from h_slice at local offset (kt - nt_beg*4)*16 + kp*2 (+8 vh)
+    // and are identical for every output tile.
+    for (int kt = nt_beg * 4; kt < nt_end * 4; kt += 2) {
+        const int k_grp = kt >> 1;
+        const uint8_t* sc_row = S2 + size_t(k_grp) * K1;
+        const int32_t* w_row0 = W2 + size_t(kt) * (2 * K1);
+        const int32_t* w_row1 = W2 + size_t(kt + 1) * (2 * K1);
+
+        for (int nt2 = 0; nt2 < out_tiles; ++nt2) {
+            const uint8_t* sc_tile = sc_row + nt2 * 64;
+            const int32_t* w0_tile = w_row0 + nt2 * 128;
+            const int32_t* w1_tile = w_row1 + nt2 * 128;
+
+            for (int r = 0; r < 8; ++r) {
+                __m128i sb = _mm_loadl_epi64((const __m128i*)(sc_tile + r * 8));
+                __m256 vsc = _mm256_mul_ps(
+                    half,
+                    _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu8_epi32(sb), 23))
+                );
+
+                __m256 gacc[M];
+                for (int m = 0; m < M; ++m) gacc[m] = _mm256_setzero_ps();
+
+                const int32_t* wp[2] = {w0_tile + r * 16, w1_tile + r * 16};
+                for (int sub = 0; sub < 2; ++sub) {
+                    for (int kp = 0; kp < 4; ++kp) {
+                        __m128i pk = _mm_loadu_si128((const __m128i*)(wp[sub] + kp * 4));
+                        __m128i vl = _mm_shuffle_epi8(lut, _mm_and_si128(pk, mask));
+                        __m128i vh = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(pk, 4), mask));
+                        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vl, shuf_k0)));
+                        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vl, shuf_k1)));
+                        __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vh, shuf_k0)));
+                        __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vh, shuf_k1)));
+                        const int lk = (kt - nt_beg * 4) * 16 + sub * 16 + kp * 2;
+                        for (int m = 0; m < M; ++m) {
+                            const float* xm = h_slice + m * (nt_cnt * 64) + lk;
+                            __m256 a = gacc[m];
+                            a = _mm256_fmadd_ps(w0, _mm256_broadcast_ss(xm + 0), a);
+                            a = _mm256_fmadd_ps(w1, _mm256_broadcast_ss(xm + 1), a);
+                            a = _mm256_fmadd_ps(w2, _mm256_broadcast_ss(xm + 8), a);
+                            a = _mm256_fmadd_ps(w3, _mm256_broadcast_ss(xm + 9), a);
+                            gacc[m] = a;
                         }
                     }
-                } else {
-                    for (int i = 0; i < 8; ++i) ym[i * 8 + r] = ar[i];
+                }
+                for (int m = 0; m < M; ++m) {
+                    float* ar = acc_w2 + (size_t(nt2) * 64 + r * 8) * M + m * 8;
+                    _mm256_store_ps(ar, _mm256_fmadd_ps(gacc[m], vsc, _mm256_load_ps(ar)));
+                }
+            }
+        }
+    }
+
+    // Transpose acc_w2 into partial_Y, overwriting it completely.
+    for (int nt2 = 0; nt2 < out_tiles; ++nt2) {
+        const float* abase = acc_w2 + size_t(nt2) * 64 * M;
+        for (int i = 0; i < 8; ++i) {
+            for (int r = 0; r < 8; ++r) {
+                const float* ar = abase + (r * 8) * M + i;
+                for (int m = 0; m < M; ++m) {
+                    partial_Y[m * K1 + nt2 * 64 + i * 8 + r] = ar[m * 8];
                 }
             }
         }
     }
 }
 
-static void dispatch_gemm(
-    int M_eff, const float* X, const int32_t* W, const uint8_t* S,
-    float* Y, int N, int K, bool relu2
+static void dispatch_fused_chunk(
+    int m_pad, const float* X, const int32_t* W13, const uint8_t* S13,
+    const int32_t* W2, const uint8_t* S2, float* partial_Y,
+    int N1, int K1, int nt_beg, int nt_end
 ) {
-    if (M_eff == 1) humming_mxfp4_gemm_seq<1>(X, W, S, Y, N, K, relu2);
-    else if (M_eff == 2) humming_mxfp4_gemm_seq<2>(X, W, S, Y, N, K, relu2);
-    else if (M_eff <= 4) humming_mxfp4_gemm_seq<4>(X, W, S, Y, N, K, relu2);
-    else humming_mxfp4_gemm_seq<8>(X, W, S, Y, N, K, relu2);
+    switch (m_pad) {
+        case 1:
+            humming_mxfp4_fused_chunk<1>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+            break;
+        case 2:
+            humming_mxfp4_fused_chunk<2>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+            break;
+        case 4:
+            humming_mxfp4_fused_chunk<4>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+            break;
+        default:
+            humming_mxfp4_fused_chunk<8>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+            break;
+    }
+}
+
+// Parse a sysfs CPU list like "0-3,8-11" into individual CPU ids.
+static std::vector<int> parse_cpu_list(const std::string& s) {
+    std::vector<int> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == ',')) ++i;
+        if (i >= s.size()) break;
+        int a = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            a = a * 10 + int(s[i] - '0');
+            ++i;
+        }
+        int b = a;
+        if (i < s.size() && s[i] == '-') {
+            ++i;
+            b = 0;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                b = b * 10 + int(s[i] - '0');
+                ++i;
+            }
+        }
+        for (int c = a; c <= b; ++c) out.push_back(c);
+    }
+    return out;
+}
+
+// Discover physical cores (lowest CPU id per thread-sibling set) and group
+// them by L3 cache (CCX) via sysfs. Also records the full shared_cpu_list
+// per CCX (all physical cores plus their SMT siblings). Returns false when
+// sysfs is unavailable.
+static bool discover_topology(std::vector<int>& cores,
+                              std::vector<std::vector<int>>& ccx_groups,
+                              std::vector<std::vector<int>>& ccx_all_cpus) {
+    std::vector<int> cpus;
+    DIR* dir = opendir("/sys/devices/system/cpu");
+    if (!dir) return false;
+    struct dirent* de;
+    while ((de = readdir(dir)) != nullptr) {
+        if (std::strncmp(de->d_name, "cpu", 3) != 0) continue;
+        int cpu = 0;
+        bool ok = false;
+        for (const char* p = de->d_name + 3; *p >= '0' && *p <= '9'; ++p) {
+            cpu = cpu * 10 + (*p - '0');
+            ok = true;
+        }
+        if (!ok) continue;
+        cpus.push_back(cpu);
+    }
+    closedir(dir);
+    std::sort(cpus.begin(), cpus.end());
+
+    std::vector<std::vector<int>> siblings;
+    for (int cpu : cpus) {
+        char path[256];
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        std::ifstream f(path);
+        if (!f.is_open()) continue;
+        std::string s;
+        std::getline(f, s);
+        std::vector<int> v = parse_cpu_list(s);
+        if (v.empty()) continue;
+        bool dup = false;
+        for (const auto& set : siblings) {
+            if (set[0] == v[0]) { dup = true; break; }
+        }
+        if (!dup) siblings.push_back(v);
+    }
+    if (siblings.empty()) return false;
+    std::sort(siblings.begin(), siblings.end(),
+              [](const std::vector<int>& a, const std::vector<int>& b) { return a[0] < b[0]; });
+
+    std::map<int, std::vector<int>> groups;
+    std::map<int, std::vector<int>> all_cpus;
+    for (const auto& set : siblings) {
+        char path[256];
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", set[0]);
+        std::ifstream f(path);
+        if (!f.is_open()) return false;
+        std::string s;
+        std::getline(f, s);
+        std::vector<int> v = parse_cpu_list(s);
+        if (v.empty()) return false;
+        groups[v[0]].push_back(set[0]);
+        // shared_cpu_list is identical for every core in the same L3.
+        all_cpus[v[0]] = std::move(v);
+    }
+    ccx_groups.clear();
+    ccx_all_cpus.clear();
+    for (auto& kv : groups) {
+        std::sort(kv.second.begin(), kv.second.end());
+        ccx_groups.push_back(std::move(kv.second));
+        ccx_all_cpus.push_back(std::move(all_cpus[kv.first]));
+    }
+    cores.clear();
+    for (const auto& g : ccx_groups) {
+        for (int c : g) cores.push_back(c);
+    }
+    return true;
 }
 
 struct CpuMoePoolState {
@@ -150,71 +354,104 @@ struct CpuMoePoolState {
     std::vector<CpuMoeLayerDesc> layers;
     int num_threads = 12;
     std::atomic<bool> stop{false};
-    std::atomic<uint64_t> work_cursor{0};
-    std::atomic<int> completed_experts{0};
-    uint64_t cur_epoch = 0;
+    std::atomic<uint64_t> cur_epoch{0};
     int cur_n_miss = 0;
+    int num_ccx = 1;
+    std::vector<int> physical_cores;
+    std::vector<int> thread_ccx;
+    std::vector<std::vector<int>> ccx_groups;
+    std::vector<std::vector<int>> ccx_all_cpus;
     alignas(64) float x_f32[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
-    alignas(64) float expert_y[CPU_MOE_MAX_MISS][CPU_MOE_MAX_M * CPU_MOE_MAX_K];
+    alignas(64) float partial_y[MAX_TASKS][CPU_MOE_MAX_M * CPU_MOE_MAX_K];
+    CpuMoeTask cur_tasks[MAX_TASKS];
+    CpuMoeTask ccx_tasks[2][MAX_CCX][MAX_TASKS];
+    int ccx_count[2][MAX_CCX];
+    std::atomic<uint64_t> ccx_cursor[MAX_CCX];
+    std::atomic<int> completed_tasks{0};
     std::vector<std::thread> threads;
 
-    // Pin this thread to one physical core, cycling across all 12.
+    // Pin this thread to its entire L3 CCX CPU mask (all CPUs sharing that
+    // L3, i.e. physical cores plus their SMT siblings). A foreign process
+    // briefly using one core of the CCX therefore cannot preempt this
+    // thread, avoiding 10-15ms CFS tail spikes while keeping 100% CCX
+    // locality. Falls back to a single physical core if the mask is empty.
     void pin_thread(int tid) {
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
-        CPU_SET(tid % 12, &cpuset);
+        const std::vector<int>& ccx_cpus = ccx_all_cpus[thread_ccx[tid]];
+        if (ccx_cpus.empty()) {
+            CPU_SET(physical_cores[tid % physical_cores.size()], &cpuset);
+        } else {
+            for (int cpu : ccx_cpus) CPU_SET(cpu, &cpuset);
+        }
         pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
     }
 
-    // Lock-free claim: work_cursor packs (epoch << 32) | idx. Returns false
-    // when no claimable work remains; otherwise runs that expert's GEMMs.
-    bool try_claim_and_run_one(uint64_t expected_ep, bool any_epoch,
-                               float* x_loc, float* h_loc) {
-        for (;;) {
-            uint64_t cur = work_cursor.load(std::memory_order_acquire);
-            const uint32_t ep = static_cast<uint32_t>(cur >> 32);
-            const uint32_t idx = static_cast<uint32_t>(cur & 0xFFFFFFFFu);
-            if (ep == 0 || idx >= static_cast<uint32_t>(cur_n_miss)) return false;
-            if (!any_epoch && ep != static_cast<uint32_t>(expected_ep)) return false;
-            if (!work_cursor.compare_exchange_weak(cur, cur + 1, std::memory_order_acquire,
-                                                   std::memory_order_relaxed)) {
-                continue;
-            }
+    // Run one chunk task: w13 on [nt_beg, nt_end) fused with w2 on
+    // [nt_beg*4, nt_end*4), accumulating into partial_y[task_id].
+    void run_task(const CpuMoeTask& task, float* x_loc) {
+        const CpuMoeLayerDesc& L = layers[mb->layer_idx];
+        const int K1 = L.K1;
+        const int N1 = L.N1;
+        const size_t w13_stride = size_t(K1 / 16) * (2 * N1);
+        const size_t s13_stride = size_t(K1 / 32) * N1;
+        const size_t w2_stride = size_t(N1 / 16) * (2 * K1);
+        const size_t s2_stride = size_t(N1 / 32) * K1;
 
-            const CpuMoeLayerDesc& L = layers[mb->layer_idx];
-            const int K1 = L.K1;
-            const int N1 = L.N1;
-            const size_t w13_stride = size_t(K1 / 16) * (2 * N1);
-            const size_t s13_stride = size_t(K1 / 32) * N1;
-            const size_t w2_stride = size_t(N1 / 16) * (2 * K1);
-            const size_t s2_stride = size_t(N1 / 32) * K1;
-
-            const int e = mb->miss_eids[idx];
-            const int nt = mb->miss_ntoks[idx];
-            if (nt > 0) {
-                const int m_pad = (nt == 1) ? 1 : (nt == 2 ? 2 : (nt <= 4 ? 4 : 8));
-                if (m_pad > nt) std::memset(x_loc + nt * K1, 0, sizeof(float) * (m_pad - nt) * K1);
-                for (int t = 0; t < nt; ++t) {
-                    const int tok = mb->miss_toks[idx][t];
-                    std::memcpy(x_loc + t * K1, x_f32 + tok * K1, sizeof(float) * K1);
-                }
-                dispatch_gemm(m_pad, x_loc, L.w13 + size_t(e) * w13_stride,
-                              L.s13 + size_t(e) * s13_stride, h_loc, N1, K1, true);
-                dispatch_gemm(m_pad, h_loc, L.w2 + size_t(e) * w2_stride,
-                              L.s2 + size_t(e) * s2_stride, expert_y[idx], K1, N1, false);
-            }
-            completed_experts.fetch_add(1, std::memory_order_release);
-            return true;
+        const int e = mb->miss_eids[task.miss_idx];
+        const int nt = mb->miss_ntoks[task.miss_idx];
+        const int m_pad = (nt == 1) ? 1 : (nt == 2 ? 2 : (nt <= 4 ? 4 : 8));
+        if (m_pad > nt) {
+            std::memset(x_loc + nt * K1, 0, sizeof(float) * (m_pad - nt) * K1);
         }
+        for (int t = 0; t < nt; ++t) {
+            const int tok = mb->miss_toks[task.miss_idx][t];
+            std::memcpy(x_loc + t * K1, x_f32 + tok * K1, sizeof(float) * K1);
+        }
+        dispatch_fused_chunk(m_pad, x_loc,
+                             L.w13 + size_t(e) * w13_stride,
+                             L.s13 + size_t(e) * s13_stride,
+                             L.w2 + size_t(e) * w2_stride,
+                             L.s2 + size_t(e) * s2_stride,
+                             partial_y[task.task_id], N1, K1,
+                             task.nt_beg, task.nt_end);
+        completed_tasks.fetch_add(1, std::memory_order_release);
+    }
+
+    // Lock-free claim from per-CCX queues: own CCX first, then steal from
+    // (my_ccx + d) % num_ccx for d = 1..num_ccx-1. The cursor packs
+    // (epoch << 32) | local_idx, so a stale-epoch claim fails the CAS.
+    bool try_claim_task(int tid, float* x_loc) {
+        const int my_ccx = thread_ccx[tid];
+        const uint64_t epoch = cur_epoch.load(std::memory_order_acquire);
+        if (epoch == 0) return false;
+        const int bank = static_cast<int>(epoch & 1);
+        for (int d = 0; d < num_ccx; ++d) {
+            const int c = (my_ccx + d) % num_ccx;
+            for (;;) {
+                uint64_t cur = ccx_cursor[c].load(std::memory_order_acquire);
+                const uint32_t ep = static_cast<uint32_t>(cur >> 32);
+                const uint32_t idx = static_cast<uint32_t>(cur & 0xFFFFFFFFu);
+                if (ep != static_cast<uint32_t>(epoch)) break;
+                if (idx >= static_cast<uint32_t>(ccx_count[bank][c])) break;
+                const uint64_t next = (epoch << 32) | (uint64_t(idx) + 1);
+                if (!ccx_cursor[c].compare_exchange_weak(cur, next, std::memory_order_acquire,
+                                                         std::memory_order_relaxed)) {
+                    continue;
+                }
+                run_task(ccx_tasks[bank][c][idx], x_loc);
+                return true;
+            }
+        }
+        return false;
     }
 
     void worker_loop(int tid) {
         pin_thread(tid);
-        alignas(32) float x_loc[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
-        alignas(32) float h_loc[CPU_MOE_MAX_M * 4096];
+        alignas(64) float x_loc[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
         int idle_spins = 0;
         while (!stop.load(std::memory_order_relaxed)) {
-            if (try_claim_and_run_one(0, true, x_loc, h_loc)) {
+            if (try_claim_task(tid, x_loc)) {
                 idle_spins = 0;
                 continue;
             }
@@ -228,8 +465,7 @@ struct CpuMoePoolState {
 
     void master_loop() {
         pin_thread(0);
-        alignas(32) float x_loc[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
-        alignas(32) float h_loc[CPU_MOE_MAX_M * 4096];
+        alignas(64) float x_loc[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
         uint32_t last_seq = 0;
         int idle_spins = 0;
         while (!stop.load(std::memory_order_relaxed)) {
@@ -246,29 +482,84 @@ struct CpuMoePoolState {
             last_seq = seq;
 
             const int M = mb->M;
-            const int K1 = layers[mb->layer_idx].K1;
+            const CpuMoeLayerDesc& L = layers[mb->layer_idx];
+            const int K1 = L.K1;
+            const int N1 = L.N1;
             const int total_x = M * K1;
             for (int i = 0; i < total_x; ++i) x_f32[i] = bf16_to_f32(mb->x_bf16[i]);
 
             cur_n_miss = mb->n_miss_experts;
-            completed_experts.store(0, std::memory_order_relaxed);
-            ++cur_epoch;
-            work_cursor.store(cur_epoch << 32, std::memory_order_release);
+            if (cur_n_miss <= 0) {
+                std::memset(mb->y_f32, 0, sizeof(float) * total_x);
+                std::atomic_thread_fence(std::memory_order_release);
+                __atomic_store_n(&mb->done, seq, __ATOMIC_RELEASE);
+                continue;
+            }
 
-            while (try_claim_and_run_one(cur_epoch, false, x_loc, h_loc)) {}
-            while (completed_experts.load(std::memory_order_acquire) < cur_n_miss) {
+            // Adaptive chunking: keep per-expert parallelism inside the home
+            // CCX when many experts are in flight; fan out across all CCXs
+            // when a few experts need every core.
+            const int total_nt = N1 / 64;
+            int chunks;
+            if (cur_n_miss <= 6) {
+                chunks = std::min(total_nt, std::max(1, num_threads / cur_n_miss));
+            } else {
+                chunks = 1;
+            }
+            chunks = std::min(chunks, MAX_TASKS / cur_n_miss);
+            if (chunks < 1) chunks = 1;
+            const bool round_robin = chunks > (num_threads / std::max(1, num_ccx));
+
+            // Publish tasks into per-CCX lock-free queues, double-buffered by
+            // epoch parity. Counts are written before the cursors, and
+            // cur_epoch is published last, so a claim can only observe fully
+            // published queues; the inactive bank is untouched until epoch+2.
+            const uint64_t next_epoch = cur_epoch.load(std::memory_order_relaxed) + 1;
+            const int bank = static_cast<int>(next_epoch & 1);
+            for (int c = 0; c < num_ccx; ++c) {
+                ccx_count[bank][c] = 0;
+            }
+            int total_tasks = 0;
+            for (int e = 0; e < cur_n_miss; ++e) {
+                int ccx = (size_t(mb->layer_idx) * 512 + size_t(mb->miss_eids[e])) % size_t(num_ccx);
+                for (int c = 0; c < chunks; ++c) {
+                    CpuMoeTask task;
+                    task.task_id = total_tasks;
+                    task.miss_idx = e;
+                    task.nt_beg = c * total_nt / chunks;
+                    task.nt_end = (c + 1) * total_nt / chunks;
+                    const int q = ccx_count[bank][ccx];
+                    ccx_tasks[bank][ccx][q] = task;
+                    cur_tasks[total_tasks] = task;
+                    ccx_count[bank][ccx] = q + 1;
+                    ++total_tasks;
+                    if (round_robin) ccx = (ccx + 1) % num_ccx;
+                }
+            }
+            completed_tasks.store(0, std::memory_order_relaxed);
+            const uint64_t epoch_hi = next_epoch << 32;
+            for (int c = 0; c < num_ccx; ++c) {
+                ccx_cursor[c].store(epoch_hi, std::memory_order_release);
+            }
+            cur_epoch.store(next_epoch, std::memory_order_release);
+
+            // The master helps as a worker, then waits for all tasks.
+            while (try_claim_task(0, x_loc)) {}
+            while (completed_tasks.load(std::memory_order_acquire) < total_tasks) {
                 _mm_pause();
             }
 
+            // Accumulate every task's partial_y, weighted by miss_weights.
             float* out = mb->y_f32;
             std::memset(out, 0, sizeof(float) * total_x);
-            for (int idx = 0; idx < cur_n_miss; ++idx) {
-                const int nt = mb->miss_ntoks[idx];
+            for (int task_id = 0; task_id < total_tasks; ++task_id) {
+                const CpuMoeTask& task = cur_tasks[task_id];
+                const int nt = mb->miss_ntoks[task.miss_idx];
                 for (int t = 0; t < nt; ++t) {
-                    const int tok = mb->miss_toks[idx][t];
-                    const float* src = expert_y[idx] + t * K1;
+                    const float* src = partial_y[task_id] + t * K1;
+                    const int tok = mb->miss_toks[task.miss_idx][t];
                     float* dst = out + tok * K1;
-                    const __m256 vw = _mm256_set1_ps(mb->miss_weights[idx][t]);
+                    const __m256 vw = _mm256_set1_ps(mb->miss_weights[task.miss_idx][t]);
                     for (int d = 0; d < K1; d += 8) {
                         __m256 a = _mm256_loadu_ps(dst + d);
                         _mm256_storeu_ps(dst + d, _mm256_fmadd_ps(_mm256_loadu_ps(src + d), vw, a));
@@ -293,6 +584,44 @@ void cpu_moe_pool_start(CpuMoeMailbox* mb, const CpuMoeLayerDesc* layers, int nu
     g_pool->mb = mb;
     g_pool->layers.assign(layers, layers + num_layers);
     g_pool->num_threads = num_threads > 0 ? num_threads : 12;
+
+    // Physical-core / L3-CCX discovery via sysfs; fall back to linear
+    // 0..num_threads-1 with a single CCX when sysfs is unavailable.
+    if (!discover_topology(g_pool->physical_cores, g_pool->ccx_groups,
+                           g_pool->ccx_all_cpus)) {
+        g_pool->physical_cores.clear();
+        for (int t = 0; t < g_pool->num_threads; ++t) g_pool->physical_cores.push_back(t);
+        g_pool->ccx_groups.clear();
+        g_pool->ccx_groups.push_back(g_pool->physical_cores);
+        g_pool->ccx_all_cpus.clear();
+        g_pool->ccx_all_cpus.push_back(g_pool->physical_cores);
+    }
+    g_pool->num_ccx = static_cast<int>(g_pool->ccx_groups.size());
+    if (g_pool->num_ccx > MAX_CCX) {
+        g_pool->ccx_groups.resize(MAX_CCX);
+        g_pool->ccx_all_cpus.resize(MAX_CCX);
+        g_pool->num_ccx = MAX_CCX;
+    }
+    if (g_pool->num_ccx < 1) g_pool->num_ccx = 1;
+    g_pool->thread_ccx.resize(g_pool->num_threads);
+    for (int t = 0; t < g_pool->num_threads; ++t) {
+        const int core = g_pool->physical_cores[t % g_pool->physical_cores.size()];
+        int ccx = 0;
+        for (int c = 0; c < g_pool->num_ccx; ++c) {
+            if (std::find(g_pool->ccx_groups[c].begin(), g_pool->ccx_groups[c].end(), core)
+                    != g_pool->ccx_groups[c].end()) {
+                ccx = c;
+                break;
+            }
+        }
+        g_pool->thread_ccx[t] = ccx;
+    }
+    for (int c = 0; c < MAX_CCX; ++c) {
+        g_pool->ccx_count[0][c] = 0;
+        g_pool->ccx_count[1][c] = 0;
+        g_pool->ccx_cursor[c].store(0, std::memory_order_relaxed);
+    }
+
     g_pool->threads.reserve(g_pool->num_threads);
     g_pool->threads.emplace_back(&CpuMoePoolState::master_loop, g_pool);
     for (int t = 1; t < g_pool->num_threads; ++t) {

@@ -4,12 +4,16 @@
 # https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/utils/offloader.py
 """Base classes for model parameter offloading."""
 
+import ctypes
+import mmap
 import os
+import sys
 
 from abc import ABC, abstractmethod
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
+import torch
 import torch.nn as nn
 
 import vllm.envs as envs
@@ -31,6 +35,117 @@ def should_pin_memory() -> bool:
     """
     return (
         is_pin_memory_available() and not envs.VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY
+    )
+
+
+class _ThpPinnedBacking:
+    """Backing resources for a transparent-huge-page-pinned CPU tensor."""
+
+    def __init__(self, cpu_tensor: torch.Tensor, mv: memoryview, mm: Any,
+                 registered_chunks: list[tuple[int, int]]):
+        self._cpu_tensor = cpu_tensor
+        self._mv = mv
+        self._mm = mm
+        self._registered_chunks = registered_chunks
+
+    def __del__(self):
+        try:
+            del self._cpu_tensor
+        except Exception:
+            pass
+        try:
+            del self._mv
+        except Exception:
+            pass
+        try:
+            cudart = torch.cuda.cudart()
+            for addr, _ in self._registered_chunks:
+                try:
+                    cudart.cudaHostUnregister(addr)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            self._mm.close()
+        except Exception:
+            pass
+
+
+def copy_to_pinned_cpu_tensor(
+    src: torch.Tensor, pin_memory: bool
+) -> tuple[torch.Tensor, Any | None]:
+    """Copy ``src`` to a CPU tensor, optionally pinned.
+
+    When possible, uses a 2 MiB-aligned anonymous mmap with MADV_HUGEPAGE so
+    the copy faults in transparent huge pages, and pins the whole buffer with
+    CUDA as one contiguous memobj. On any failure, falls back to torch's
+    standard pinned allocation.
+    """
+    if (
+        pin_memory
+        and sys.platform == "linux"
+        and src.nbytes >= 2 * 1024 * 1024
+        and os.getenv("VLLM_OFFLOAD_HUGEPAGE", "1").strip().lower()
+        not in ("0", "false", "no")
+    ):
+        mm = None
+        mv = None
+        cpu_tensor = None
+        registered_chunks = []
+        cudart = None
+        try:
+            mm = mmap.mmap(
+                -1,
+                src.nbytes + 2 * 1024 * 1024,
+                flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            )
+            base = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            offset = (-base) % (2 * 1024 * 1024)
+            aligned_addr = base + offset
+            ctypes.CDLL("libc.so.6").madvise(
+                ctypes.c_void_p(aligned_addr),
+                ctypes.c_size_t(src.nbytes),
+                14,
+            )
+            mv = memoryview(mm)[offset:offset + src.nbytes]
+            cpu_tensor = (
+                torch.frombuffer(mv, dtype=torch.uint8)
+                .view(src.dtype)
+                .reshape(src.shape)
+            )
+            cpu_tensor.copy_(src)
+            cudart = torch.cuda.cudart()
+            if cudart.cudaHostRegister(aligned_addr, src.nbytes, 2) != 0:
+                raise RuntimeError("cudaHostRegister failed")
+            registered_chunks.append((aligned_addr, src.nbytes))
+            return (
+                cpu_tensor,
+                _ThpPinnedBacking(cpu_tensor, mv, mm, registered_chunks),
+            )
+        except Exception:
+            if cudart is not None:
+                for addr, _ in registered_chunks:
+                    try:
+                        cudart.cudaHostUnregister(addr)
+                    except Exception:
+                        pass
+            try:
+                del cpu_tensor
+            except Exception:
+                pass
+            try:
+                del mv
+            except Exception:
+                pass
+            try:
+                mm.close()
+            except Exception:
+                pass
+    return (
+        torch.empty_like(src, device="cpu", pin_memory=pin_memory).copy_(src),
+        None,
     )
 
 
