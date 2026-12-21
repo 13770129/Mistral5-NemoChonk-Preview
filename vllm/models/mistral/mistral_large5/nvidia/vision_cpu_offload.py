@@ -100,7 +100,7 @@ class VisionStreamingOffload:
             for root in mods:
                 for sub in root.modules():
                     for pname, param in list(sub._parameters.items()):
-                        if param is None or id(param) in seen:
+                        if param is None or param.is_meta or id(param) in seen:
                             continue
                         seen.add(id(param))
                         if param.device.type == "cuda":
@@ -110,7 +110,7 @@ class VisionStreamingOffload:
                         param.data = pinned
                         entries.append((sub, pname, True, pinned))
                     for bname, buf in list(sub._buffers.items()):
-                        if buf is None or id(buf) in seen:
+                        if buf is None or buf.is_meta or id(buf) in seen:
                             continue
                         seen.add(id(buf))
                         if buf.device.type == "cuda":
@@ -120,6 +120,15 @@ class VisionStreamingOffload:
                         sub._buffers[bname] = pinned
                         entries.append((sub, bname, False, pinned))
             self._stage_tensors.append(entries)
+
+        if total_bytes == 0:
+            self._stages = []
+            self._stage_tensors = []
+            self.active = False
+            logger.info(
+                "VLLM_MISTRAL_VISION_CPU_OFFLOAD=1: no materialized vision weights on this rank; skipping."
+            )
+            return
 
         self._device = dev if dev is not None else torch.device("cuda", torch.cuda.current_device())
         self._copy_stream = torch.cuda.Stream(device=self._device)

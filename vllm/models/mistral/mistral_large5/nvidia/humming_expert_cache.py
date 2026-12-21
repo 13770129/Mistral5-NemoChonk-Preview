@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from typing import Any
+
+import torch
+
+import vllm.utils.humming as _hm
+from vllm.logger import init_logger
+from vllm.models.mistral.mistral_large5.nvidia.humming_expert_cache_kernels import (
+    _classify_and_evict_kernel,
+    _fetch_experts_kernel,
+    _mark_active_kernel,
+)
+from vllm.triton_utils import triton
+
+logger = init_logger(__name__)
+
+
+class HummingExpertCache:
+    """Lossless cross-layer GPU hot-expert slot cache for HummingIndexedExperts."""
+
+    def __init__(
+        self,
+        layers_data: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        n_slots: int,
+        device: torch.device,
+    ) -> None:
+        self.device = device
+        self.num_layers = len(layers_data)
+        self.n_slots = int(n_slots)
+
+        w13_0, w2_0, s13_0, s2_0 = layers_data[0]
+        self.num_experts = int(w13_0.shape[0])
+
+        self.pool_w13 = torch.empty((self.n_slots, *w13_0.shape[1:]), dtype=w13_0.dtype, device=device)
+        self.pool_w2 = torch.empty((self.n_slots, *w2_0.shape[1:]), dtype=w2_0.dtype, device=device)
+        self.pool_s13 = torch.empty((self.n_slots, *s13_0.shape[1:]), dtype=s13_0.dtype, device=device)
+        self.pool_s2 = torch.empty((self.n_slots, *s2_0.shape[1:]), dtype=s2_0.dtype, device=device)
+
+        self.pool_w13_i32 = self.pool_w13.view(torch.int32).reshape(-1)
+        self.pool_w2_i32 = self.pool_w2.view(torch.int32).reshape(-1)
+        self.pool_s13_u8 = self.pool_s13.view(torch.uint8).reshape(-1)
+        self.pool_s2_u8 = self.pool_s2.view(torch.uint8).reshape(-1)
+
+        self.host_w13_i32 = [t[0].contiguous().view(torch.int32).reshape(-1) for t in layers_data]
+        self.host_w2_i32 = [t[1].contiguous().view(torch.int32).reshape(-1) for t in layers_data]
+        self.host_s13_u8 = [t[2].contiguous().view(torch.uint8).reshape(-1) for t in layers_data]
+        self.host_s2_u8 = [t[3].contiguous().view(torch.uint8).reshape(-1) for t in layers_data]
+
+        self.w13_elems_i32 = w13_0[0].nbytes // 4
+        self.w2_elems_i32 = w2_0[0].nbytes // 4
+        self.s13_elems_u8 = s13_0[0].nbytes
+        self.s2_elems_u8 = s2_0[0].nbytes
+
+        slot_of_cpu = torch.full((self.num_layers * self.num_experts,), -1, dtype=torch.int32)
+        owner_cpu = torch.full((self.n_slots,), -1, dtype=torch.int32)
+        usage_cpu = torch.zeros((self.n_slots,), dtype=torch.int64)
+
+        n_init = min(self.n_slots, self.num_layers * self.num_experts)
+        for slot in range(n_init):
+            l_idx = slot % self.num_layers
+            e_idx = slot // self.num_layers
+            w13, w2, s13, s2 = layers_data[l_idx]
+            self.pool_w13[slot].copy_(w13[e_idx], non_blocking=True)
+            self.pool_w2[slot].copy_(w2[e_idx], non_blocking=True)
+            self.pool_s13[slot].copy_(s13[e_idx], non_blocking=True)
+            self.pool_s2[slot].copy_(s2[e_idx], non_blocking=True)
+            key = l_idx * self.num_experts + e_idx
+            slot_of_cpu[key] = slot
+            owner_cpu[slot] = key
+            usage_cpu[slot] = 2
+        torch.cuda.synchronize(device)
+
+        self.slot_of = slot_of_cpu.to(device)
+        self.owner = owner_cpu.to(device)
+        self.usage = usage_cpu.to(device)
+        self.last_step = torch.zeros((self.n_slots,), dtype=torch.int64, device=device)
+        self.step = torch.tensor([2], dtype=torch.int64, device=device)
+        self.active_buf = torch.zeros((self.num_experts,), dtype=torch.int32, device=device)
+        self.fetch_slots = torch.empty((self.num_experts,), dtype=torch.int32, device=device)
+        self.fetch_experts = torch.empty((self.num_experts,), dtype=torch.int32, device=device)
+        self.fetch_count = torch.zeros((1,), dtype=torch.int32, device=device)
+        self.stats = torch.zeros((3,), dtype=torch.int64, device=device)
+        self.fetch_grid = min(64, torch.cuda.get_device_properties(device).multi_processor_count)
+
+    def prepare_layer(self, layer_idx: int, topk_ids: torch.Tensor) -> None:
+        flat_ids = topk_ids.reshape(-1)
+        num_routes = flat_ids.numel()
+        if num_routes == 0:
+            return
+        demote = topk_ids.size(0) >= 32
+        _mark_active_kernel[(triton.cdiv(num_routes, 256),)](
+            flat_ids, self.active_buf, num_routes, NUM_EXPERTS=self.num_experts, BLOCK_R=256, num_warps=4,
+        )
+        _classify_and_evict_kernel[(1,)](
+            self.active_buf, self.slot_of, self.owner, self.usage, self.last_step, self.step,
+            self.fetch_slots, self.fetch_experts, self.fetch_count, self.stats,
+            layer_idx, self.n_slots,
+            NUM_EXPERTS=self.num_experts, BLOCK_S=512, DEMOTE=demote,
+            HIT_BONUS=64, MAX_BONUS=512, num_warps=4,
+        )
+        _fetch_experts_kernel[(self.fetch_grid,)](
+            self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
+            self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
+            self.host_s13_u8[layer_idx], self.pool_s13_u8, self.s13_elems_u8,
+            self.host_s2_u8[layer_idx], self.pool_s2_u8, self.s2_elems_u8,
+            self.fetch_slots, self.fetch_experts, self.fetch_count,
+            BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
+        )
+
+    def remap_expert_ids(self, layer_idx: int, expert_ids: torch.Tensor) -> torch.Tensor:
+        base = layer_idx * self.num_experts
+        layer_slots = self.slot_of[base : base + self.num_experts]
+        valid = (expert_ids >= 0) & (expert_ids < self.num_experts)
+        safe_idx = expert_ids.clamp(0, self.num_experts - 1).long()
+        mapped = layer_slots[safe_idx].clamp_min(0)
+        return torch.where(valid, mapped, expert_ids)
+
+
+def maybe_init_humming_expert_cache(
+    model: torch.nn.Module, vllm_config: Any
+) -> HummingExpertCache | None:
+    if os.getenv("VLLM_HUMMING_EXPERT_CACHE", "auto").strip().lower() == "0":
+        return None
+    from vllm.distributed.parallel_state import (
+        get_pp_group,
+        model_parallel_is_initialized,
+    )
+    from vllm.distributed.pp_auto_topology import get_cached_pp_topology_plan
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingIndexedExperts,
+    )
+
+    matched = []
+    for name, m in model.named_modules():
+        qm = getattr(m, "quant_method", None)
+        mk = getattr(qm, "moe_kernel", None) if qm is not None else None
+        fe = getattr(mk, "fused_experts", None) if mk is not None else None
+        w13 = getattr(m, "w13_weight", None)
+        if (
+            isinstance(fe, HummingIndexedExperts)
+            and w13 is not None
+            and getattr(w13, "_vllm_is_uva_offloaded", False)
+        ):
+            matched.append((name, m, fe))
+    if not matched:
+        return None
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    layers_data = [
+        (m.w13_weight.data, m.w2_weight.data, m.w13_weight_scale.data, m.w2_weight_scale.data)
+        for _, m, _ in matched
+    ]
+    num_experts = int(layers_data[0][0].shape[0])
+    bytes_per_expert = sum(int(t[0].nbytes) for t in layers_data[0])
+    max_slots = len(matched) * num_experts
+
+    override = int(os.getenv("VLLM_HUMMING_EXPERT_CACHE_SLOTS", "0"))
+    if override > 0:
+        n_slots = max(num_experts, min(max_slots, override))
+    else:
+        free_b, total_b = torch.cuda.mem_get_info(device)
+        util = float(vllm_config.cache_config.gpu_memory_utilization)
+        target_b = int(total_b * util)
+        pp_rank = get_pp_group().rank_in_group if model_parallel_is_initialized() else 0
+        plan = get_cached_pp_topology_plan()
+        if plan is not None and pp_rank < len(plan.required_kv_gib_per_rank):
+            kv_b = int(plan.required_kv_gib_per_rank[pp_rank] * 1024**3)
+        else:
+            kv_b = int(4.5 * 1024**3)
+        runtime_b = int(2.2 * 1024**3)
+        used_b = total_b - free_b
+        avail_b = max(0, target_b - used_b - kv_b - runtime_b)
+        n_slots = max(num_experts, min(max_slots, avail_b // bytes_per_expert))
+
+    cache = HummingExpertCache(layers_data, n_slots, device)
+    for idx, (_, _m, fe) in enumerate(matched):
+        fe._expert_cache = cache
+        fe._cache_layer_idx = idx
+        fe.humming_configs["w13"] = dataclasses.replace(fe.humming_configs["w13"], num_experts=n_slots)
+        fe.humming_configs["w2"] = dataclasses.replace(fe.humming_configs["w2"], num_experts=n_slots)
+        fe.w13_tuning_config = _hm.get_heuristics_config(
+            layer_config=fe.humming_configs["w13"],
+            use_f16_accum=fe.compute_config["use_f16_accum"],
+            use_batch_invariant=fe.compute_config["use_batch_invariant"],
+            gemm_type=fe.humming_gemm_type(),
+        )
+        fe.w2_tuning_config = _hm.get_heuristics_config(
+            layer_config=fe.humming_configs["w2"],
+            use_f16_accum=fe.compute_config["use_f16_accum"],
+            use_batch_invariant=fe.compute_config["use_batch_invariant"],
+            gemm_type=fe.humming_gemm_type(),
+        )
+        fe.w13_tuning_config_str = json.dumps(fe.w13_tuning_config)
+        fe.w2_tuning_config_str = json.dumps(fe.w2_tuning_config)
+
+    pool_gib = (n_slots * bytes_per_expert) / 1024**3
+    host_gib = (max_slots * bytes_per_expert) / 1024**3
+    logger.info(
+        "HummingExpertCache active: %d layers, %d/%d GPU slots (%.1f%%, %.2f GiB VRAM), %.2f GiB pinned UVA host bank.",
+        len(matched), n_slots, max_slots, 100.0 * n_slots / max_slots, pool_gib, host_gib,
+    )
+    return cache

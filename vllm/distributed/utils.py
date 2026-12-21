@@ -239,16 +239,28 @@ def get_pp_indices(
         return 0, num_hidden_layers
     partition_list_str = envs.VLLM_PP_LAYER_PARTITION
     if partition_list_str is not None:
-        try:
-            partitions = [int(layer) for layer in partition_list_str.split(",")]
-        except ValueError as err:
-            raise ValueError(f"Invalid partition string: {partition_list_str}") from err
-        if len(partitions) != pp_size:
-            raise ValueError(f"{len(partitions)=} does not match {pp_size=}.")
-        if sum(partitions) != num_hidden_layers:
-            raise ValueError(f"{sum(partitions)=} does not match {num_hidden_layers=}.")
-        if any(p < 0 for p in partitions):
-            raise ValueError(f"Negative layer count in {partition_list_str=}.")
+        if partition_list_str.strip().lower() == "auto":
+            from vllm.distributed.pp_auto_topology import (
+                get_cached_pp_topology_plan)
+
+            plan = get_cached_pp_topology_plan()
+            if plan is not None and len(plan.partitions) == pp_size and sum(
+                    plan.partitions) == num_hidden_layers:
+                partitions = plan.partitions
+            else:
+                partitions = get_default_pp_partition(
+                    num_hidden_layers, pp_size)
+        else:
+            try:
+                partitions = [int(layer) for layer in partition_list_str.split(",")]
+            except ValueError as err:
+                raise ValueError(f"Invalid partition string: {partition_list_str}") from err
+            if len(partitions) != pp_size:
+                raise ValueError(f"{len(partitions)=} does not match {pp_size=}.")
+            if sum(partitions) != num_hidden_layers:
+                raise ValueError(f"{sum(partitions)=} does not match {num_hidden_layers=}.")
+            if any(p < 0 for p in partitions):
+                raise ValueError(f"Negative layer count in {partition_list_str=}.")
     else:
         partitions = get_default_pp_partition(num_hidden_layers, pp_size)
         if num_hidden_layers % pp_size:

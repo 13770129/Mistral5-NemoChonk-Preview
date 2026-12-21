@@ -269,6 +269,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.num_experts = moe_config.num_local_experts
         self.global_num_experts = moe_config.num_experts
         self.quant_config = humming_quant_config
+        self._expert_cache: Any = None
+        self._cache_layer_idx: int = -1
         self.init_humming_moe()
 
         if self.is_batched():
@@ -439,7 +441,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             self.humming_configs[sublayer_name],
             inputs=inputs,
             weight=weight,
-            weight_scale=getattr(self.quant_config, f"w{index}_scale"),
+            weight_scale=(
+                self._expert_cache.pool_s13
+                if sublayer_name == "w13"
+                else self._expert_cache.pool_s2
+            )
+            if self._expert_cache is not None
+            else getattr(self.quant_config, f"w{index}_scale"),
             zero_point=getattr(self.quant_config, f"w{index}_zp"),
             bias=getattr(self.quant_config, f"w{index}_bias"),
             weight_scale_2=getattr(self.quant_config, f"g{index}_alphas"),
@@ -644,7 +652,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
         assert meta1.num_experts == meta2.num_experts
 
-        num_experts = meta1.num_experts
+        num_experts = (
+            self.num_experts
+            if self._expert_cache is not None
+            else meta1.num_experts
+        )
         top_k = topk_ids.size(1)
         assert w1.size(0) == num_experts
         assert w2.size(0) == num_experts
@@ -659,7 +671,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
         intermediate_dim = meta2.shape_k - meta2.pad_shape_k
         hidden_dim = meta1.shape_k - meta1.pad_shape_k
-        return meta1.num_experts, num_tokens, intermediate_dim, hidden_dim, top_k
+        return num_experts, num_tokens, intermediate_dim, hidden_dim, top_k
 
     def get_buffer_metas(self, M: int, topk: int, activation: MoEActivation):
         num_experts = self.num_experts
@@ -992,11 +1004,31 @@ class HummingIndexedExperts(HummingExpertsBase):
             activation,
         )
 
+        if self._expert_cache is not None:
+            self._expert_cache.prepare_layer(self._cache_layer_idx, topk_ids)
+
         moe_kwargs1, moe_kwargs2, scatter_idx = self.prepare_humming_moe_kwargs(
             topk_ids=topk_ids,
             expert_map=expert_map,
             expert_tokens_meta=expert_tokens_meta,
         )
+
+        if self._expert_cache is not None:
+            e1 = moe_kwargs1['expert_ids']
+            e2 = moe_kwargs2['expert_ids']
+            re1 = self._expert_cache.remap_expert_ids(
+                self._cache_layer_idx, e1
+            )
+            moe_kwargs1['expert_ids'] = re1
+            moe_kwargs2['expert_ids'] = (
+                re1
+                if e2 is e1
+                else self._expert_cache.remap_expert_ids(
+                    self._cache_layer_idx, e2
+                )
+            )
+            w1 = self._expert_cache.pool_w13
+            w2 = self._expert_cache.pool_w2
 
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",

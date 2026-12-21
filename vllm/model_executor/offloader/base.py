@@ -4,9 +4,11 @@
 # https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/utils/offloader.py
 """Base classes for model parameter offloading."""
 
+import os
+
 from abc import ABC, abstractmethod
 from collections.abc import Generator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch.nn as nn
 
@@ -139,13 +141,22 @@ def set_offloader(instance: BaseOffloader | None) -> None:
         logger.info_once("Offloader set to %s", type(_instance).__name__)
 
 
-def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
+def create_offloader(offload_config: "OffloadConfig", vllm_config: Any = None) -> BaseOffloader:
     """Create an offloader based on the offload configuration.
 
     Uses the explicit `offload_backend` selector.  When set to `"auto"`,
     selects prefetch if `offload_group_size > 0`, UVA if
     `cpu_offload_gb > 0`, otherwise noop.
+
+    Per-rank CPU offload overrides can be provided via environment variables:
+    - VLLM_CPU_OFFLOAD_GB_PER_PP_RANK: comma-separated floats, one per PP rank.
+    - VLLM_CPU_OFFLOAD_PARAMS_PER_PP_RANK: semicolon-separated groups of
+      comma-separated parameter segments, one group per PP rank.
     """
+    from vllm.distributed.parallel_state import (
+        get_pp_group,
+        model_parallel_is_initialized,
+    )
     from vllm.model_executor.offloader.prefetch import PrefetchOffloader
     from vllm.model_executor.offloader.uva import UVAOffloader
 
@@ -153,10 +164,58 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
     uva = offload_config.uva
     prefetch = offload_config.prefetch
 
+    raw_gb = os.getenv("VLLM_CPU_OFFLOAD_GB_PER_PP_RANK")
+    raw_params = os.getenv("VLLM_CPU_OFFLOAD_PARAMS_PER_PP_RANK")
+
+    # Resolve the pipeline-parallel rank and size if parallel state is
+    # initialized; otherwise default to rank 0 of a single-rank group.
+    pp_rank = 0
+    pp_size = 1
+    if model_parallel_is_initialized():
+        pp_group = get_pp_group()
+        pp_rank = pp_group.rank_in_group
+        pp_size = pp_group.world_size
+
+    auto_mode = (
+        os.getenv("VLLM_PP_LAYER_PARTITION", "").strip().lower() == "auto"
+        or (raw_gb or "").strip().lower() == "auto"
+    )
+    cpu_offload_gb = uva.cpu_offload_gb
+    cpu_offload_params = uva.cpu_offload_params
+    if auto_mode and pp_size > 1 and vllm_config is not None:
+        from vllm.distributed.pp_auto_topology import plan_pp_topology
+        plan = plan_pp_topology(vllm_config)
+        if raw_gb is None or raw_gb.strip().lower() == "auto":
+            cpu_offload_gb = plan.offload_gb_per_rank[pp_rank]
+            raw_gb = None
+        if raw_params is None or raw_params.strip().lower() in ("", "auto"):
+            cpu_offload_params = plan.offload_params_per_rank[pp_rank]
+            raw_params = None
+
+    if raw_gb:
+        parts = [float(x.strip()) for x in raw_gb.split(",") if x.strip()]
+        if len(parts) != pp_size:
+            raise ValueError(
+                "VLLM_CPU_OFFLOAD_GB_PER_PP_RANK must have one entry per PP "
+                f"rank ({len(parts)} entries, pp_size={pp_size})"
+            )
+        cpu_offload_gb = parts[pp_rank]
+
+    if raw_params is not None and raw_params.strip() != "":
+        groups = raw_params.split(";")
+        if len(groups) != pp_size:
+            raise ValueError(
+                "VLLM_CPU_OFFLOAD_PARAMS_PER_PP_RANK must have one group per "
+                f"PP rank ({len(groups)} groups, pp_size={pp_size})"
+            )
+        cpu_offload_params = {
+            p.strip() for p in groups[pp_rank].split(",") if p.strip()
+        }
+
     if backend == "auto":
         if prefetch.offload_group_size > 0:
             backend = "prefetch"
-        elif uva.cpu_offload_gb > 0:
+        elif cpu_offload_gb > 0:
             backend = "uva"
         else:
             return NoopOffloader()
@@ -170,9 +229,17 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
             mode="cpu",
         )
     elif backend == "uva":
+        if cpu_offload_gb <= 0:
+            return NoopOffloader()
+        logger.info(
+            "UVA offload: pp_rank=%s, cpu_offload_gb=%s, params=%s",
+            pp_rank,
+            cpu_offload_gb,
+            sorted(cpu_offload_params),
+        )
         return UVAOffloader(
-            cpu_offload_max_bytes=int(uva.cpu_offload_gb * 1024**3),
-            cpu_offload_params=uva.cpu_offload_params,
+            cpu_offload_max_bytes=int(cpu_offload_gb * 1024**3),
+            cpu_offload_params=cpu_offload_params,
         )
     else:
         return NoopOffloader()

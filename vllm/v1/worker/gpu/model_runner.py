@@ -393,7 +393,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
-        set_offloader(create_offloader(self.vllm_config.offload_config))
+        set_offloader(create_offloader(self.vllm_config.offload_config, vllm_config=self.vllm_config))
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -466,6 +466,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+            from vllm.models.mistral.mistral_large5.nvidia.humming_expert_cache import (
+                maybe_init_humming_expert_cache,
+            )
+            maybe_init_humming_expert_cache(self.model, self.vllm_config)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory

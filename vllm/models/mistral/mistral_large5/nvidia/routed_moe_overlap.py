@@ -167,6 +167,12 @@ def _policy_for(experts_cls: type | None, moe_config: Any) -> _OverlapPolicy | N
         )
         return None
     if experts_cls is HummingIndexedExperts:
+        from vllm.distributed.parallel_state import (
+            get_pp_group,
+            model_parallel_is_initialized,
+        )
+        if model_parallel_is_initialized() and get_pp_group().world_size > 1:
+            return None
         # Side-prologue CUDA side stream for SM80 Humming (private scratch in
         # FusedMoEModularKernel; no Hopper/Blackwell CLC or green contexts).
         return _OverlapPolicy(
