@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import time
 
 import torch
 import torch.nn as nn
 
+from vllm.v1.worker.gpu.async_utils import new_d2h_stream, stream
 from vllm.v1.worker.gpu.spec_decode.draft_bridge import apply_draft_bridge
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
@@ -41,6 +43,29 @@ class MTPSpeculator(TargetDependentARSpeculator):
             else self.mtp_max_steps
         )
         self._prev_mtp_steps = self._cur_mtp_steps
+        self._ema_enabled = os.environ.get(
+            "VLLM_ADAPTIVE_EMA", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self._ema_cost: dict[int, float] = {}
+        self._ema_switch_ms: float = 0.0
+        self._ema_last_ts: float | None = None
+        self._ema_last_k: int = self._cur_mtp_steps
+        if self.adaptive_mtp and self.mtp_max_steps > self.mtp_min_steps:
+            self._d2h_stream = new_d2h_stream(device)
+            self._acc_ring_gpu = [
+                torch.zeros(2, dtype=torch.int32, device=device)
+                for _ in range(2)
+            ]
+            self._acc_ring_cpu = [
+                torch.zeros(2, dtype=torch.int32, pin_memory=True)
+                for _ in range(2)
+            ]
+            self._acc_ring_events = [torch.Event() for _ in range(2)]
+            self._acc_ring_pending = [False, False]
+            self._acc_ring_k = [self._cur_mtp_steps, self._cur_mtp_steps]
+            self._acc_ring_idx = 0
+        else:
+            self._d2h_stream = None
         self.suffix_speculator = None
         if os.environ.get("VLLM_MTP_SUFFIX_HYBRID") == "1":
             assert req_states is not None
@@ -115,8 +140,87 @@ class MTPSpeculator(TargetDependentARSpeculator):
         if self.suffix_speculator is not None:
             self.suffix_speculator.add_request(req_index, new_req_data)
 
+    def prepare_propose(self, input_batch, num_sampled, num_rejected, sampler):
+        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
+        if self._d2h_stream is None:
+            return
+        idx = self._acc_ring_idx
+        if self._acc_ring_pending[idx] and self._acc_ring_events[idx].query():
+            acc = int(self._acc_ring_cpu[idx][0].item())
+            drafted = int(self._acc_ring_cpu[idx][1].item())
+            k_obs = self._acc_ring_k[idx]
+            self._acc_ring_pending[idx] = False
+            self._update_adaptive_depth(acc, drafted, k_obs)
+        cur_s = torch.accelerator.current_stream(self.device)
+        self._d2h_stream.wait_stream(cur_s)
+        with stream(self._d2h_stream, cur_s):
+            acc_t = (num_sampled - 1).clamp(min=0).sum().to(torch.int32)
+            rej_t = num_rejected.sum().to(torch.int32)
+            self._acc_ring_gpu[idx][0] = acc_t
+            self._acc_ring_gpu[idx][1] = acc_t + rej_t
+            self._acc_ring_cpu[idx].copy_(
+                self._acc_ring_gpu[idx], non_blocking=True
+            )
+            self._acc_ring_events[idx].record(self._d2h_stream)
+        self._acc_ring_pending[idx] = True
+        self._acc_ring_k[idx] = self._cur_mtp_steps
+        self._acc_ring_idx ^= 1
+
+    def _update_adaptive_depth(
+        self, num_accepted: int, num_drafted: int, k_obs: int
+    ) -> None:
+        now = time.perf_counter()
+        if self._ema_last_ts is not None:
+            dt_ms = (now - self._ema_last_ts) * 1000.0
+            if 0.5 < dt_ms < 250.0:
+                prev_c = self._ema_cost.get(k_obs)
+                self._ema_cost[k_obs] = (
+                    dt_ms if prev_c is None else (
+                        0.85 * prev_c + 0.15 * dt_ms
+                    )
+                )
+                if k_obs != self._ema_last_k:
+                    delta = max(0.0, dt_ms - self._ema_cost[k_obs])
+                    self._ema_switch_ms = (
+                        0.85 * self._ema_switch_ms + 0.15 * delta
+                    )
+        self._ema_last_ts = now
+        self._ema_last_k = k_obs
+        if num_drafted > 0:
+            rate = max(0.0, min(1.0, num_accepted / num_drafted))
+            self._acc_ema = 0.85 * self._acc_ema + 0.15 * rate
+        if self._ema_enabled and self._ema_cost:
+            base_c = min(self._ema_cost.values())
+            p = max(0.05, min(0.95, self._acc_ema))
+            best_k, best_score = self._cur_mtp_steps, -1.0
+            for k in range(self.mtp_min_steps, self.mtp_max_steps + 1):
+                exp_tok = (1.0 - p ** (k + 1)) / (1.0 - p)
+                c = self._ema_cost.get(
+                    k,
+                    base_c * (1.0 + 0.06 * (k - self.mtp_min_steps)),
+                )
+                pen = (
+                    0.8 * self._ema_switch_ms
+                    if k != self._cur_mtp_steps
+                    else 0.0
+                )
+                score = exp_tok / max(1e-3, c + pen)
+                if score > best_score:
+                    best_score, best_k = score, k
+            self._cur_mtp_steps = best_k
+        else:
+            if self._acc_ema >= 0.72:
+                self._cur_mtp_steps = min(
+                    self._cur_mtp_steps + 1, self.mtp_max_steps
+                )
+            elif self._acc_ema <= 0.45:
+                self._cur_mtp_steps = max(
+                    self._cur_mtp_steps - 1, self.mtp_min_steps
+                )
+
     def reset_state(self):
         super().reset_state()
+        self._ema_last_ts = None
         if self.suffix_speculator is not None:
             self.suffix_speculator.reset_state()
 
@@ -148,38 +252,11 @@ class MTPSpeculator(TargetDependentARSpeculator):
             else self.num_speculative_steps
         )
 
-        # Adapt the MTP draft depth from a host-side acceptance mirror when
-        # one exists. Never sync the GPU just to read acceptance; without a
-        # host mirror, keep the configured maximum depth.
-        if (
-            self.adaptive_mtp
-            and not dummy_run
-            and not is_profile
-            and self.mtp_max_steps > self.mtp_min_steps
-        ):
-            num_rejected_np = getattr(input_batch, "num_rejected_np", None)
-            num_sampled_np = getattr(input_batch, "num_sampled_np", None)
-            if num_rejected_np is not None and num_sampled_np is not None:
-                num_accepted = (num_sampled_np - 1).clip(min=0).sum()
-                num_rejected = int(num_rejected_np.sum())
-                num_drafted = int(num_accepted) + num_rejected
-                if num_drafted > 0:
-                    self._acc_ema = 0.9 * self._acc_ema + 0.1 * (
-                        int(num_accepted) / num_drafted
-                    )
-                    if self._acc_ema >= 0.75:
-                        self._cur_mtp_steps = min(
-                            self._cur_mtp_steps + 1, self.mtp_max_steps
-                        )
-                    elif self._acc_ema <= 0.55:
-                        self._cur_mtp_steps = max(
-                            self._cur_mtp_steps - 1, self.mtp_min_steps
-                        )
-            else:
-                # No host mirror: keep the maximum depth, no host sync.
-                self._cur_mtp_steps = self.mtp_max_steps
-            self._prev_mtp_steps = self._cur_mtp_steps
-        n_mtp = min(n, self._cur_mtp_steps)
+        n_mtp = (
+            min(n, self._cur_mtp_steps)
+            if self.adaptive_mtp and not dummy_run and not is_profile
+            else n
+        )
 
         if suffix is not None and not dummy_run and not is_profile:
             suffix.propose(
