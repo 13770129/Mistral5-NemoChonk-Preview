@@ -348,7 +348,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             prev_response = None
 
         lora_request = self._maybe_get_adapters(request)
-        model_name = self.models.model_name(lora_request)
+        model_name = self._response_model_name(request.model, lora_request)
 
         render_result = await self._render_resolved_response_inputs(
             request,
@@ -415,6 +415,10 @@ class OpenAIServingResponses(GenerateBaseServing):
 
             sampling_params = request.to_sampling_params(
                 default_max_tokens, self.default_sampling_params
+            )
+
+            self._apply_freeweights_model_routing(
+                request.model, engine_input, sampling_params
             )
 
             trace_headers = (

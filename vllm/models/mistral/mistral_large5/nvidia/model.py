@@ -339,6 +339,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             self.register_buffer("_fw_basis", fw_basis, persistent=False)
         else:
             self._fw_basis = None
+        self._fw_strength_buf: torch.Tensor | None = None
         self.hidden_size = config.hidden_size
         self.fuse_wide_ar = fuse_wide_ar
         self.routed_moe_overlap: RoutedMoEOverlap | None = None
@@ -566,7 +567,11 @@ class MistralLarge5DecoderLayer(nn.Module):
             if self._fw_basis.device != update.device or self._fw_basis.dtype != update.dtype:
                 self._fw_basis = self._fw_basis.to(device=update.device, dtype=update.dtype)
             update = apply_freeweights(
-                update, self._fw_basis, self._fw_strength, self._fw_mode
+                update,
+                self._fw_basis,
+                self._fw_strength,
+                self._fw_mode,
+                strength_buf=self._fw_strength_buf,
             )
         if overlap is not None:
             torch.ops.vllm.mistral_large5_routed_moe_late_fork(
@@ -708,7 +713,11 @@ class MistralLarge5DecoderLayer(nn.Module):
             if self._fw_basis.device != update.device or self._fw_basis.dtype != update.dtype:
                 self._fw_basis = self._fw_basis.to(device=update.device, dtype=update.dtype)
             update = apply_freeweights(
-                update, self._fw_basis, self._fw_strength, self._fw_mode
+                update,
+                self._fw_basis,
+                self._fw_strength,
+                self._fw_mode,
+                strength_buf=self._fw_strength_buf,
             )
             if extra_update is not None:
                 extra_update = apply_freeweights(
@@ -716,6 +725,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                     self._fw_basis,
                     self._fw_strength,
                     self._fw_mode,
+                    strength_buf=self._fw_strength_buf,
                 )
         if self.next_wide_reads is None:
             if reduce_update:
@@ -1186,6 +1196,16 @@ class MistralLarge5ForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self._init_moe_metadata()
+        if get_freeweights_config()[0]:
+
+            def get_model_state_cls() -> type:
+                from vllm.models.mistral.mistral_large5.nvidia.freeweights import (
+                    MistralLarge5FreeweightsModelState,
+                )
+
+                return MistralLarge5FreeweightsModelState
+
+            self.get_model_state_cls = get_model_state_cls
 
     def _init_moe_metadata(self) -> None:
         self.expert_weights = []

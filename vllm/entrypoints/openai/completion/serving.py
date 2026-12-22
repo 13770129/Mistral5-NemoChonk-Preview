@@ -271,6 +271,10 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 if len(engine_inputs) > 1:
                     self._set_prompt_transfer_id(sampling_params, i)
 
+            self._apply_freeweights_model_routing(
+                request.model, engine_input, sampling_params
+            )
+
             request_id_item = f"{request_id}-{i}"
 
             self._log_inputs(
@@ -314,7 +318,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
         result_generator = merge_async_iterators(*generators)
 
-        model_name = self.models.model_name(lora_request)
+        model_name = self._response_model_name(request.model, lora_request)
         num_prompts = len(engine_inputs)
 
         # Streaming response

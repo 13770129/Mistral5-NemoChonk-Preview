@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
 from collections.abc import Mapping
 from http import HTTPStatus
 
@@ -233,3 +235,37 @@ class BaseServing:
 
         # if _check_model has been called earlier, this will be unreachable
         raise VLLMNotFoundError(f"The model `{request.model}` does not exist.")
+
+    def _apply_freeweights_model_routing(
+        self,
+        request_model: str | None,
+        engine_input: EngineInput,
+        sampling_params: SamplingParams | BeamSearchParams,
+    ) -> None:
+        """Route base-alias requests to base freeweights (strength 0.0).
+
+        Also isolates their prefix cache via the cache salt so routing cannot
+        cross-contaminate the raw model's KV pool.
+        """
+        base_alias = os.getenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "").strip()
+        if not base_alias or request_model != base_alias:
+            return
+        if isinstance(sampling_params, SamplingParams):
+            extra = dict(sampling_params.extra_args) if sampling_params.extra_args else {}
+            extra.setdefault("freeweights_strength", 0.0)
+            sampling_params.extra_args = extra
+        if isinstance(engine_input, dict):
+            salt = engine_input.get("cache_salt")
+            engine_input["cache_salt"] = (
+                f"{salt}|__fw_base__" if salt else "__fw_base__"
+            )
+
+    def _response_model_name(
+        self, request_model: str | None, lora_request: LoRARequest | None
+    ) -> str:
+        """Report the requested alias for base-model requests."""
+        if lora_request is None and request_model and self.models.is_base_model(
+            request_model
+        ):
+            return request_model
+        return self.models.model_name(lora_request)
