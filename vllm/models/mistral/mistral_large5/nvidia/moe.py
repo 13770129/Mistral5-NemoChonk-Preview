@@ -41,6 +41,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
+from vllm.models.mistral.mistral_large5.nvidia.sm86_gemv import (
+    fused_rmsnorm_up_proj,
+    fused_routed_prologue,
+    sm86_gemv_enabled,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -387,6 +392,7 @@ class MistralLatentMoE(nn.Module):
             "VLLM_HUMMING_CPU_EARLY_DOORBELL", "1"
         ).strip().lower() not in ("0", "false", "no")
         self._cached_humming_fe: Any = False
+        self._sm86_gemv_enabled = sm86_gemv_enabled()
 
     def _get_humming_fe(self):
         """Resolve the humming fused-experts module, caching once its cache exists."""
@@ -398,6 +404,39 @@ class MistralLatentMoE(nn.Module):
         if getattr(fe, "_expert_cache", None) is not None:
             self._cached_humming_fe = fe
         return fe
+
+    def _can_sm86_prologue(self, x: torch.Tensor) -> bool:
+        return (
+            self._sm86_gemv_enabled
+            and isinstance(x, torch.Tensor)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= 8
+            and x.shape[1] % 8 == 0
+            and getattr(self.gate, "bias", None) is None
+            and getattr(self.routed_expert_down_proj, "bias", None) is None
+            and hasattr(self.gate, "weight")
+            and hasattr(self.routed_expert_down_proj, "weight")
+            and self.gate.weight.dtype == torch.float32
+            and self.routed_expert_down_proj.weight.dtype == torch.bfloat16
+        )
+
+    def _can_sm86_epilogue(self, x: torch.Tensor) -> bool:
+        return (
+            self._sm86_gemv_enabled
+            and isinstance(x, torch.Tensor)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= 8
+            and x.shape[1] % 8 == 0
+            and x.shape[1] <= 1024
+            and getattr(self.routed_expert_up_proj, "bias", None) is None
+            and hasattr(self.routed_expert_up_proj, "weight")
+            and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
+            and self.routed_expert_norm.weight.dtype == torch.bfloat16
+        )
 
     def maybe_early_cpu_doorbell(
         self,
@@ -418,8 +457,18 @@ class MistralLatentMoE(nn.Module):
             return None
         if getattr(self.experts.routed_experts.quant_method, "is_monolithic", False):
             return None
-        router_logits, _ = self.gate(router_input)
-        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+        if (
+            down_proj_input is router_input
+            and self._can_sm86_prologue(router_input)
+        ):
+            routed_input, router_logits = fused_routed_prologue(
+                router_input,
+                self.routed_expert_down_proj.weight,
+                self.gate.weight,
+            )
+        else:
+            router_logits, _ = self.gate(router_input)
+            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         topk_weights, topk_ids = self.experts.router.select_experts(
             hidden_states=routed_input,
             router_logits=router_logits,
@@ -437,6 +486,12 @@ class MistralLatentMoE(nn.Module):
         quantized: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute `(routed_input, router_logits)` from the normed shortcut."""
+        if quantized is None and self._can_sm86_prologue(shortcut):
+            return fused_routed_prologue(
+                shortcut,
+                self.routed_expert_down_proj.weight,
+                self.gate.weight,
+            )
         router_logits, _ = self.gate(shortcut)
         down_in: torch.Tensor | QuantizedActivation
         if quantized is not None:
@@ -475,6 +530,13 @@ class MistralLatentMoE(nn.Module):
         """All-reduce if needed, apply latent norm, and project back to hidden_size."""
         if not reduced:
             routed_output = tensor_model_parallel_all_reduce(routed_output)
+        if self._can_sm86_epilogue(routed_output):
+            return fused_rmsnorm_up_proj(
+                routed_output,
+                self.routed_expert_norm.weight,
+                self.routed_expert_up_proj.weight,
+                self.routed_expert_norm.variance_epsilon,
+            )
         routed_output = self.routed_expert_norm(routed_output)
         routed_output, _ = self.routed_expert_up_proj(routed_output)
         return routed_output
@@ -515,20 +577,46 @@ class MistralLatentMoE(nn.Module):
             routed_output = self.experts(routed_input, router_logits)
             if scatter is not None:
                 routed_output = scatter(routed_output)
-            routed_output = self.routed_expert_norm(routed_output)
-            routed_output, _ = self.routed_expert_up_proj(routed_output)
+            if self._can_sm86_epilogue(routed_output):
+                routed_output = fused_rmsnorm_up_proj(
+                    routed_output,
+                    self.routed_expert_norm.weight,
+                    self.routed_expert_up_proj.weight,
+                    self.routed_expert_norm.variance_epsilon,
+                )
+            else:
+                routed_output = self.routed_expert_norm(routed_output)
+                routed_output, _ = self.routed_expert_up_proj(routed_output)
             return routed_output, shared_output
         if gather_routed is not None:
             router_logits = local_router_logits(self.gate, router_input)
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
             routed_input = gather_routed(routed_input)
         else:
-            router_logits, _ = self.gate(router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+            if (
+                down_proj_input is router_input
+                and self._can_sm86_prologue(router_input)
+            ):
+                routed_input, router_logits = fused_routed_prologue(
+                    router_input,
+                    self.routed_expert_down_proj.weight,
+                    self.gate.weight,
+                )
+            else:
+                router_logits, _ = self.gate(router_input)
+                routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)
-        routed_output = self.routed_expert_norm(routed_output)
-        routed_output, _ = self.routed_expert_up_proj(routed_output)
+        if self._can_sm86_epilogue(routed_output):
+            routed_output = fused_rmsnorm_up_proj(
+                routed_output,
+                self.routed_expert_norm.weight,
+                self.routed_expert_up_proj.weight,
+                self.routed_expert_norm.variance_epsilon,
+            )
+        else:
+            routed_output = self.routed_expert_norm(routed_output)
+            routed_output, _ = self.routed_expert_up_proj(routed_output)
         shared_output = self._run_shared_experts(ffn_input)
         return routed_output, shared_output
