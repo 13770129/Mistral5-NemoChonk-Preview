@@ -145,9 +145,15 @@ def _exact_ze_target_argmax_kernel(
     seeds_ptr,
     # [num_logits]
     pos_ptr,
+    # [max_num_reqs]
+    min_p_ptr,
+    # [num_logits]
+    row_max_ptr,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     USE_FP64: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr = False,
+    HAS_MIN_P: tl.constexpr = False,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -166,6 +172,22 @@ def _exact_ze_target_argmax_kernel(
         mask=mask,
         other=float("-inf"),
     ).to(tl.float32)
+    if APPLY_TEMPERATURE and temp != 0.0 and temp != 1.0:
+        target_logits = target_logits / temp
+    if HAS_MIN_P:
+        mp = tl.load(
+            min_p_ptr + req_state_idx,
+            mask=is_valid_req,
+            other=0.0,
+        ).to(tl.float32)
+        if temp != 0.0 and mp > 0.0:
+            r_max = tl.load(row_max_ptr + logit_idx).to(tl.float32)
+            if APPLY_TEMPERATURE and temp != 1.0:
+                r_max = r_max / temp
+            thresh = r_max + tl.log(tl.minimum(mp, 1.0))
+            target_logits = tl.where(
+                target_logits < thresh, float("-inf"), target_logits
+            )
     value, idx = gumbel_noised_argmax(
         target_logits,
         block_offsets,
@@ -1316,6 +1338,8 @@ def rejection_sample(
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    apply_temperature: bool = False,
+    min_p: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     if draft_temperature is None:
@@ -1356,6 +1380,11 @@ def rejection_sample(
             num_reqs, num_speculative_steps + 1, dtype=torch.int64
         )
         num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+        if min_p is not None:
+            row_max = target_logits.max(dim=-1).values.to(torch.float32)
+            min_p = min_p.contiguous()
+        else:
+            row_max = None
         _exact_ze_target_argmax_kernel[(num_logits, vocab_num_blocks)](
             target_local_argmax,
             target_local_argmax.stride(0),
@@ -1367,9 +1396,13 @@ def rejection_sample(
             temperature,
             seed,
             pos,
+            min_p,
+            row_max,
             vocab_size,
             BLOCK_SIZE=VOCAB_BLOCK_SIZE,
             USE_FP64=use_fp64,
+            APPLY_TEMPERATURE=apply_temperature,
+            HAS_MIN_P=min_p is not None,
         )
         _exact_ze_verify_kernel[(num_reqs,)](
             sampled,

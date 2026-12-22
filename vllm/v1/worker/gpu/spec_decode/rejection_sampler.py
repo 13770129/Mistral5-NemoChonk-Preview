@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
+
 from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.triton_utils import tl, triton
@@ -284,17 +286,44 @@ class RejectionSampler:
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        need_processed_logits: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        processed_logits = self.sampler.apply_sampling_params(
-            logits,
-            expanded_idx_mapping,
-            idx_mapping,
-            idx_mapping_np,
-            pos,
-            draft_sampled,
-            expanded_local_pos,
-            seq_lens_upper_bound_np,
+        can_fuse_ze = (
+            self.use_exact_ze
+            and not need_processed_logits
+            and not np.any(self.sampler.has_extra_logits_proc[idx_mapping_np])
+            and not (
+                envs.VLLM_BATCH_INVARIANT
+                and self.sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
+            )
         )
+        if can_fuse_ze:
+            # Fuse temperature/min_p; skip apply_sampling_params.
+            processed_logits = logits
+            min_p_np = self.sampler.sampling_states.min_p.np[idx_mapping_np]
+            temperature_np = self.sampler.sampling_states.temperature.np[
+                idx_mapping_np
+            ]
+            has_min_p = bool(
+                np.any((min_p_np > 0.0) & (temperature_np != 0.0))
+            )
+            apply_temperature = True
+            min_p = (
+                self.sampler.sampling_states.min_p.gpu if has_min_p else None
+            )
+        else:
+            processed_logits = self.sampler.apply_sampling_params(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                draft_sampled,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+            )
+            apply_temperature = False
+            min_p = None
         sampled, num_sampled = rejection_sample(
             processed_logits,
             draft_logits,
@@ -315,6 +344,8 @@ class RejectionSampler:
             fly_entropy_threshold=self.fly_entropy_threshold,
             fly_entropy_top_k=self.fly_entropy_top_k,
             use_exact_ze=self.use_exact_ze,
+            apply_temperature=apply_temperature,
+            min_p=min_p,
             skip_masked_vocab_blocks=bool(
                 np.any(self.sampler.may_mask_logits[idx_mapping_np])
             ),
@@ -386,6 +417,10 @@ class RejectionSampler:
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
+                need_processed_logits=bool(
+                    (logprobs_dims is not None and use_processed_logits)
+                    or max_num_kept is not None
+                ),
             )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
