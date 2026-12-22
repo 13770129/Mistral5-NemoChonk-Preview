@@ -112,6 +112,7 @@ class HummingExpertCache:
             dtype=torch.int32,
             device=device,
         )
+        self.ghost_step = torch.zeros((self.num_layers * self.num_experts,), dtype=torch.int64, device=device)
         self.last_step = torch.zeros((self.n_slots,), dtype=torch.int64, device=device)
         self.step = torch.tensor([2], dtype=torch.int64, device=device)
         self.active_buf = torch.zeros((self.num_experts,), dtype=torch.int32, device=device)
@@ -120,6 +121,7 @@ class HummingExpertCache:
         self.fetch_count = torch.zeros((1,), dtype=torch.int32, device=device)
         self.stats = torch.zeros((3,), dtype=torch.int64, device=device)
         self.fetch_grid = min(64, torch.cuda.get_device_properties(device).multi_processor_count)
+        self.async_fetch_grid = min(16, self.fetch_grid)
         self._cpu_moe = None
         if os.getenv('VLLM_HUMMING_CPU_HYBRID', '0').strip().lower() in ('1', 'true', 'yes'):
             # Infer N1, K1 from Humming SM86 repacked shapes: w13 is [E, K1/16, 2*N1] int32
@@ -156,6 +158,10 @@ class HummingExpertCache:
         self._prefill_prefetch_enabled = os.getenv(
             "VLLM_HUMMING_PREFILL_PREFETCH", "0"
         ).strip().lower() not in ("0", "false", "no")
+        self._async_promo_enabled = os.getenv("VLLM_HUMMING_ASYNC_PROMO", "1").strip().lower() not in ("0", "false", "no")
+        self._promo_stream = torch.cuda.Stream(device=device)
+        self._promo_ev_start = torch.cuda.Event()
+        self._promo_ev_done = torch.cuda.Event()
         self._prefetch_stream = torch.cuda.Stream(device=device)
         self._prefetch_ev_start = torch.cuda.Event()
         self._prefetch_ev_done = torch.cuda.Event()
@@ -246,7 +252,7 @@ class HummingExpertCache:
                 HIT_BONUS=64, MAX_BONUS=512, PIN_PREV_STEP=True,
                 num_warps=4,
             )
-            _fetch_experts_kernel[(self.fetch_grid,)](
+            _fetch_experts_kernel[(self.async_fetch_grid,)](
                 self.host_w13_i32[next_l], self.pool_w13_i32,
                 self.w13_elems_i32,
                 self.host_w2_i32[next_l], self.pool_w2_i32,
@@ -319,7 +325,7 @@ class HummingExpertCache:
                 "vault_dev_seq": self._remote_vault.vault_dev_seq,
                 "vmb_dev0": self._remote_vault.vmb_dev0,
             }
-        return self._cpu_moe.dispatch(
+        hit_topk_ids = self._cpu_moe.dispatch(
             layer_idx=layer_idx,
             hidden_states=hidden_states,
             topk_ids=topk_ids,
@@ -332,12 +338,27 @@ class HummingExpertCache:
             num_experts=self.num_experts,
             owner=self.owner,
             miss_count=self.miss_count,
+            ghost_step=self.ghost_step,
             fetch_slots=self.fetch_slots,
             fetch_experts=self.fetch_experts,
             fetch_count=self.fetch_count,
             active_n_slots_dev=self.active_n_slots_dev,
             **vault_kwargs,
         )
+        if self._async_promo_enabled and self._cpu_moe.max_promote > 0:
+            self._promo_ev_start.record(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(self._promo_stream):
+                self._promo_stream.wait_event(self._promo_ev_start)
+                _fetch_experts_kernel[(self.async_fetch_grid,)](
+                    self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
+                    self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
+                    self.host_s13_u8[layer_idx], self.pool_s13_u8, self.s13_elems_u8,
+                    self.host_s2_u8[layer_idx], self.pool_s2_u8, self.s2_elems_u8,
+                    self.fetch_slots, self.fetch_experts, self.fetch_count,
+                    BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
+                )
+                self._promo_ev_done.record(self._promo_stream)
+        return hit_topk_ids
 
     def finish_layer_hybrid(
         self,
@@ -346,7 +367,13 @@ class HummingExpertCache:
         num_tokens: int,
     ) -> None:
         assert self._cpu_moe is not None
-        if self._cpu_moe.max_promote > 0:
+        vault_kwargs = {}
+        if self._remote_vault is not None:
+            vault_kwargs = {
+                "vault_dev_seq": self._remote_vault.vault_dev_seq,
+                "vmb_dev0": self._remote_vault.vmb_dev0,
+            }
+        if self._cpu_moe.max_promote > 0 and not self._async_promo_enabled:
             _fetch_experts_kernel[(self.fetch_grid,)](
                 self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
                 self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
@@ -355,13 +382,9 @@ class HummingExpertCache:
                 self.fetch_slots, self.fetch_experts, self.fetch_count,
                 BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
             )
-        vault_kwargs = {}
-        if self._remote_vault is not None:
-            vault_kwargs = {
-                "vault_dev_seq": self._remote_vault.vault_dev_seq,
-                "vmb_dev0": self._remote_vault.vmb_dev0,
-            }
         self._cpu_moe.join(output, num_tokens, **vault_kwargs)
+        if self._cpu_moe.max_promote > 0 and self._async_promo_enabled:
+            torch.cuda.current_stream(self.device).wait_event(self._promo_ev_done)
 
     def _invalidate_tail_slots(self, new_slots: int, old_slots: int) -> None:
         _invalidate_tail_slots_kernel[(1,)](

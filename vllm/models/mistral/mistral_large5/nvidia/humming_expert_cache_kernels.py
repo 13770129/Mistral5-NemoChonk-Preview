@@ -136,20 +136,20 @@ def _fetch_experts_kernel(
         if rem < chunks_w13:
             offs1 = rem * BLOCK_W + tl.arange(0, BLOCK_W)
             m1 = offs1 < w13_elems
-            tl.store(dst_w13_ptr + sl * w13_elems + offs1, tl.load(src_w13_ptr + e * w13_elems + offs1, mask=m1), mask=m1)
+            tl.store(dst_w13_ptr + sl * w13_elems + offs1, tl.load(src_w13_ptr + e * w13_elems + offs1, mask=m1, eviction_policy="evict_first"), mask=m1)
         elif rem < chunks_w13 + chunks_w2:
             r2 = rem - chunks_w13
             offs2 = r2 * BLOCK_W + tl.arange(0, BLOCK_W)
             m2 = offs2 < w2_elems
-            tl.store(dst_w2_ptr + sl * w2_elems + offs2, tl.load(src_w2_ptr + e * w2_elems + offs2, mask=m2), mask=m2)
+            tl.store(dst_w2_ptr + sl * w2_elems + offs2, tl.load(src_w2_ptr + e * w2_elems + offs2, mask=m2, eviction_policy="evict_first"), mask=m2)
         elif rem < chunks_w13 + chunks_w2 + chunks_s13:
             r3 = rem - chunks_w13 - chunks_w2
             offs3 = r3 * BLOCK_S + tl.arange(0, BLOCK_S)
             m3 = offs3 < s13_elems
-            tl.store(dst_s13_ptr + sl * s13_elems + offs3, tl.load(src_s13_ptr + e * s13_elems + offs3, mask=m3), mask=m3)
+            tl.store(dst_s13_ptr + sl * s13_elems + offs3, tl.load(src_s13_ptr + e * s13_elems + offs3, mask=m3, eviction_policy="evict_first"), mask=m3)
         else:
             r4 = rem - chunks_w13 - chunks_w2 - chunks_s13
             offs4 = r4 * BLOCK_S + tl.arange(0, BLOCK_S)
             m4 = offs4 < s2_elems
-            tl.store(dst_s2_ptr + sl * s2_elems + offs4, tl.load(src_s2_ptr + e * s2_elems + offs4, mask=m4), mask=m4)
+            tl.store(dst_s2_ptr + sl * s2_elems + offs4, tl.load(src_s2_ptr + e * s2_elems + offs4, mask=m4, eviction_policy="evict_first"), mask=m4)
         c += num_progs

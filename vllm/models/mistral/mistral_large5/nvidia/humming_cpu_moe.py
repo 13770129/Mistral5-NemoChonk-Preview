@@ -171,7 +171,7 @@ def _load_or_build_lib() -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.cuda_moe_launch_dispatch.restype = None
 
@@ -271,6 +271,7 @@ class HummingCpuMoe:
         vault_slot_of: torch.Tensor | None = None,
         vault_dev_seq: torch.Tensor | None = None,
         vmb_dev0: int | None = None,
+        ghost_step: torch.Tensor | None = None,
     ) -> torch.Tensor:
         M, topk = int(topk_ids.size(0)), int(topk_ids.size(1))
         x = hidden_states if (hidden_states.is_contiguous() and hidden_states.dtype == torch.bfloat16) else hidden_states.to(torch.bfloat16).contiguous()
@@ -295,6 +296,7 @@ class HummingCpuMoe:
                 vault_dev_seq.data_ptr() if vault_dev_seq is not None else 0
             ),
             ctypes.c_void_p(vmb_dev0 if vmb_dev0 is not None else 0),
+            ctypes.c_void_p(ghost_step.data_ptr() if ghost_step is not None else 0),
             stream,
         )
         return hit_ids

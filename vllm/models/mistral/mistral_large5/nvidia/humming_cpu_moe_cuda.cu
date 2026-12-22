@@ -92,13 +92,15 @@ __global__ void hybrid_dispatch_kernel(
     int promote_thresh, int max_promote,
     const int32_t* __restrict__ vault_slot_of,
     uint32_t* __restrict__ vault_dev_seq,
-    RemoteVaultMailbox* __restrict__ vmb
+    RemoteVaultMailbox* __restrict__ vmb,
+    int64_t* __restrict__ ghost_step
 ) {
     __shared__ int s_n_miss;
     __shared__ int s_n_vault;
     __shared__ int64_t s_cur_step;
     __shared__ int s_n_promo;
     __shared__ int s_cand_e[4];
+    __shared__ uint8_t s_cand_ghost[4];
     __shared__ uint64_t s_key[256];
     const int tid = threadIdx.x;
     const int total_x = M * K;
@@ -214,26 +216,30 @@ __global__ void hybrid_dispatch_kernel(
                 s_n_promo = 0;
                 int cand_mc[4];
                 for (int j = 0; j < n_miss; ++j) {
-                    int e = mb->miss_eids[j];
-                    int mc = ++miss_count[layer_base + e];
-                    if (mc >= promote_thresh) {
-                        int pos;
-                        if (s_n_promo < 4) {
-                            pos = s_n_promo++;
-                        } else if (mc > cand_mc[3]) {
-                            pos = 3;
-                        } else {
-                            continue;
+                        int e = mb->miss_eids[j];
+                        int mc = ++miss_count[layer_base + e];
+                        bool is_ghost = (ghost_step != nullptr && ghost_step[layer_base + e] > 0 && (cur_step - ghost_step[layer_base + e]) <= 512);
+                        int eff_mc = is_ghost ? (mc + promote_thresh) : mc;
+                        if (eff_mc >= promote_thresh) {
+                            int pos;
+                            if (s_n_promo < 4) {
+                                pos = s_n_promo++;
+                            } else if (eff_mc > cand_mc[3]) {
+                                pos = 3;
+                            } else {
+                                continue;
+                            }
+                            while (pos > 0 && cand_mc[pos - 1] < eff_mc) {
+                                s_cand_e[pos] = s_cand_e[pos - 1];
+                                s_cand_ghost[pos] = s_cand_ghost[pos - 1];
+                                cand_mc[pos] = cand_mc[pos - 1];
+                                --pos;
+                            }
+                            s_cand_e[pos] = e;
+                            s_cand_ghost[pos] = is_ghost ? 1 : 0;
+                            cand_mc[pos] = eff_mc;
                         }
-                        while (pos > 0 && cand_mc[pos - 1] < mc) {
-                            s_cand_e[pos] = s_cand_e[pos - 1];
-                            cand_mc[pos] = cand_mc[pos - 1];
-                            --pos;
-                        }
-                        s_cand_e[pos] = e;
-                        cand_mc[pos] = mc;
                     }
-                }
                 if (s_n_promo > max_promote) s_n_promo = max_promote;
             }
             __syncthreads();
@@ -266,11 +272,13 @@ __global__ void hybrid_dispatch_kernel(
                         const int e = s_cand_e[p];
                         const int old_owner = owner[best_slot];
                         if (old_owner >= 0) slot_of[old_owner] = -1;
+                        if (old_owner >= 0 && ghost_step != nullptr) ghost_step[old_owner] = cur_step;
                         const int new_owner = layer_base + e;
                         owner[best_slot] = new_owner;
                         slot_of[new_owner] = best_slot;
                         last_step[best_slot] = cur_step;
-                        usage[best_slot] = cur_step + 64;
+                        usage[best_slot] = cur_step + (s_cand_ghost[p] ? 128 : 64);
+                        if (ghost_step != nullptr) ghost_step[new_owner] = 0;
                         miss_count[layer_base + e] = 0;
                         fetch_slots[actual] = best_slot;
                         fetch_experts[actual] = e;
@@ -480,6 +488,7 @@ void cuda_moe_launch_dispatch(
     int promote_thresh, int max_promote,
     const int32_t* vault_slot_of, uint32_t* vault_dev_seq,
     RemoteVaultMailbox* vmb,
+    int64_t* ghost_step,
     void* cuda_stream
 ) {
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
@@ -491,7 +500,7 @@ void cuda_moe_launch_dispatch(
         (int32_t*)fetch_slots, (int32_t*)fetch_experts, (int32_t*)fetch_count,
         layer_idx, num_experts, M, topk, K,
         active_n_slots_ptr, promote_thresh, max_promote,
-        vault_slot_of, vault_dev_seq, vmb
+        vault_slot_of, vault_dev_seq, vmb, ghost_step
     );
 }
 
