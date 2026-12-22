@@ -50,7 +50,14 @@ class MTPSpeculator(TargetDependentARSpeculator):
         self._ema_switch_ms: float = 0.0
         self._ema_last_ts: float | None = None
         self._ema_last_k: int = self._cur_mtp_steps
-        if self.adaptive_mtp and self.mtp_max_steps > self.mtp_min_steps:
+        self._is_step0_prefill = False
+        self._step0_conf_ema = 1.0
+        self._early_exit_enabled = self.early_exit_tau > 0.0
+        if (
+            (self.adaptive_mtp
+             and self.mtp_max_steps > self.mtp_min_steps)
+            or self._early_exit_enabled
+        ):
             self._d2h_stream = new_d2h_stream(device)
             self._acc_ring_gpu = [
                 torch.zeros(2, dtype=torch.int32, device=device)
@@ -64,6 +71,14 @@ class MTPSpeculator(TargetDependentARSpeculator):
             self._acc_ring_pending = [False, False]
             self._acc_ring_k = [self._cur_mtp_steps, self._cur_mtp_steps]
             self._acc_ring_idx = 0
+            self._conf_ring_gpu = [
+                torch.ones(1, dtype=torch.float32, device=device)
+                for _ in range(2)
+            ]
+            self._conf_ring_cpu = [
+                torch.ones(1, dtype=torch.float32, pin_memory=True)
+                for _ in range(2)
+            ]
         else:
             self._d2h_stream = None
         self.suffix_speculator = None
@@ -108,12 +123,14 @@ class MTPSpeculator(TargetDependentARSpeculator):
         return draft_model
 
     def on_prefill_begin(self, num_reqs: int) -> None:
+        self._is_step0_prefill = True
         # Step 0 computes its own top-k. Unconditional, so a step that died
         # midway cannot leave reuse mode on.
         if self.share_mtp_topk_indices:
             self.model.model.set_skip_topk(False)
 
     def on_prefill_end(self, num_reqs: int) -> None:
+        self._is_step0_prefill = False
         # Step 0 (prefill) wrote topk indices for every query token in the
         # multi-token batch. Compact them down to each request's last token so
         # steps 1+ can reuse them from the shared buffer.
@@ -146,11 +163,17 @@ class MTPSpeculator(TargetDependentARSpeculator):
             return
         idx = self._acc_ring_idx
         if self._acc_ring_pending[idx] and self._acc_ring_events[idx].query():
-            acc = int(self._acc_ring_cpu[idx][0].item())
-            drafted = int(self._acc_ring_cpu[idx][1].item())
-            k_obs = self._acc_ring_k[idx]
+            if self._early_exit_enabled:
+                c = float(self._conf_ring_cpu[idx][0].item())
+                self._step0_conf_ema = (
+                    0.7 * self._step0_conf_ema + 0.3 * c
+                )
+            if self.adaptive_mtp and self.mtp_max_steps > self.mtp_min_steps:
+                acc = int(self._acc_ring_cpu[idx][0].item())
+                drafted = int(self._acc_ring_cpu[idx][1].item())
+                k_obs = self._acc_ring_k[idx]
+                self._update_adaptive_depth(acc, drafted, k_obs)
             self._acc_ring_pending[idx] = False
-            self._update_adaptive_depth(acc, drafted, k_obs)
         cur_s = torch.accelerator.current_stream(self.device)
         self._d2h_stream.wait_stream(cur_s)
         with stream(self._d2h_stream, cur_s):
@@ -161,6 +184,12 @@ class MTPSpeculator(TargetDependentARSpeculator):
             self._acc_ring_cpu[idx].copy_(
                 self._acc_ring_gpu[idx], non_blocking=True
             )
+            if self._early_exit_enabled:
+                conf = self.step0_max_prob[: input_batch.num_reqs].mean()
+                self._conf_ring_gpu[idx][0] = conf
+                self._conf_ring_cpu[idx].copy_(
+                    self._conf_ring_gpu[idx], non_blocking=True
+                )
             self._acc_ring_events[idx].record(self._d2h_stream)
         self._acc_ring_pending[idx] = True
         self._acc_ring_k[idx] = self._cur_mtp_steps
@@ -220,6 +249,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
 
     def reset_state(self):
         super().reset_state()
+        self._step0_conf_ema = 1.0
         self._ema_last_ts = None
         if self.suffix_speculator is not None:
             self.suffix_speculator.reset_state()
@@ -257,6 +287,13 @@ class MTPSpeculator(TargetDependentARSpeculator):
             if self.adaptive_mtp and not dummy_run and not is_profile
             else n
         )
+        if (
+            self._early_exit_enabled
+            and not dummy_run
+            and not is_profile
+            and self._step0_conf_ema < self.early_exit_tau
+        ):
+            n_mtp = min(n_mtp, 1)
 
         if suffix is not None and not dummy_run and not is_profile:
             suffix.propose(

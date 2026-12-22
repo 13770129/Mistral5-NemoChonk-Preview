@@ -227,6 +227,12 @@ class DraftModelSpeculator(BaseSpeculator):
         self.draft_rheo_alpha = float(
             os.getenv('VLLM_MTP_RHEO_ALPHA', '1.0')
         )
+        self.early_exit_tau = float(
+            os.getenv('VLLM_MTP_EARLY_EXIT_TAU', '0.0')
+        )
+        self.step0_max_prob = torch.ones(
+            self.max_num_reqs, dtype=torch.float32, device=device
+        )
 
         # DP configuration
         self.dp_size = vllm_config.parallel_config.data_parallel_size
@@ -689,6 +695,11 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         else:
             sampled = greedy_argmax(logits)
+        if self.early_exit_tau > 0.0 and getattr(self, "_is_step0_prefill", False):
+            lf = logits.float()
+            mx = lf.max(dim=-1, keepdim=True).values
+            p_max = 1.0 / torch.exp(lf - mx).sum(dim=-1)
+            self.step0_max_prob[: logits.shape[0]].copy_(p_max)
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
         return sampled
 
