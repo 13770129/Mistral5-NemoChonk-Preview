@@ -6,6 +6,7 @@ import os
 import torch
 import torch.nn as nn
 
+from vllm.v1.worker.gpu.spec_decode.draft_bridge import apply_draft_bridge
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -18,6 +19,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
 
     def __init__(self, vllm_config, device, req_states=None):
         super().__init__(vllm_config, device)
+        self._req_states = req_states
+        self._draft_bridge_enabled = os.environ.get(
+            "VLLM_DRAFT_BRIDGE", "1"
+        ).strip().lower() not in ("0", "false", "no")
         # Asymmetric hybrid MTP: MTP drafts for a limited, adaptively chosen
         # number of steps while the suffix proposer fills the full
         # num_speculative_steps.
@@ -240,4 +245,18 @@ class MTPSpeculator(TargetDependentARSpeculator):
                     self.draft_token_confidence_probs[:num_reqs, n_mtp:n][
                         ~use_suffix
                     ] = 0.0
+                if (
+                    self._draft_bridge_enabled
+                    and self._req_states is not None
+                    and n >= 3
+                    and (self.draft_logits is None or self.use_exact_ze)
+                ):
+                    apply_draft_bridge(
+                        draft_tokens,
+                        use_suffix,
+                        self._req_states,
+                        input_batch.idx_mapping[:num_reqs],
+                        num_reqs,
+                        n,
+                    )
         return draft_tokens

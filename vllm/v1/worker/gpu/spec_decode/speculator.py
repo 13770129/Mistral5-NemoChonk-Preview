@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -214,6 +215,11 @@ class DraftModelSpeculator(BaseSpeculator):
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
         self.use_local_argmax_reduction = (
             self.speculative_config.use_local_argmax_reduction
+        )
+        self.use_exact_ze = os.getenv("VLLM_EXACT_ZE", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
         )
 
         # DP configuration
@@ -623,7 +629,11 @@ class DraftModelSpeculator(BaseSpeculator):
         spec_step_idx: int = 0,
         num_steps: int = 1,
     ) -> torch.Tensor:
-        if draft_logits is None and self.use_local_argmax_reduction:
+        if (
+            draft_logits is None
+            and not self.use_exact_ze
+            and self.use_local_argmax_reduction
+        ):
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
@@ -640,6 +650,17 @@ class DraftModelSpeculator(BaseSpeculator):
                 logits_cache_col=draft_step,
                 use_fp64=self.use_fp64_gumbel,
                 num_steps=num_steps,
+            )
+        elif self.use_exact_ze and self.draft_watermarker is None:
+            sampled = gumbel_sample(
+                logits,
+                idx_mapping,
+                temperature,
+                seeds,
+                sample_src_positions,
+                apply_temperature=True,
+                is_drafting=False,
+                use_fp64=self.use_fp64_gumbel,
             )
         elif draft_logits is not None:
             sampled = gumbel_sample(

@@ -5,6 +5,7 @@ import torch
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     gumbel_block_argmax,
+    gumbel_noised_argmax,
     spec_step_seed,
     tl_rand32,
 )
@@ -123,6 +124,140 @@ def _compute_global_target_argmax(
     return tl.load(
         target_local_argmax_ptr + logit_idx * target_local_argmax_stride + max_block_idx
     ).to(tl.int64)
+
+
+@triton.jit
+def _exact_ze_target_argmax_kernel(
+    # [num_logits, vocab_num_blocks]
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    # [num_logits, vocab_num_blocks]
+    target_local_max_ptr,
+    target_local_max_stride,
+    # [num_logits, V]
+    target_logits_ptr,
+    target_logits_stride,
+    # [num_logits]
+    expanded_idx_mapping_ptr,
+    # [max_num_reqs]
+    temp_ptr,
+    # [max_num_reqs]
+    seeds_ptr,
+    # [num_logits]
+    pos_ptr,
+    vocab_size,
+    BLOCK_SIZE: tl.constexpr,
+    USE_FP64: tl.constexpr,
+):
+    logit_idx = tl.program_id(0).to(tl.int64)
+    block_idx = tl.program_id(1)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
+    is_valid_req = req_state_idx >= 0
+    temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
+        tl.float32
+    )
+    seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req, other=0)
+    pos = tl.load(pos_ptr + logit_idx)
+
+    block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = block_offsets < vocab_size
+    target_logits = tl.load(
+        target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
+        mask=mask,
+        other=float("-inf"),
+    ).to(tl.float32)
+    value, idx = gumbel_noised_argmax(
+        target_logits,
+        block_offsets,
+        mask,
+        seed,
+        pos,
+        temp,
+        IS_DRAFTING=False,
+        USE_FP64=USE_FP64,
+        APPLY_TEMPERATURE=False,
+    )
+    tl.store(
+        target_local_argmax_ptr
+        + logit_idx * target_local_argmax_stride
+        + block_idx,
+        block_idx * BLOCK_SIZE + idx,
+    )
+    if USE_FP64:
+        tl.store(
+            target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
+            value.to(tl.float64),
+        )
+    else:
+        tl.store(
+            target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
+            value.to(tl.float32),
+        )
+
+
+@triton.jit
+def _exact_ze_verify_kernel(
+    # [num_reqs, num_speculative_steps + 1]
+    sampled_ptr,
+    sampled_stride,
+    # [num_reqs]
+    num_sampled_ptr,
+    # [num_logits]
+    draft_sampled_ptr,
+    # [num_logits, vocab_num_blocks]
+    target_local_max_ptr,
+    target_local_max_stride,
+    # [num_logits, vocab_num_blocks]
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    # [num_reqs + 1]
+    cu_num_logits_ptr,
+    vocab_num_blocks,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_draft_tokens = end_idx - start_idx - 1
+
+    accepted = True
+    accepted_length = 0
+    for i in range(num_draft_tokens):
+        if accepted:
+            logit_idx = start_idx + i
+            target_tok = _compute_global_target_argmax(
+                target_local_max_ptr,
+                target_local_max_stride,
+                target_local_argmax_ptr,
+                target_local_argmax_stride,
+                logit_idx,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+            )
+            draft_tok = tl.load(draft_sampled_ptr + logit_idx + 1).to(
+                tl.int64
+            )
+            tl.store(sampled_ptr + req_idx * sampled_stride + i, target_tok)
+            accepted_length += 1
+            if draft_tok >= 0:
+                accepted = target_tok == draft_tok
+            else:
+                accepted = False
+    if accepted:
+        bonus_tok = _compute_global_target_argmax(
+            target_local_max_ptr,
+            target_local_max_stride,
+            target_local_argmax_ptr,
+            target_local_argmax_stride,
+            start_idx + num_draft_tokens,
+            vocab_num_blocks,
+            PADDED_VOCAB_NUM_BLOCKS,
+        )
+        tl.store(
+            sampled_ptr + req_idx * sampled_stride + num_draft_tokens, bonus_tok
+        )
+        accepted_length += 1
+    tl.store(num_sampled_ptr + req_idx, accepted_length)
 
 
 @triton.jit
@@ -1171,6 +1306,7 @@ def rejection_sample(
     synthetic_conditional_rates: torch.Tensor | None = None,
     use_fp64: bool = False,
     use_block_verification: bool = False,
+    use_exact_ze: bool = False,
     contexts: torch.Tensor | None = None,
     watermarking: torch.Tensor | None = None,
     watermarking_skip_mask: torch.Tensor | None = None,
@@ -1195,6 +1331,60 @@ def rejection_sample(
     )
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
+
+    if (
+        use_exact_ze
+        and synthetic_conditional_rates is None
+        and fly_window_size == 0
+        and watermark_key is None
+    ):
+        # Exact zero-entropy verification: accept a draft iff it is the
+        # Gumbel-max argmax of the already-processed target logits under
+        # the shared noise stream.
+        VOCAB_BLOCK_SIZE = 8192
+        vocab_num_blocks = triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE)
+        padded_vocab_num_blocks = triton.next_power_of_2(vocab_num_blocks)
+        target_local_max = target_logits.new_empty(
+            num_logits,
+            vocab_num_blocks,
+            dtype=torch.float64 if use_fp64 else torch.float32,
+        )
+        target_local_argmax = target_logits.new_empty(
+            num_logits, vocab_num_blocks, dtype=torch.int64
+        )
+        sampled = draft_sampled.new_empty(
+            num_reqs, num_speculative_steps + 1, dtype=torch.int64
+        )
+        num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+        _exact_ze_target_argmax_kernel[(num_logits, vocab_num_blocks)](
+            target_local_argmax,
+            target_local_argmax.stride(0),
+            target_local_max,
+            target_local_max.stride(0),
+            target_logits,
+            target_logits.stride(0),
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            vocab_size,
+            BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+            USE_FP64=use_fp64,
+        )
+        _exact_ze_verify_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            draft_sampled,
+            target_local_max,
+            target_local_max.stride(0),
+            target_local_argmax,
+            target_local_argmax.stride(0),
+            cu_num_logits,
+            vocab_num_blocks,
+            PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+        )
+        return sampled, num_sampled
 
     watermark = contexts is not None
     assert watermark == (watermarking is not None) == (watermark_key is not None), (

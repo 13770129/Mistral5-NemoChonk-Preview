@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Iterable, Iterator
 from typing import Any
 
@@ -192,6 +193,12 @@ class RejectionSampler:
         elif rejection_sample_method == "fly":
             assert spec_config.fly_window_size is not None
             self.fly_window_size = spec_config.fly_window_size
+        self.use_exact_ze = (
+            os.getenv("VLLM_EXACT_ZE", "0").strip().lower() in ("1", "true", "yes")
+            and self.watermark_key is None
+            and self.synthetic_conditional_rates is None
+            and self.fly_window_size == 0
+        )
 
     def _get_logprobs_tensors(
         self,
@@ -307,6 +314,7 @@ class RejectionSampler:
             fly_window_size=self.fly_window_size,
             fly_entropy_threshold=self.fly_entropy_threshold,
             fly_entropy_top_k=self.fly_entropy_top_k,
+            use_exact_ze=self.use_exact_ze,
             skip_masked_vocab_blocks=bool(
                 np.any(self.sampler.may_mask_logits[idx_mapping_np])
             ),

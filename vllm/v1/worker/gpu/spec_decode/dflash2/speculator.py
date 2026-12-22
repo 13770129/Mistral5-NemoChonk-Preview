@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.draft_bridge import apply_draft_bridge
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
@@ -35,6 +36,7 @@ def _selector_walk_kernel(
     BLOCK_K: tl.constexpr,
     SAMPLE_PROBABILISTIC: tl.constexpr,
     USE_FP64: tl.constexpr,
+    USE_EXACT_ZE: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_K)
@@ -59,17 +61,15 @@ def _selector_walk_kernel(
             other=0,
         )
 
-        # sample_pos is the predicted token's position P. Sampling keys a draw
-        # by the position before the sampled token, P-1.
         sample_pos = tl.load(sample_pos_ptr + flat) - 1
         _, index = gumbel_noised_argmax(
             scores,
             candidates,
             mask & valid,
-            spec_step_seed(seed, step),
+            seed if USE_EXACT_ZE else spec_step_seed(seed, step),
             sample_pos,
-            temperature if SAMPLE_PROBABILISTIC else 0.0,
-            IS_DRAFTING=True,
+            temperature if (SAMPLE_PROBABILISTIC or USE_EXACT_ZE) else 0.0,
+            IS_DRAFTING=not USE_EXACT_ZE,
             USE_FP64=USE_FP64,
         )
 
@@ -180,6 +180,7 @@ class CandidateSampler:
         draft_tokens: torch.Tensor,
         draft_logits: DraftLogitsCache | None,
         use_fp64: bool,
+        use_exact_ze: bool = False,
     ) -> None:
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
@@ -199,10 +200,11 @@ class CandidateSampler:
             BLOCK_K=block_k,
             SAMPLE_PROBABILISTIC=draft_logits is not None,
             USE_FP64=use_fp64,
+            USE_EXACT_ZE=use_exact_ze,
             num_warps=1,
         )
 
-        if draft_logits is not None:
+        if draft_logits is not None and not use_exact_ze:
             self._cache_draft_logits(
                 candidate_ids,
                 num_reqs * self.num_steps,
@@ -242,6 +244,10 @@ class DFlash2Speculator(DFlashSpeculator):
         self, vllm_config: VllmConfig, device: torch.device, req_states=None
     ):
         super().__init__(vllm_config, device)
+        self._req_states = req_states
+        self._draft_bridge_enabled = os.environ.get(
+            "VLLM_DRAFT_BRIDGE", "1"
+        ).strip().lower() not in ("0", "false", "no")
         draft_config = self.draft_model_config.hf_config.dflash_config
         self.top_k = int(draft_config[self._candidate_top_k_key])
         self.candidate_sampler = CandidateSampler(
@@ -351,7 +357,21 @@ class DFlash2Speculator(DFlashSpeculator):
                     suffix_toks,
                     draft_tokens[:num_reqs, :n],
                 )
-                if self.draft_logits is not None:
+                if (
+                    self._draft_bridge_enabled
+                    and self._req_states is not None
+                    and n >= 3
+                    and (self.draft_logits is None or self.use_exact_ze)
+                ):
+                    apply_draft_bridge(
+                        draft_tokens,
+                        use_suffix,
+                        self._req_states,
+                        input_batch.idx_mapping[:num_reqs],
+                        num_reqs,
+                        n,
+                    )
+                if self.draft_logits is not None and not self.use_exact_ze:
                     _override_suffix_draft_logits_kernel[(num_reqs * n,)](
                         self.draft_logits.values,
                         self.candidate_sampler.cached_candidate_ids,
@@ -403,6 +423,7 @@ class DFlash2Speculator(DFlashSpeculator):
             self.draft_tokens,
             self.draft_logits,
             self.use_fp64_gumbel,
+            use_exact_ze=self.use_exact_ze,
         )
         if self.enable_adaptive_verification:
             num_sample = num_reqs * self.num_speculative_steps
