@@ -658,6 +658,58 @@ def _sparse_attn_indexer_bf16(
     has_prefill = prefill_metadata is not None and bool(prefill_metadata.chunks)
     if has_prefill:
         assert prefill_metadata is not None
+
+        def _sm86_prefill_topk(logits, row_lens_1d, k_eff, out_dst=None):
+            """SM86 prefill top-k via per-row topk kernel when available."""
+            n_sub = logits.shape[0]
+            use_kernel = (
+                hasattr(ops, "top_k_per_row_prefill")
+                and n_sub > 0
+                and k_eff > 0
+            )
+            if use_kernel:
+                rs = torch.zeros(n_sub, dtype=torch.int32, device=logits.device)
+                re = row_lens_1d.reshape(-1).to(torch.int32).clamp(
+                    0, logits.shape[1]).contiguous()
+                direct = (
+                    out_dst is not None
+                    and out_dst.is_contiguous()
+                    and out_dst.shape == (n_sub, k_eff)
+                    and out_dst.dtype == torch.int32
+                )
+                if direct:
+                    ops.top_k_per_row_prefill(
+                        logits, rs, re, out_dst, n_sub,
+                        logits.stride(0), logits.stride(1), k_eff,
+                    )
+                    return
+                tmp = torch.empty(
+                    (n_sub, k_eff), dtype=torch.int32, device=logits.device
+                )
+                ops.top_k_per_row_prefill(
+                    logits, rs, re, tmp, n_sub,
+                    logits.stride(0), logits.stride(1), k_eff,
+                )
+                if out_dst is None:
+                    return tmp
+                out_dst.copy_(tmp)
+                return
+            if n_sub == 0 or k_eff == 0:
+                if out_dst is None:
+                    return torch.empty(
+                        (n_sub, k_eff),
+                        dtype=torch.int32,
+                        device=logits.device,
+                    )
+                return
+            vals, idx = torch.topk(logits, k_eff, dim=-1)
+            idx = idx.to(torch.int32)
+            idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
+            if out_dst is None:
+                return idx
+            out_dst[...] = idx
+
+        use_topk_per_row = hasattr(ops, "top_k_per_row_prefill")
         for chunk in prefill_metadata.chunks:
             row_start, row_end = chunk.token_start, chunk.token_end
             if chunk.local_total_seq_lens == 0 or row_end <= row_start:
@@ -689,11 +741,19 @@ def _sparse_attn_indexer_bf16(
                             q_sub = q_slice[r0:r1].unsqueeze(0)
                             w_sub = w_slice[r0:r1].unsqueeze(0)
                             row_lens = all_row_lens[r0:r1].unsqueeze(0)
-                            logits = triton_fp8_paged_mqa_logits(q_sub, kv_3d, w_sub, bt_i, row_lens, slen)
-                            vals, idx = torch.topk(logits, k_eff, dim=-1)
-                            idx = idx.to(torch.int32)
-                            idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
-                            out_slice[r0:r1, :k_eff] = idx
+                            logits = triton_fp8_paged_mqa_logits(
+                                q_sub,
+                                kv_3d,
+                                w_sub,
+                                bt_i,
+                                row_lens,
+                                slen,
+                                skip_tail_store=use_topk_per_row,
+                            )
+                            _sm86_prefill_topk(
+                                logits, row_lens, k_eff,
+                                out_slice[r0:r1, :k_eff],
+                            )
                 else:
                     local_cu_list = local_cu.tolist()
                     for i in range(num_seqs):
@@ -715,11 +775,18 @@ def _sparse_attn_indexer_bf16(
                             q_sub = q_slice[sub_idx].unsqueeze(0)
                             w_sub = w_slice[sub_idx].unsqueeze(0)
                             row_lens = (cu_ke[sub_idx] - cu_ks[sub_idx]).to(torch.int32).unsqueeze(0)
-                            logits = triton_fp8_paged_mqa_logits(q_sub, kv_3d, w_sub, bt_i, row_lens, slen)
-                            vals, idx = torch.topk(logits, k_eff, dim=-1)
-                            idx = idx.to(torch.int32)
-                            idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
-                            out_slice[sub_idx, :k_eff] = idx
+                            logits = triton_fp8_paged_mqa_logits(
+                                q_sub,
+                                kv_3d,
+                                w_sub,
+                                bt_i,
+                                row_lens,
+                                slen,
+                                skip_tail_store=use_topk_per_row,
+                            )
+                            out_slice[sub_idx, :k_eff] = _sm86_prefill_topk(
+                                logits, row_lens, k_eff,
+                            )
             else:
                 k_chunk = kv_flat.new_empty((chunk.local_total_seq_lens, head_dim))
                 for i in range(num_seqs):
@@ -754,10 +821,9 @@ def _sparse_attn_indexer_bf16(
                         w_sub = w_slice[sub_idx]
                         row_lens = (cu_ke[sub_idx] - cu_ks[sub_idx]).to(torch.int32)
                         logits = triton_bf16_prefill_mqa_logits(q_sub, k_seq, w_sub, row_lens)
-                        vals, idx = torch.topk(logits, k_eff, dim=-1)
-                        idx = idx.to(torch.int32)
-                        idx = idx.masked_fill(torch.isinf(vals) & (vals < 0), -1)
-                        out_slice[sub_idx, :k_eff] = idx
+                        out_slice[sub_idx, :k_eff] = _sm86_prefill_topk(
+                            logits, row_lens, k_eff,
+                        )
 
     if attn_metadata_narrowed.num_decodes > 0:
         decode_metadata = attn_metadata_narrowed.decode

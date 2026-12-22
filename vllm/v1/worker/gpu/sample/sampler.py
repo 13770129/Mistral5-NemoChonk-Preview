@@ -353,15 +353,24 @@ class Sampler:
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
-            sampled = gumbel_sample(
-                processed_logits,
-                expanded_idx_mapping,
-                self.sampling_states.temperature.gpu,
-                self.sampling_states.seeds.gpu,
-                pos,
-                apply_temperature=False,
-                is_drafting=False,
-                use_fp64=self.use_fp64_gumbel,
-            )
+            if (
+                top_k is None
+                and top_p is None
+                and np.all(
+                    self.sampling_states.temperature.np[idx_mapping_np] == 0.0
+                )
+            ):
+                sampled = torch.argmax(processed_logits, dim=-1)
+            else:
+                processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
+                sampled = gumbel_sample(
+                    processed_logits,
+                    expanded_idx_mapping,
+                    self.sampling_states.temperature.gpu,
+                    self.sampling_states.seeds.gpu,
+                    pos,
+                    apply_temperature=False,
+                    is_drafting=False,
+                    use_fp64=self.use_fp64_gumbel,
+                )
         return sampled, processed_logits
