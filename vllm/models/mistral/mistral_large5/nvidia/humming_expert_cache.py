@@ -202,6 +202,25 @@ class HummingExpertCache:
             "VLLM_HUMMING_PREFILL_PREFETCH", "0"
         ).strip().lower() not in ("0", "false", "no")
         self._async_promo_enabled = os.getenv("VLLM_HUMMING_ASYNC_PROMO", "1").strip().lower() not in ("0", "false", "no")
+        self._oracle = None
+        if os.getenv("VLLM_HUMMING_ORACLE", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            from .humming_oracle import HummingRoutingOracle
+
+            self._oracle = HummingRoutingOracle(
+                self.num_layers,
+                self.num_experts,
+                device,
+                hot_profile_path=os.getenv("VLLM_HUMMING_HOT_PROFILE", "").strip()
+                or None,
+                oracle_profile_path=os.getenv(
+                    "VLLM_HUMMING_ORACLE_PROFILE", ""
+                ).strip()
+                or None,
+            )
         self._promo_stream = torch.cuda.Stream(device=device, priority=-1)
         self._promo_ev_start = torch.cuda.Event()
         self._promo_ev_done = torch.cuda.Event()
@@ -414,6 +433,48 @@ class HummingExpertCache:
                     BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
                 )
                 self._promo_ev_done.record(self._promo_stream)
+        if self._oracle is not None and layer_idx + 1 < self.num_layers:
+            v_slots = (
+                self._remote_vault.vault_slot_of_dev0
+                if self._remote_vault is not None
+                else None
+            )
+            self._oracle.select_prefetch(
+                layer_idx,
+                topk_ids,
+                self.slot_of,
+                v_slots,
+                self.owner,
+                self.usage,
+                self.last_step,
+                self.step,
+                self.active_n_slots_dev,
+            )
+            self._promo_ev_start.record(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(self._promo_stream):
+                self._promo_stream.wait_event(self._promo_ev_start)
+                next_l = layer_idx + 1
+                _fetch_experts_kernel[(self.async_fetch_grid,)](
+                    self.host_w13_i32[next_l],
+                    self.pool_w13_i32,
+                    self.w13_elems_i32,
+                    self.host_w2_i32[next_l],
+                    self.pool_w2_i32,
+                    self.w2_elems_i32,
+                    self.host_s13_u8[next_l],
+                    self.pool_s13_u8,
+                    self.s13_elems_u8,
+                    self.host_s2_u8[next_l],
+                    self.pool_s2_u8,
+                    self.s2_elems_u8,
+                    self._oracle.fetch_slots,
+                    self._oracle.fetch_experts,
+                    self._oracle.fetch_count,
+                    BLOCK_W=1024,
+                    BLOCK_S=4096,
+                    num_warps=4,
+                )
+                self._promo_ev_done.record(self._promo_stream)
         return hit_topk_ids
 
     def finish_layer_hybrid(
@@ -439,8 +500,12 @@ class HummingExpertCache:
                 BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
             )
         self._cpu_moe.join(output, num_tokens, **vault_kwargs)
-        if self._cpu_moe.max_promote > 0 and self._async_promo_enabled:
-            torch.cuda.current_stream(self.device).wait_event(self._promo_ev_done)
+        if (
+            self._cpu_moe.max_promote > 0 and self._async_promo_enabled
+        ) or (self._oracle is not None and layer_idx + 1 < self.num_layers):
+            torch.cuda.current_stream(self.device).wait_event(
+                self._promo_ev_done
+            )
 
     def _dump_route_counts(self) -> None:
         if self.route_counts is None or not self._freq_dump_path:

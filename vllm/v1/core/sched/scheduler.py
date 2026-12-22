@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -155,6 +156,12 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.max_num_active_seqs
             if self.scheduler_config.max_num_active_seqs is not None
             else self.max_num_running_reqs
+        )
+        self._prefix_thrash_guard = int(
+            os.getenv("VLLM_PREFIX_THRASH_GUARD", "0")
+        )
+        self._prefix_thrash_kv_thresh = float(
+            os.getenv("VLLM_PREFIX_THRASH_KV_THRESH", "0.65")
         )
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
@@ -1208,8 +1215,15 @@ class Scheduler(SchedulerInterface):
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
+                eff_max_active = (
+                    min(self.max_num_active_reqs, self._prefix_thrash_guard)
+                    if self._prefix_thrash_guard > 0
+                    and self.kv_cache_manager.usage
+                    >= self._prefix_thrash_kv_thresh
+                    else self.max_num_active_reqs
+                )
                 loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                    num_running >= eff_max_active or token_budget <= 0
                 )
                 if not loads_only:
                     # Requests holding KV blocks are always drained first, and are
