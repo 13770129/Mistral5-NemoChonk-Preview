@@ -23,6 +23,17 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_DEQUANT_SCRATCH: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_dequant_scratch(device: torch.device, min_elems: int) -> torch.Tensor:
+    buf = _DEQUANT_SCRATCH.get(device)
+    if buf is None or buf.numel() < min_elems:
+        buf = torch.empty(min_elems, dtype=torch.bfloat16, device=device)
+        _DEQUANT_SCRATCH[device] = buf
+    return buf
+
+
 _LIB: ctypes.CDLL | None = None
 
 
@@ -249,18 +260,54 @@ def df12_dequant(
     return out
 
 
+def df12_linear_tiled(
+    x2d: torch.Tensor,
+    df12: DF12Weight,
+    n: int,
+    tile_rows: int = 4608,
+) -> torch.Tensor:
+    """Tiled dequant + GEMM for wide weights (rows > tile_rows)."""
+    lib = _load_or_build_lib()
+    out = torch.empty((x2d.shape[0], n), dtype=torch.bfloat16,
+                      device=x2d.device)
+    stream = torch.cuda.current_stream(x2d.device).cuda_stream
+    scratch = _get_dequant_scratch(
+        x2d.device, min(tile_rows, n) * df12.K
+    )
+
+    for r0 in range(0, n, tile_rows):
+        r1 = min(r0 + tile_rows, n)
+        nr = r1 - r0
+        buf = scratch[:nr * df12.K].view(nr, df12.K)
+        lib.sm86_df12_dequant(
+            ctypes.c_void_p(df12.sm_u8[r0:r1].data_ptr()),
+            ctypes.c_void_p(df12.exp_nib[r0:r1].data_ptr()),
+            ctypes.c_void_p(df12.exp_lut.data_ptr()),
+            ctypes.c_void_p(df12.esc_row_ptr[r0:].data_ptr()),
+            ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
+            ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
+            ctypes.c_void_p(buf.data_ptr()),
+            ctypes.c_int(nr), ctypes.c_int(df12.K),
+            ctypes.c_void_p(stream),
+        )
+        torch.mm(x2d, buf.t(), out=out[:, r0:r1])
+
+    return out
+
+
 def df12_linear(
     x: torch.Tensor,
     df12: DF12Weight,
     n_rows: int | None = None,
+    gemv_max_m: int = 16,
 ) -> torch.Tensor:
     """Compute y = x @ W^T for a DF12-compressed weight W."""
     n = df12.N if n_rows is None else min(n_rows, df12.N)
     x2d = x.reshape(-1, df12.K).contiguous()
     m = x2d.shape[0]
 
-    # Fused GEMV kernel, no materialized weight.
-    if df12.K % 16 == 0:
+    # Fused GEMV kernel, zero scratch VRAM, CUDA-graph safe.
+    if df12.K % 16 == 0 and m <= gemv_max_m:
         lib = _load_or_build_lib()
         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
         stream = torch.cuda.current_stream(x.device).cuda_stream
@@ -277,5 +324,8 @@ def df12_linear(
             ctypes.c_void_p(stream),
         )
         return out.reshape(*x.shape[:-1], n)
+
+    if df12.K % 16 == 0:
+        return df12_linear_tiled(x2d, df12, n).reshape(*x.shape[:-1], n)
 
     return F.linear(x2d, df12_dequant(df12, n)).reshape(*x.shape[:-1], n)

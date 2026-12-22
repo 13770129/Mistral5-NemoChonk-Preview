@@ -1532,7 +1532,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         """Gated DeltaNet reads no positions. `qkv_gate_input` is wqkv_gate's input:
         hidden_states, or the same tensor pre-quantized."""
         del positions
-        qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+        df12_w = getattr(self.wqkv_gate, '_df12_weight', None)
+        if df12_w is not None and isinstance(qkv_gate_input, torch.Tensor):
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                df12_linear,
+            )
+            qkv_gate = df12_linear(qkv_gate_input, df12_w)
+        else:
+            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
         mixed_qkv, gate = qkv_gate.split(
             [
                 (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
@@ -1569,7 +1576,15 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         # In the compiled graph: the norm's custom op still picks its launch
         # configuration from the batch size at run time.
-        output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
+        o_normed = self.o_norm(output, gate)
+        df12_o = getattr(self.o_proj, '_df12_weight', None)
+        if df12_o is not None:
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                df12_linear,
+            )
+            output = df12_linear(o_normed, df12_o)
+        else:
+            output, _ = call_row_parallel(self.o_proj, o_normed)
         return output
 
 

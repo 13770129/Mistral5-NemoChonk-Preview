@@ -1387,6 +1387,56 @@ class MistralLarge5ForCausalLM(
                 df12_w.nbytes / (1024 * 1024),
                 orig_mb - df12_w.nbytes / (1024 * 1024),
             )
+        df12_trunk = os.environ.get('VLLM_DFLOAT11_TRUNK', '').strip().lower()
+        if df12_trunk in ('1', 'true', 'all', 'wqkv'):
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                compress_bf16_to_df12,
+            )
+            orig_bytes = 0
+            comp_bytes = 0
+            n_comp = 0
+            for layer in self.model.layers:
+                attn = getattr(layer, 'self_attn', None)
+                if not isinstance(attn, MistralGDPAttention):
+                    continue
+                targets = (
+                    (attn.wqkv_gate,)
+                    if df12_trunk == 'wqkv'
+                    else (attn.wqkv_gate, attn.o_proj)
+                )
+                for lin in targets:
+                    if (
+                        getattr(lin, 'tp_size', 1) == 1
+                        and hasattr(lin, 'weight')
+                        and lin.weight.dtype == torch.bfloat16
+                        and lin.weight.ndim == 2
+                        and lin.weight.shape[0] > 0
+                        and lin.weight.shape[1] % 16 == 0
+                    ):
+                        w = lin.weight.data
+                        orig_bytes += w.numel() * 2
+                        df12_w = compress_bf16_to_df12(w)
+                        comp_bytes += df12_w.nbytes
+                        lin._df12_weight = df12_w
+                        lin.weight = nn.Parameter(
+                            torch.empty((0, w.shape[1]), dtype=w.dtype,
+                                       device=w.device),
+                            requires_grad=False,
+                        )
+                        del w
+                        n_comp += 1
+            if n_comp:
+                torch.cuda.empty_cache()
+                logger.info(
+                    'VLLM_DFLOAT11_TRUNK=%s: bit-exact DF12 compressed %d '
+                    'GDN linears %.1f MiB -> %.1f MiB '
+                    '(saved %.1f MiB)',
+                    df12_trunk,
+                    n_comp,
+                    orig_bytes / (1024 * 1024),
+                    comp_bytes / (1024 * 1024),
+                    (orig_bytes - comp_bytes) / (1024 * 1024),
+                )
         return loaded
 
 
