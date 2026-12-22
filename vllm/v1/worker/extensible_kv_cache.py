@@ -254,14 +254,12 @@ class ExtensibleKVCache:
         num_blocks geometry committed; later blocks map on demand."""
         self.buffer.release_physical()
         self.num_committed_blocks = num_blocks
-        self.buffer._committed = [num_blocks * self.segment_strides[0]]
-        stride = self.segment_strides[0]
-        initial_blocks = min(
-            num_blocks, max(self.min_committed_blocks, initial_blocks)
-        )
-        self.buffer.ensure_byte_range_mapped(
-            0, initial_blocks * stride, zero_new=True
-        )
+        self.buffer._committed = [num_blocks * s for s in self.segment_strides]
+        initial_blocks = min(num_blocks, max(self.min_committed_blocks, initial_blocks))
+        for seg_off, stride in zip(self.segment_offsets, self.segment_strides):
+            self.buffer.ensure_byte_range_mapped(
+                seg_off, seg_off + initial_blocks * stride, zero_new=True
+            )
         self._elastic_block_mapped = bytearray(num_blocks)
         self._elastic_block_mapped[:initial_blocks] = b"\x01" * initial_blocks
         transient = max(self.reserved_headroom_bytes, self.torch_reserve_growth_bytes)
@@ -282,14 +280,14 @@ class ExtensibleKVCache:
         ]
         if not unmapped:
             return
-        stride = self.segment_strides[0]
         granule = self.buffer.granularity
         needed_g = {
             g
             for b in unmapped
+            for seg_off, stride in zip(self.segment_offsets, self.segment_strides)
             for g in range(
-                (b * stride) // granule,
-                ((b + 1) * stride + granule - 1) // granule,
+                (seg_off + b * stride) // granule,
+                (seg_off + (b + 1) * stride + granule - 1) // granule,
             )
             if g not in self.buffer._buffer._mapped_granules
         }
@@ -313,9 +311,12 @@ class ExtensibleKVCache:
                 if deficit > 0:
                     self._elastic_expert_cache.shrink_to_free(int(deficit))
             for b in unmapped:
-                self.buffer.ensure_byte_range_mapped(
-                    b * stride, (b + 1) * stride, zero_new=True
-                )
+                for seg_off, stride in zip(self.segment_offsets, self.segment_strides):
+                    self.buffer.ensure_byte_range_mapped(
+                        seg_off + b * stride,
+                        seg_off + (b + 1) * stride,
+                        zero_new=True,
+                    )
         for b in unmapped:
             mapped[b] = 1
 

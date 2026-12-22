@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
+import os
+import time
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
@@ -251,6 +253,13 @@ class AdaptiveVerificationManager:
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
+        ema_flag = os.environ.get("VLLM_ADAPTIVE_EMA", "1")
+        self._ema_enabled = ema_flag.strip().lower() not in ("0", "false", "no")
+        self._ema_cost: dict[int, float] = {}
+        self._ema_switch_ms: float = 0.0
+        self._ema_last_width: int = -1
+        self._ema_prev_width: int = -1
+        self._ema_last_ts: float | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -430,6 +439,34 @@ class AdaptiveVerificationManager:
             int(scheduled_drafts.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
+        if (
+            self._ema_enabled
+            and num_non_draft_tokens_total == num_reqs
+            and num_reqs == 1
+        ):
+            now = time.perf_counter()
+            if self._ema_last_ts is None:
+                dt_ms = None
+            else:
+                dt_ms = (now - self._ema_last_ts) * 1000.0
+            self._ema_last_ts = now
+            if (
+                dt_ms is not None
+                and 0.5 < dt_ms < 2000.0
+                and self._ema_last_width >= 0
+            ):
+                w = self._ema_last_width
+                if w not in self._ema_cost:
+                    self._ema_cost[w] = dt_ms
+                elif self._ema_prev_width == w:
+                    self._ema_cost[w] = (
+                        0.92 * self._ema_cost[w] + 0.08 * dt_ms
+                    )
+                else:
+                    self._ema_switch_ms = (
+                        0.92 * self._ema_switch_ms
+                        + 0.08 * max(0.0, dt_ms - self._ema_cost[w])
+                    )
         scores = scores[:max_draft_budget]
         draft_cost_ms, verify_cost_ms = self.cost_tables
         num_sampling_requests = np.count_nonzero(
@@ -447,9 +484,29 @@ class AdaptiveVerificationManager:
                 + 1
             ]
         )
+        if (
+            self._ema_enabled
+            and num_non_draft_tokens_total == num_reqs
+            and num_reqs == 1
+        ):
+            costs = list(costs)
+            for k in range(len(costs)):
+                if k in self._ema_cost:
+                    costs[k] = self._ema_cost[k]
+                if self._ema_last_width >= 0 and k != self._ema_last_width:
+                    costs[k] += 0.8 * self._ema_switch_ms
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
         # Rank-local confidences must not select different TP execution sizes.
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
+        if (
+            self._ema_enabled
+            and num_non_draft_tokens_total == num_reqs
+            and num_reqs == 1
+        ):
+            self._ema_prev_width = self._ema_last_width
+            self._ema_last_width = draft_budget
+        else:
+            self._ema_last_ts = None
         self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
         return num_non_draft_tokens_total + draft_budget
 

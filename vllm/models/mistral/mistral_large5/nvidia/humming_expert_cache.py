@@ -645,7 +645,10 @@ def maybe_init_humming_expert_cache(
         spec_config is not None
         and spec_config.method not in (None, "mtp", "ngram", "suffix")
     ):
-        kv_b += int(1.6 * 1024**3)
+        if int(os.getenv("VLLM_DFLASH_FULL_ATTN_WINDOW", "0")) > 0:
+            kv_b += int(0.35 * 1024**3)
+        else:
+            kv_b += int(1.6 * 1024**3)
 
     override = int(os.getenv("VLLM_HUMMING_EXPERT_CACHE_SLOTS", "0"))
     target_b = 0

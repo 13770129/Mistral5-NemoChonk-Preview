@@ -37,6 +37,8 @@ def _selector_walk_kernel(
     SAMPLE_PROBABILISTIC: tl.constexpr,
     USE_FP64: tl.constexpr,
     USE_EXACT_ZE: tl.constexpr = False,
+    USE_VITERBI: tl.constexpr = False,
+    RHEO_ALPHA: tl.constexpr = 1.0,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_K)
@@ -45,6 +47,30 @@ def _selector_walk_kernel(
     valid = req_state >= 0
     temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
     seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
+    # Backward Viterbi DP: best continuation value from each candidate at each
+    # step (greedy requests only), so the walk can pick globally better paths.
+    if USE_VITERBI and (not SAMPLE_PROBABILISTIC) and (num_steps > 1):
+        if valid and (temperature == 0.0):
+            future = tl.zeros((BLOCK_K,), dtype=tl.float32)
+            p_offs = tl.arange(0, BLOCK_K)
+            p_mask = p_offs < top_k
+            for rev in tl.static_range(num_steps - 1):
+                s_step = num_steps - 1 - rev
+                s_flat = row * num_steps + s_step
+                mat = tl.load(
+                    scores_ptr + (s_flat * top_k + p_offs[:, None]) * top_k
+                    + offsets[None, :],
+                    mask=p_mask[:, None] & mask[None, :],
+                    other=float("-inf"),
+                ).to(tl.float32)
+                v_prev = tl.max(mat + future[None, :], axis=1)
+                tl.store(
+                    realized_scores_ptr + s_flat * top_k + p_offs,
+                    v_prev,
+                    mask=p_mask,
+                )
+                future = v_prev
+            tl.debug_barrier()
     previous = 0
     for step in range(num_steps):
         flat = row * num_steps + step
@@ -54,6 +80,15 @@ def _selector_walk_kernel(
             mask=mask & valid,
             other=float("-inf"),
         ).to(tl.float64 if USE_FP64 else tl.float32)
+        walk_scores = scores
+        if USE_VITERBI and (not SAMPLE_PROBABILISTIC) and (num_steps > 1):
+            if valid and (temperature == 0.0) and (step < num_steps - 1):
+                fut = tl.load(
+                    realized_scores_ptr + (flat + 1) * top_k + offsets,
+                    mask=mask,
+                    other=0.0,
+                ).to(scores.dtype)
+                walk_scores = scores + fut
         candidate_base = flat * top_k
         candidates = tl.load(
             candidate_ptr + candidate_base + offsets,
@@ -62,13 +97,18 @@ def _selector_walk_kernel(
         )
 
         sample_pos = tl.load(sample_pos_ptr + flat) - 1
+        eff_temp = (
+            tl.where(temperature > 0.0, temperature * RHEO_ALPHA, 0.0)
+            if USE_EXACT_ZE
+            else (temperature if SAMPLE_PROBABILISTIC else 0.0)
+        )
         _, index = gumbel_noised_argmax(
-            scores,
+            walk_scores,
             candidates,
             mask & valid,
             seed if USE_EXACT_ZE else spec_step_seed(seed, step),
             sample_pos,
-            temperature if (SAMPLE_PROBABILISTIC or USE_EXACT_ZE) else 0.0,
+            eff_temp,
             IS_DRAFTING=not USE_EXACT_ZE,
             USE_FP64=USE_FP64,
         )
@@ -181,6 +221,8 @@ class CandidateSampler:
         draft_logits: DraftLogitsCache | None,
         use_fp64: bool,
         use_exact_ze: bool = False,
+        use_viterbi: bool = False,
+        rheo_alpha: float = 1.0,
     ) -> None:
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
@@ -201,6 +243,8 @@ class CandidateSampler:
             SAMPLE_PROBABILISTIC=draft_logits is not None,
             USE_FP64=use_fp64,
             USE_EXACT_ZE=use_exact_ze,
+            USE_VITERBI=use_viterbi,
+            RHEO_ALPHA=rheo_alpha,
             num_warps=1,
         )
 
@@ -248,6 +292,12 @@ class DFlash2Speculator(DFlashSpeculator):
         self._draft_bridge_enabled = os.environ.get(
             "VLLM_DRAFT_BRIDGE", "1"
         ).strip().lower() not in ("0", "false", "no")
+        self._use_viterbi = os.environ.get(
+            "VLLM_DFLASH2_TREE", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self._rheo_alpha = float(
+            os.environ.get("VLLM_DFLASH2_RHEO_ALPHA", "0.85")
+        )
         draft_config = self.draft_model_config.hf_config.dflash_config
         self.top_k = int(draft_config[self._candidate_top_k_key])
         self.candidate_sampler = CandidateSampler(
@@ -424,6 +474,8 @@ class DFlash2Speculator(DFlashSpeculator):
             self.draft_logits,
             self.use_fp64_gumbel,
             use_exact_ze=self.use_exact_ze,
+            use_viterbi=self._use_viterbi,
+            rheo_alpha=self._rheo_alpha,
         )
         if self.enable_adaptive_verification:
             num_sample = num_reqs * self.num_speculative_steps

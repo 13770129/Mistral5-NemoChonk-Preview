@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+from typing import Iterable
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -352,6 +355,71 @@ def _dflash2_score_edges_kernel(
     )
 
 
+@triton.jit
+def _dflash2_score_edges_int8_kernel(
+    predecessor_ptr,
+    pred_scale_ptr,
+    successor_ptr,
+    succ_scale_ptr,
+    candidate_ptr,
+    unary_ptr,
+    hidden_ptr,
+    anchor_ptr,
+    output_ptr,
+    anchor_stride,
+    vocab_size,
+    NUM_STEPS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    position = tl.program_id(0)
+    req_idx = position // NUM_STEPS
+    step = position % NUM_STEPS
+    k = tl.arange(0, BLOCK_K)
+    r = tl.arange(0, BLOCK_R)
+    k_mask = k < TOP_K
+    r_mask = r < RANK
+    candidate_ids = tl.load(
+        candidate_ptr + position * TOP_K + k, mask=k_mask, other=0
+    ).to(tl.int64)
+    if step == 0:
+        # The predecessor for the first step is the anchor token.
+        anchor = tl.load(anchor_ptr + req_idx * anchor_stride).to(tl.int64)
+        anchor = tl.minimum(tl.maximum(0, anchor), vocab_size - 1)
+        predecessor_ids = tl.zeros_like(candidate_ids) + anchor
+    else:
+        predecessor_ids = tl.load(
+            candidate_ptr + (position - 1) * TOP_K + k, mask=k_mask, other=0
+        ).to(tl.int64)
+
+    unary = tl.load(unary_ptr + position * TOP_K + k, mask=k_mask, other=0.0)
+    hidden = tl.load(hidden_ptr + position * RANK + r, mask=r_mask, other=0.0)
+    mask = k_mask[:, None] & r_mask[None, :]
+    predecessors = tl.load(
+        predecessor_ptr + predecessor_ids[:, None] * RANK + r[None, :],
+        mask=mask,
+        other=0,
+    )
+    pred_s = tl.load(pred_scale_ptr + predecessor_ids, mask=k_mask, other=0.0)
+    successors = tl.load(
+        successor_ptr + candidate_ids[:, None] * RANK + r[None, :],
+        mask=mask,
+        other=0,
+    )
+    succ_s = tl.load(succ_scale_ptr + candidate_ids, mask=k_mask, other=0.0)
+    predecessors = predecessors.to(tl.float32) * pred_s[:, None]
+    successors = successors.to(tl.float32) * succ_s[:, None]
+    weighted = (predecessors * hidden[None, :].to(tl.float32)).to(tl.bfloat16)
+    edges = tl.dot(weighted, tl.trans(successors.to(tl.bfloat16)))
+    tl.store(
+        output_ptr + (position * TOP_K + k[:, None]) * TOP_K + k[None, :],
+        unary[None, :].to(tl.float32) + edges.to(tl.float32),
+        mask=k_mask[:, None] & k_mask[None, :],
+    )
+
+
 def _score_edges_output(candidate_ids: torch.Tensor) -> torch.Tensor:
     num_reqs, steps, top_k = candidate_ids.shape
     return candidate_ids.new_empty((num_reqs, steps, top_k, top_k), dtype=torch.float32)
@@ -408,6 +476,63 @@ direct_register_custom_op(
 )
 
 
+def dflash2_score_edges_int8_impl(
+    predecessor_table: torch.Tensor,
+    pred_scale: torch.Tensor,
+    successor_table: torch.Tensor,
+    succ_scale: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    output = _score_edges_output(candidate_ids)
+    num_reqs, steps, top_k = candidate_ids.shape
+    if num_reqs * steps == 0:
+        return output
+    vocab_size, rank = predecessor_table.shape
+    _dflash2_score_edges_int8_kernel[(num_reqs * steps,)](
+        predecessor_table,
+        pred_scale,
+        successor_table,
+        succ_scale,
+        candidate_ids.contiguous(),
+        unary_logits.contiguous(),
+        hidden.contiguous(),
+        anchor_token_ids,
+        output,
+        anchor_token_ids.stride(0),
+        vocab_size,
+        NUM_STEPS=steps,
+        TOP_K=top_k,
+        RANK=rank,
+        BLOCK_K=max(16, triton.next_power_of_2(top_k)),
+        BLOCK_R=max(16, triton.next_power_of_2(rank)),
+        num_warps=4,
+    )
+    return output
+
+
+def dflash2_score_edges_int8_fake(
+    predecessor_table: torch.Tensor,
+    pred_scale: torch.Tensor,
+    successor_table: torch.Tensor,
+    succ_scale: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    return _score_edges_output(candidate_ids)
+
+
+direct_register_custom_op(
+    op_name="dflash2_score_edges_int8",
+    op_func=dflash2_score_edges_int8_impl,
+    fake_impl=dflash2_score_edges_int8_fake,
+)
+
+
 def _score_edges(
     predecessor_table: torch.Tensor,
     successor_table: torch.Tensor,
@@ -416,8 +541,21 @@ def _score_edges(
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
     top_k: int,
+    predecessor_scale: torch.Tensor | None = None,
+    successor_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if candidate_ids.is_cuda:
+        if predecessor_scale is not None:
+            return torch.ops.vllm.dflash2_score_edges_int8(
+                predecessor_table,
+                predecessor_scale,
+                successor_table,
+                successor_scale,
+                candidate_ids,
+                unary_logits,
+                hidden,
+                anchor_token_ids,
+            )
         return torch.ops.vllm.dflash2_score_edges(
             predecessor_table,
             successor_table,
@@ -434,6 +572,8 @@ def _score_edges(
         hidden,
         anchor_token_ids,
         top_k,
+        predecessor_scale,
+        successor_scale,
     )
 
 
@@ -445,12 +585,16 @@ def _score_edges_reference(
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
     top_k: int,
+    predecessor_scale: torch.Tensor | None = None,
+    successor_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # A request still in chunked prefill anchors on its next prompt token, which
     # can lie past the draft vocabulary (an audio placeholder, say). Its draft is
     # discarded, so only keep the codebook lookup in range.
     anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1)
     successors = successor_table[candidate_ids]
+    if successor_scale is not None:
+        successors = successors.float() * successor_scale[candidate_ids][..., None]
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
@@ -459,6 +603,9 @@ def _score_edges_reference(
         dim=1,
     )
     predecessors = predecessor_table[predecessor_ids]
+    if predecessor_scale is not None:
+        predecessors = predecessors.float() * predecessor_scale[
+            predecessor_ids][..., None]
     return unary_logits.float()[:, :, None] + torch.einsum(
         "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
     )
@@ -477,6 +624,8 @@ class CandidateSelector(nn.Module):
     ) -> None:
         super().__init__()
         self.top_k = top_k
+        self.register_buffer('predecessor_scale', None, persistent=False)
+        self.register_buffer('successor_scale', None, persistent=False)
         self.predecessor_codebook = nn.Parameter(
             torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
         )
@@ -492,6 +641,21 @@ class CandidateSelector(nn.Module):
             prefix=maybe_prefix(prefix, "hidden_projection"),
             return_bias=False,
         )
+
+    def quantize_codebooks_int8(self) -> None:
+        for name, scale_attr in (
+            ("predecessor_codebook", "predecessor_scale"),
+            ("successor_codebook", "successor_scale"),
+        ):
+            param = getattr(self, name)
+            with torch.no_grad():
+                w = param.data.float()
+                scale = w.abs().amax(dim=-1).clamp(min=1e-8) / 127.0
+                q = torch.clamp(
+                    torch.round(w / scale[:, None]), -127.0, 127.0
+                ).to(torch.int8)
+            setattr(self, name, nn.Parameter(q, requires_grad=False))
+            self.register_buffer(scale_attr, scale, persistent=False)
 
     def forward(
         self,
@@ -509,6 +673,8 @@ class CandidateSelector(nn.Module):
             hidden,
             anchor_token_ids,
             self.top_k,
+            self.predecessor_scale,
+            self.successor_scale,
         )
 
 
@@ -570,3 +736,11 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        loaded = super().load_weights(weights)
+        if os.environ.get(
+            "VLLM_DFLASH2_CODEBOOK_INT8", "0"
+        ).strip().lower() in ("1", "true", "yes"):
+            self.model.candidate_selector.quantize_codebooks_int8()
+        return loaded
