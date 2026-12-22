@@ -434,15 +434,43 @@ class HummingRemoteVault:
                     else:
                         sorted_ids2, expert_ids2, num_padded2 = (
                             sorted_ids, expert_ids, num_padded)
-                    _hm.humming_forward(
-                        w2_cfg, inputs=w2_in, weight=self.pool_w2,
-                        weight_scale=self.pool_s2, input_scale=w2_s,
-                        input_scale_2=w2_s2, outputs=v_down_out,
-                        sorted_ids=sorted_ids2, expert_ids=expert_ids2,
-                        num_tokens_padded=num_padded2, top_k=1,
-                        compute_config=compute_cfg_str,
-                        tuning_config=w2_tc_str, valid_shape_m=valid_m,
-                        locks=v_locks)
+                    sparse_w2_done = False
+                    if (
+                        valid_m <= 512
+                        and w2_s is None
+                        and w2_s2 is None
+                    ):
+                        from vllm.models.mistral.mistral_large5.nvidia import (
+                            sm86_sparse_w2,
+                        )
+
+                        sparse_w2_done = (
+                            sm86_sparse_w2.is_mxfp4_w2_config(
+                                w2_cfg,
+                                getattr(template_fe, "quant_config", None),
+                            )
+                            and sm86_sparse_w2.sparse_w2_forward(
+                                w2_in,
+                                sorted_ids2,
+                                expert_ids2,
+                                num_padded2,
+                                self.pool_w2,
+                                self.pool_s2,
+                                v_down_out,
+                                valid_m,
+                                bs2,
+                            )
+                        )
+                    if not sparse_w2_done:
+                        _hm.humming_forward(
+                            w2_cfg, inputs=w2_in, weight=self.pool_w2,
+                            weight_scale=self.pool_s2, input_scale=w2_s,
+                            input_scale_2=w2_s2, outputs=v_down_out,
+                            sorted_ids=sorted_ids2, expert_ids=expert_ids2,
+                            num_tokens_padded=num_padded2, top_k=1,
+                            compute_config=compute_cfg_str,
+                            tuning_config=w2_tc_str, valid_shape_m=valid_m,
+                            locks=v_locks)
                     moe_fused_mul_sum(
                         inputs=v_down_out.view(M, topk, K),
                         topk_weights=v_weights, topk_ids=v_topk,

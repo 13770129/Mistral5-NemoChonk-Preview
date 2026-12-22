@@ -967,6 +967,7 @@ class HummingIndexedExperts(HummingExpertsBase):
                 expert_ids=expert_ids2,
                 num_tokens_padded=num_tokens_padded2,
             )
+        self._w2_block_size = w2_block_size
 
         return moe_kwargs1, moe_kwargs2, scatter_idx
 
@@ -1193,15 +1194,46 @@ class HummingIndexedExperts(HummingExpertsBase):
             scatter_idx=scatter_idx,
         )
 
-        self.humming_forward(
-            "w2",
-            inputs=inputs,
-            weight=w2,
-            input_scale=input_scale,
-            input_scale_2=input_scale_2,
-            outputs=buffers["down_output"].view(-1, hidden_states.size(-1)),
-            **moe_kwargs2,
-        )
+        w2_out = buffers["down_output"].view(-1, hidden_states.size(-1))
+        sparse_w2_done = False
+        w2_hcfg = self.humming_configs.get("w2")
+        if (
+            use_hybrid_cpu
+            and input_scale is None
+            and input_scale_2 is None
+            and self._expert_cache is not None
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_sparse_w2 import (
+                is_mxfp4_w2_config,
+                sparse_w2_forward,
+            )
+
+            w2_block_size = getattr(self, "_w2_block_size", 0)
+            sparse_w2_done = (
+                is_mxfp4_w2_config(w2_hcfg, self.quant_config)
+                and w2_block_size > 0
+                and sparse_w2_forward(
+                    inputs,
+                    moe_kwargs2["sorted_ids"],
+                    moe_kwargs2["expert_ids"],
+                    moe_kwargs2["num_tokens_padded"],
+                    w2,
+                    self._expert_cache.pool_s2,
+                    w2_out,
+                    M * topk_ids.size(1),
+                    w2_block_size,
+                )
+            )
+        if not sparse_w2_done:
+            self.humming_forward(
+                "w2",
+                inputs=inputs,
+                weight=w2,
+                input_scale=input_scale,
+                input_scale_2=input_scale_2,
+                outputs=w2_out,
+                **moe_kwargs2,
+            )
 
         # expert_map masks any non-local id; num_valid_tokens bounds the
         # persistent kernel to the real token rows [0, num_recv) so the padding
