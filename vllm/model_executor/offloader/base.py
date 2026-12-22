@@ -327,6 +327,22 @@ def create_offloader(offload_config: "OffloadConfig", vllm_config: Any = None) -
             p.strip() for p in groups[pp_rank].split(",") if p.strip()
         }
 
+    raw_exclude = os.getenv("VLLM_CPU_OFFLOAD_EXCLUDE_PARAMS")
+    cpu_offload_exclude_params: set[str] = set()
+    if raw_exclude is not None and raw_exclude.strip() != "":
+        if ";" in raw_exclude:
+            groups = raw_exclude.split(";")
+            if len(groups) != pp_size:
+                raise ValueError(
+                    "VLLM_CPU_OFFLOAD_EXCLUDE_PARAMS must have one group per "
+                    f"PP rank ({len(groups)} groups, pp_size={pp_size})"
+                )
+            raw_exclude = groups[pp_rank]
+        # Without ";", the single group applies to all ranks.
+        cpu_offload_exclude_params = {
+            p.strip() for p in raw_exclude.split(",") if p.strip()
+        }
+
     if backend == "auto":
         if prefetch.offload_group_size > 0:
             backend = "prefetch"
@@ -347,14 +363,17 @@ def create_offloader(offload_config: "OffloadConfig", vllm_config: Any = None) -
         if cpu_offload_gb <= 0:
             return NoopOffloader()
         logger.info(
-            "UVA offload: pp_rank=%s, cpu_offload_gb=%s, params=%s",
+            "UVA offload: pp_rank=%s, cpu_offload_gb=%s, params=%s, "
+            "exclude=%s",
             pp_rank,
             cpu_offload_gb,
             sorted(cpu_offload_params),
+            sorted(cpu_offload_exclude_params),
         )
         return UVAOffloader(
             cpu_offload_max_bytes=int(cpu_offload_gb * 1024**3),
             cpu_offload_params=cpu_offload_params,
+            cpu_offload_exclude_params=cpu_offload_exclude_params,
         )
     else:
         return NoopOffloader()

@@ -161,6 +161,14 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
     through the offloader. Output heads are never offloaded; a selected table
     a registered head also reads (tied embeddings) is offloaded with a warning.
     """
+    from vllm.compilation import backends as _comp_backends
+
+    if (
+        _comp_backends.model_tag
+        in ("eagle_head", "dflash_head", "dspark_head", "lilicorr_head")
+        and not getattr(model, "has_own_embed_tokens", True)
+    ):
+        return
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         VocabParallelEmbedding,

@@ -47,10 +47,12 @@ class UVAOffloader(BaseOffloader):
         self,
         cpu_offload_max_bytes: int,
         cpu_offload_params: set[str] | None = None,
+        cpu_offload_exclude_params: set[str] | None = None,
     ):
         self.cpu_offload_max_bytes = cpu_offload_max_bytes
         self.cpu_offload_bytes = 0
         self.cpu_offload_params = cpu_offload_params or set()
+        self.cpu_offload_exclude_params = cpu_offload_exclude_params or set()
 
         self.pin_memory = should_pin_memory()
         self.uva_offloading = (
@@ -79,6 +81,11 @@ class UVAOffloader(BaseOffloader):
         """Whether `cpu_offload_params` selects the parameter `param_name`."""
         # Dots match full segments only: "experts.w2_weight" matches
         # "mlp.experts.w2_weight" but not "mlp.experts.w2_weight_scale".
+        if self.cpu_offload_exclude_params and any(
+            f".{param}." in f".{param_name}."
+            for param in self.cpu_offload_exclude_params
+        ):
+            return False
         return not self.cpu_offload_params or any(
             f".{param}." in f".{param_name}." for param in self.cpu_offload_params
         )
