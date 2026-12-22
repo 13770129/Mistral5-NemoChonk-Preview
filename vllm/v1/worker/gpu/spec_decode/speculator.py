@@ -221,6 +221,12 @@ class DraftModelSpeculator(BaseSpeculator):
             "true",
             "yes",
         )
+        self.use_draft_min_p = os.getenv(
+            'VLLM_MTP_DRAFT_MIN_P', '1'
+        ).strip().lower() not in ('0', 'false', 'no')
+        self.draft_rheo_alpha = float(
+            os.getenv('VLLM_MTP_RHEO_ALPHA', '1.0')
+        )
 
         # DP configuration
         self.dp_size = vllm_config.parallel_config.data_parallel_size
@@ -241,6 +247,9 @@ class DraftModelSpeculator(BaseSpeculator):
             self.max_num_reqs, dtype=torch.int64, device=device
         )
         self.temperature = torch.zeros(
+            self.max_num_reqs, dtype=torch.float32, device=device
+        )
+        self.min_p = torch.zeros(
             self.max_num_reqs, dtype=torch.float32, device=device
         )
         self.seeds = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
@@ -661,6 +670,8 @@ class DraftModelSpeculator(BaseSpeculator):
                 apply_temperature=True,
                 is_drafting=False,
                 use_fp64=self.use_fp64_gumbel,
+                min_p=(self.min_p if self.use_draft_min_p else None),
+                temp_scale=self.draft_rheo_alpha,
             )
         elif draft_logits is not None:
             sampled = gumbel_sample(
@@ -731,6 +742,8 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> None:
         """Per-step work between verifying the last drafts and the next
         `propose`."""
+        if self.use_draft_min_p:
+            self.min_p.copy_(sampler.sampling_states.min_p.gpu)
         self.observe_verification(input_batch.idx_mapping, num_sampled, num_rejected)
         if isinstance(sampler, GPUWatermarkSampler):
             self.prepare_watermarking(sampler, input_batch.idx_mapping)
