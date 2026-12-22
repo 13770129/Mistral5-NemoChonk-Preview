@@ -34,9 +34,11 @@ class HummingExpertCache:
         device: torch.device,
         *,
         elastic_max_slots: int = 0,
+        template_fe: Any | None = None,
     ) -> None:
         self.device = device
         self.num_layers = len(layers_data)
+        self._layers_data = layers_data
 
         w13_0, w2_0, s13_0, s2_0 = layers_data[0]
         self.num_experts = int(w13_0.shape[0])
@@ -128,6 +130,26 @@ class HummingExpertCache:
                 n_threads = int(os.getenv('VLLM_HUMMING_CPU_THREADS', '12'))
                 self._cpu_moe = HummingCpuMoe(layers_data, n1=n1, k1=k1, device=device, num_threads=n_threads)
 
+        self._remote_vault = None
+        if (
+            self._cpu_moe is not None
+            and os.getenv("VLLM_HUMMING_REMOTE_VAULT", "0").strip().lower()
+            in ("1", "true", "yes")
+            and torch.cuda.device_count() >= 2
+        ):
+            from .humming_remote_vault import HummingRemoteVault
+
+            self._remote_vault = HummingRemoteVault(
+                layers_data=layers_data,
+                template_fe=template_fe,
+                gpu0_slot_of_cpu=slot_of_cpu,
+                device0=device,
+                vault_dev_idx=int(os.getenv("VLLM_HUMMING_VAULT_DEVICE", "1")),
+                max_vram_gib=float(
+                    os.getenv("VLLM_HUMMING_VAULT_MAX_VRAM_GIB", "21.5")
+                ),
+            )
+
     def prepare_layer(self, layer_idx: int, topk_ids: torch.Tensor) -> None:
         flat_ids = topk_ids.reshape(-1)
         num_routes = flat_ids.numel()
@@ -176,6 +198,13 @@ class HummingExpertCache:
         topk_weights: torch.Tensor,
     ) -> torch.Tensor:
         assert self._cpu_moe is not None
+        vault_kwargs = {}
+        if self._remote_vault is not None:
+            vault_kwargs = {
+                "vault_slot_of": self._remote_vault.vault_slot_of_dev0,
+                "vault_dev_seq": self._remote_vault.vault_dev_seq,
+                "vmb_dev0": self._remote_vault.vmb_dev0,
+            }
         return self._cpu_moe.dispatch(
             layer_idx=layer_idx,
             hidden_states=hidden_states,
@@ -193,6 +222,7 @@ class HummingExpertCache:
             fetch_experts=self.fetch_experts,
             fetch_count=self.fetch_count,
             active_n_slots_dev=self.active_n_slots_dev,
+            **vault_kwargs,
         )
 
     def finish_layer_hybrid(
@@ -211,7 +241,13 @@ class HummingExpertCache:
                 self.fetch_slots, self.fetch_experts, self.fetch_count,
                 BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
             )
-        self._cpu_moe.join(output, num_tokens)
+        vault_kwargs = {}
+        if self._remote_vault is not None:
+            vault_kwargs = {
+                "vault_dev_seq": self._remote_vault.vault_dev_seq,
+                "vmb_dev0": self._remote_vault.vmb_dev0,
+            }
+        self._cpu_moe.join(output, num_tokens, **vault_kwargs)
 
     def _invalidate_tail_slots(self, new_slots: int, old_slots: int) -> None:
         _invalidate_tail_slots_kernel[(1,)](
@@ -240,6 +276,69 @@ class HummingExpertCache:
             new_active = self._vmm_pool.grow_slabs(int(n_slabs))
             self.active_slots = new_active
             self.active_n_slots_dev.fill_(new_active)
+            if new_active > old_active:
+                slot_list = self.slot_of.cpu().tolist()
+                owner_list = self.owner.cpu().tolist()
+                usage_list = self.usage.cpu().tolist()
+                vault_list = (
+                    self._remote_vault.vault_slot_of_dev0.cpu().tolist()
+                    if self._remote_vault is not None
+                    else None
+                )
+                num_layers = self.num_layers
+                num_experts = self.num_experts
+                pairs = [[] for _ in range(num_layers)]
+                for s in range(old_active, new_active):
+                    if owner_list[s] >= 0:
+                        continue
+                    l = s % num_layers
+                    e = s // num_layers
+                    while e < num_experts:
+                        key = l * num_experts + e
+                        if slot_list[key] < 0 and (
+                            vault_list is None or vault_list[key] < 0
+                        ):
+                            break
+                        l += 1
+                        if l == num_layers:
+                            l = 0
+                            e += 1
+                    if e >= num_experts:
+                        break
+                    pairs[l].append((s, e))
+                    slot_list[key] = s
+                    owner_list[s] = key
+                    usage_list[s] = 2
+                # Batched per-layer fills via chunked index_copy_ (like the vault).
+                for l, layer_pairs in enumerate(pairs):
+                    if not layer_pairs:
+                        continue
+                    ss, es = zip(*layer_pairs)
+                    w13, w2, s13, s2 = self._layers_data[l]
+                    c_sel = torch.tensor(es, device=w13.device)
+                    c_slots = torch.tensor(ss, device=self.device)
+                    pool_s13_u8 = self.pool_s13.view(torch.uint8)
+                    pool_s2_u8 = self.pool_s2.view(torch.uint8)
+                    for start in range(0, c_sel.numel(), 32):
+                        sel = c_sel[start:start + 32]
+                        slots = c_slots[start:start + 32]
+                        self.pool_w13.index_copy_(
+                            0, slots, w13[sel])
+                        self.pool_w2.index_copy_(
+                            0, slots, w2[sel])
+                        pool_s13_u8.index_copy_(
+                            0, slots,
+                            s13.view(torch.uint8)[sel])
+                        pool_s2_u8.index_copy_(
+                            0, slots,
+                            s2.view(torch.uint8)[sel])
+                self.slot_of.copy_(
+                    torch.as_tensor(slot_list, dtype=torch.int32))
+                self.owner.copy_(
+                    torch.as_tensor(owner_list, dtype=torch.int32))
+                self.usage.copy_(
+                    torch.as_tensor(usage_list, dtype=torch.int64))
+                torch.cuda.synchronize(self.device)
             logger.info(
                 "HummingExpertCache elastic VMM expanded: %d -> %d/%d slots"
                 " (%.1f%%, %.2f GiB)",
@@ -311,13 +410,16 @@ def maybe_init_humming_expert_cache(
     num_experts = int(layers_data[0][0].shape[0])
     bytes_per_expert = sum(int(t[0].nbytes) for t in layers_data[0])
     max_slots = len(matched) * num_experts
-
-    pp_rank = get_pp_group().rank_in_group if model_parallel_is_initialized() else 0
-    plan = get_cached_pp_topology_plan()
-    if plan is not None and pp_rank < len(plan.required_kv_gib_per_rank):
-        kv_b = int(plan.required_kv_gib_per_rank[pp_rank] * 1024**3)
+    kv_reserve_gib = float(os.getenv("VLLM_HUMMING_KV_RESERVE_GIB", "0"))
+    if kv_reserve_gib > 0:
+        kv_b = int(kv_reserve_gib * 1024**3)
     else:
-        kv_b = int(4.5 * 1024**3)
+        pp_rank = get_pp_group().rank_in_group if model_parallel_is_initialized() else 0
+        plan = get_cached_pp_topology_plan()
+        if plan is not None and pp_rank < len(plan.required_kv_gib_per_rank):
+            kv_b = int(plan.required_kv_gib_per_rank[pp_rank] * 1024**3)
+        else:
+            kv_b = int(4.5 * 1024**3)
     spec_config = vllm_config.speculative_config
     if (
         spec_config is not None
@@ -346,11 +448,17 @@ def maybe_init_humming_expert_cache(
     if elastic:
         elastic_max_slots = min(max_slots, n_slots + int(kv_b // bytes_per_expert))
         cache = HummingExpertCache(
-            layers_data, n_slots, device, elastic_max_slots=elastic_max_slots
+            layers_data,
+            n_slots,
+            device,
+            elastic_max_slots=elastic_max_slots,
+            template_fe=matched[0][2],
         )
         cache._vram_target_b = target_b
     else:
-        cache = HummingExpertCache(layers_data, n_slots, device)
+        cache = HummingExpertCache(
+            layers_data, n_slots, device, template_fe=matched[0][2]
+        )
 
     for idx, (_, _m, fe) in enumerate(matched):
         fe._expert_cache = cache

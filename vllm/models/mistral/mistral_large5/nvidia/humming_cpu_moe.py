@@ -170,13 +170,15 @@ def _load_or_build_lib() -> ctypes.CDLL:
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p,
     ]
     lib.cuda_moe_launch_dispatch.restype = None
 
     lib.cuda_moe_launch_join.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.cuda_moe_launch_join.restype = None
 
@@ -266,6 +268,9 @@ class HummingCpuMoe:
         fetch_experts: torch.Tensor,
         fetch_count: torch.Tensor,
         active_n_slots_dev: torch.Tensor,
+        vault_slot_of: torch.Tensor | None = None,
+        vault_dev_seq: torch.Tensor | None = None,
+        vmb_dev0: int | None = None,
     ) -> torch.Tensor:
         M, topk = int(topk_ids.size(0)), int(topk_ids.size(1))
         x = hidden_states if (hidden_states.is_contiguous() and hidden_states.dtype == torch.bfloat16) else hidden_states.to(torch.bfloat16).contiguous()
@@ -283,13 +288,31 @@ class HummingCpuMoe:
             fetch_experts.data_ptr(), fetch_count.data_ptr(),
             ctypes.c_void_p(active_n_slots_dev.data_ptr()),
             self.promote_thresh, self.max_promote,
+            ctypes.c_void_p(
+                vault_slot_of.data_ptr() if vault_slot_of is not None else 0
+            ),
+            ctypes.c_void_p(
+                vault_dev_seq.data_ptr() if vault_dev_seq is not None else 0
+            ),
+            ctypes.c_void_p(vmb_dev0 if vmb_dev0 is not None else 0),
             stream,
         )
         return hit_ids
 
-    def join(self, output: torch.Tensor, num_tokens: int) -> None:
+    def join(
+        self,
+        output: torch.Tensor,
+        num_tokens: int,
+        vault_dev_seq: torch.Tensor | None = None,
+        vmb_dev0: int | None = None,
+    ) -> None:
         stream = torch.cuda.current_stream(self.device).cuda_stream
         self.lib.cuda_moe_launch_join(
             output.data_ptr(), self.tok_hit_counts.data_ptr(), self.dev_seq.data_ptr(),
-            self._mb_dev, int(num_tokens), self.k1, stream,
+            self._mb_dev, int(num_tokens), self.k1,
+            ctypes.c_void_p(
+                vault_dev_seq.data_ptr() if vault_dev_seq is not None else 0
+            ),
+            ctypes.c_void_p(vmb_dev0 if vmb_dev0 is not None else 0),
+            stream,
         )

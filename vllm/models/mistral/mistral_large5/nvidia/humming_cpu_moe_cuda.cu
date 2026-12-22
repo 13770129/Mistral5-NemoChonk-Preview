@@ -1,6 +1,15 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <atomic>
+#include <thread>
+#include <unistd.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include "humming_cpu_moe_shared.h"
 
 namespace {
@@ -36,6 +45,26 @@ __device__ __forceinline__ float load_cv_f32(const float* ptr) {
     return val;
 }
 
+__device__ __forceinline__ int32_t load_cv_i32(const int32_t* ptr) {
+#if __CUDA_ARCH__ >= 700
+    int32_t val;
+    asm volatile("ld.global.cv.s32 %0, [%1];" : "=r"(val) : "l"(ptr));
+    return val;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint16_t load_cv_u16(const uint16_t* ptr) {
+#if __CUDA_ARCH__ >= 700
+    uint16_t val;
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(val) : "l"(ptr));
+    return val;
+#else
+    return *ptr;
+#endif
+}
+
 // Single-CTA (256 threads) CUDA-graph-capturable hybrid dispatch kernel:
 // Classifies topk_ids against slot_of, masks misses to -1 in hit_topk_ids,
 // boosts Freq-LRU scores on hits, packs missed routes + BF16 activations into
@@ -60,9 +89,13 @@ __global__ void hybrid_dispatch_kernel(
     int32_t* __restrict__ fetch_count,
     int layer_idx, int num_experts, int M, int topk, int K,
     const int32_t* __restrict__ active_n_slots_ptr,
-    int promote_thresh, int max_promote
+    int promote_thresh, int max_promote,
+    const int32_t* __restrict__ vault_slot_of,
+    uint32_t* __restrict__ vault_dev_seq,
+    RemoteVaultMailbox* __restrict__ vmb
 ) {
     __shared__ int s_n_miss;
+    __shared__ int s_n_vault;
     __shared__ int64_t s_cur_step;
     __shared__ int s_n_promo;
     __shared__ int s_cand_e[4];
@@ -70,6 +103,8 @@ __global__ void hybrid_dispatch_kernel(
     const int tid = threadIdx.x;
     const int total_x = M * K;
     const int layer_base = layer_idx * num_experts;
+    const bool vault_enabled =
+        vmb != nullptr && vault_slot_of != nullptr && vault_dev_seq != nullptr;
     // Per-launch dynamic slot count so CUDA-graph captures observe
     // elastic VMM growth/shrink without recapturing.
     const int n_slots = *active_n_slots_ptr;
@@ -81,6 +116,7 @@ __global__ void hybrid_dispatch_kernel(
         s_cur_step = cur_step;
 
         int n_miss = 0;
+        int n_vault = 0;
         int n_active_routes = 0;
 
         for (int m = 0; m < M; ++m) {
@@ -90,12 +126,14 @@ __global__ void hybrid_dispatch_kernel(
                 int e = topk_ids[idx];
                 if (e < 0 || e >= num_experts) {
                     hit_topk_ids[idx] = -1;
+                    if (vault_enabled) vmb->vault_topk_ids[idx] = -1;
                     continue;
                 }
                 n_active_routes++;
                 int s = slot_of[layer_base + e];
                 if (s >= 0) {
                     hit_topk_ids[idx] = e;
+                    if (vault_enabled) vmb->vault_topk_ids[idx] = -1;
                     hits_m++;
                     miss_count[layer_base + e] = 0;
                     last_step[s] = cur_step;
@@ -104,8 +142,15 @@ __global__ void hybrid_dispatch_kernel(
                     int64_t boosted = base_u + 64;
                     if (boosted > cur_step + 512) boosted = cur_step + 512;
                     usage[s] = boosted;
+                } else if (vault_enabled &&
+                           vault_slot_of[layer_base + e] >= 0) {
+                    hit_topk_ids[idx] = -1;
+                    vmb->vault_topk_ids[idx] = e;
+                    vmb->vault_weights[idx] = topk_weights[idx];
+                    n_vault++;
                 } else {
                     hit_topk_ids[idx] = -1;
+                    if (vault_enabled) vmb->vault_topk_ids[idx] = -1;
                     // Deduplicate expert e in miss_eids[0..n_miss-1]
                     int slot_idx = -1;
                     for (int j = 0; j < n_miss; ++j) {
@@ -132,6 +177,7 @@ __global__ void hybrid_dispatch_kernel(
             tok_hit_counts[m] = hits_m;
         }
         s_n_miss = n_miss;
+        s_n_vault = n_vault;
         mb->layer_idx = layer_idx;
         mb->M = M;
         mb->n_miss_experts = n_miss;
@@ -142,6 +188,7 @@ __global__ void hybrid_dispatch_kernel(
     __syncthreads();
 
     const int n_miss = s_n_miss;
+    const int n_vault = s_n_vault;
     if (n_miss > 0) {
         // Vectorized copy of x_bf16[0..M*K-1] into pinned mapped mailbox
         for (int i = tid; i < total_x; i += blockDim.x) {
@@ -240,6 +287,31 @@ __global__ void hybrid_dispatch_kernel(
         dev_seq[1] = 0;
         *fetch_count = 0;
     }
+
+    // Vault ring: hand routes off to the remote vault worker via its own
+    // zero-copy mailbox and system-coherent doorbell.
+    if (vault_enabled) {
+        if (n_vault > 0) {
+            for (int i = tid; i < total_x; i += blockDim.x) {
+                vmb->x_bf16[i] = x_bf16[i];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                vmb->layer_idx = layer_idx;
+                vmb->M = M;
+                vmb->topk = topk;
+                vmb->n_vault_routes = n_vault;
+                uint32_t vseq = vault_dev_seq[0] + 1;
+                if (vseq == 0) vseq = 1;
+                vault_dev_seq[0] = vseq;
+                vault_dev_seq[1] = vseq;
+                __threadfence_system();
+                store_release_sys_u32(&vmb->doorbell, vseq);
+            }
+        } else if (tid == 0) {
+            vault_dev_seq[1] = 0;
+        }
+    }
 }
 
 // Single-CTA (256 threads) CUDA-graph-capturable hybrid join kernel:
@@ -250,39 +322,137 @@ __global__ void hybrid_join_kernel(
     const int32_t* __restrict__ tok_hit_counts,
     const uint32_t* __restrict__ dev_seq,
     CpuMoeMailbox* __restrict__ mb,
-    int M, int K
+    int M, int K,
+    const uint32_t* __restrict__ vault_dev_seq,
+    RemoteVaultMailbox* __restrict__ vmb
 ) {
     __shared__ uint32_t s_expected;
+    __shared__ uint32_t s_vault_expected;
     const int tid = threadIdx.x;
     if (tid == 0) {
         uint32_t expected = dev_seq[1];
+        uint32_t vault_expected =
+            (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0;
         s_expected = expected;
+        s_vault_expected = vault_expected;
         if (expected != 0) {
             while (load_acquire_sys_u32(&mb->done) != expected) {
                 #if __CUDA_ARCH__ >= 700
                 __nanosleep(200);
                 #endif
             }
-            __threadfence_system();
         }
+        if (vault_expected != 0) {
+            while (load_acquire_sys_u32(&vmb->done) != vault_expected) {
+                #if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+                #endif
+            }
+        }
+        __threadfence_system();
     }
     __syncthreads();
-    if (s_expected == 0) return;
+    const uint32_t expected = s_expected;
+    const uint32_t vault_expected = s_vault_expected;
+    if (expected == 0 && vault_expected == 0) return;
 
     const int total = M * K;
     for (int i = tid; i < total; i += blockDim.x) {
         int m = i / K;
-        float cpu_v = load_cv_f32(&mb->y_f32[i]);
-        if (tok_hit_counts[m] > 0) {
-            float gpu_v = __bfloat162float(output[i]);
-            output[i] = __float2bfloat16(gpu_v + cpu_v);
-        } else {
-            output[i] = __float2bfloat16(cpu_v);
+        float acc = 0.0f;
+        if (tok_hit_counts[m] > 0) acc += __bfloat162float(output[i]);
+        if (expected != 0) acc += load_cv_f32(&mb->y_f32[i]);
+        if (vault_expected != 0) {
+            acc += __bfloat162float(
+                __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[i])));
+        }
+        output[i] = __float2bfloat16(acc);
+    }
+}
+
+// Single-CTA (256 threads) CUDA-graph-capturable vault unpack kernel: copies
+// BF16 activations, topk ids, and weights out of the remote vault mailbox
+// into local tensors, then records the vault layer index and per-row live
+// route counts.
+__global__ void vault_unpack_kernel(
+    const RemoteVaultMailbox* __restrict__ vmb,
+    uint16_t* __restrict__ dst_x,
+    int32_t* __restrict__ dst_topk,
+    float* __restrict__ dst_weights,
+    int32_t* __restrict__ dst_layer_idx,
+    int32_t* __restrict__ dst_tok_counts,
+    int M, int topk, int K
+) {
+    const int tid = threadIdx.x;
+    const int total_x = M * K;
+    const int total_k = M * topk;
+    for (int i = tid; i < total_x; i += blockDim.x) {
+        dst_x[i] = load_cv_u16(&vmb->x_bf16[i]);
+    }
+    for (int i = tid; i < total_k; i += blockDim.x) {
+        dst_topk[i] = load_cv_i32(&vmb->vault_topk_ids[i]);
+        dst_weights[i] = load_cv_f32(&vmb->vault_weights[i]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        *dst_layer_idx = load_cv_i32(&vmb->layer_idx);
+        for (int m = 0; m < M; ++m) {
+            int cnt = 0;
+            for (int k = 0; k < topk; ++k) {
+                if (dst_topk[m * topk + k] >= 0) ++cnt;
+            }
+            dst_tok_counts[m] = cnt;
         }
     }
 }
 
+// Single-CTA (256 threads) kernel: remaps vault expert ids to local slot
+// ids, clamping unmapped slots to 0 so padding blocks never reach GEMM.
+__global__ void vault_remap_eids_kernel(
+    int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ vault_slot_of,
+    const int32_t* __restrict__ layer_idx_dev,
+    int num_eids, int num_experts
+) {
+    const int layer_base = (*layer_idx_dev) * num_experts;
+    for (int i = threadIdx.x; i < num_eids; i += blockDim.x) {
+        const int eid = expert_ids[i];
+        if (eid >= 0 && eid < num_experts) {
+            const int mapped = vault_slot_of[layer_base + eid];
+            expert_ids[i] = mapped >= 0 ? mapped : 0;
+        }
+    }
+}
+
+// Single-CTA (256 threads) kernel: writes vault BF16 results back into the
+// mailbox (zeroing rows without vault routes), then echoes the doorbell
+// sequence to done with system-scope release semantics.
+__global__ void vault_pack_and_signal_kernel(
+    const uint16_t* __restrict__ src_y,
+    const int32_t* __restrict__ tok_counts,
+    RemoteVaultMailbox* __restrict__ vmb,
+    int M, int K
+) {
+    const int total = M * K;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        vmb->y_bf16[i] = (tok_counts[i / K] > 0) ? src_y[i] : 0;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (threadIdx.x == 0) {
+        const uint32_t cur = load_acquire_sys_u32(&vmb->doorbell);
+        store_release_sys_u32(&vmb->done, cur);
+    }
+}
+
 } // namespace
+
+// Vault watcher state: one cached CUDA graph per batch size M, the polling
+// thread, and a stop flag.
+static cudaGraphExec_t g_vault_exec[CPU_MOE_MAX_M + 1] = {};
+static bool g_vault_owned[CPU_MOE_MAX_M + 1] = {};
+static std::thread g_vault_thread;
+static std::atomic<bool> g_vault_stop{false};
 
 extern "C" {
 
@@ -308,6 +478,8 @@ void cuda_moe_launch_dispatch(
     void* owner, void* miss_count, void* fetch_slots, void* fetch_experts,
     void* fetch_count, const int32_t* __restrict__ active_n_slots_ptr,
     int promote_thresh, int max_promote,
+    const int32_t* vault_slot_of, uint32_t* vault_dev_seq,
+    RemoteVaultMailbox* vmb,
     void* cuda_stream
 ) {
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
@@ -318,18 +490,208 @@ void cuda_moe_launch_dispatch(
         (int32_t*)owner, (int32_t*)miss_count,
         (int32_t*)fetch_slots, (int32_t*)fetch_experts, (int32_t*)fetch_count,
         layer_idx, num_experts, M, topk, K,
-        active_n_slots_ptr, promote_thresh, max_promote
+        active_n_slots_ptr, promote_thresh, max_promote,
+        vault_slot_of, vault_dev_seq, vmb
     );
 }
 
 void cuda_moe_launch_join(
     void* output, const void* tok_hit_counts, const void* dev_seq,
-    void* mb_dev_ptr, int M, int K, void* cuda_stream
+    void* mb_dev_ptr, int M, int K,
+    const uint32_t* vault_dev_seq, RemoteVaultMailbox* vmb,
+    void* cuda_stream
 ) {
     hybrid_join_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
         (__nv_bfloat16*)output, (const int32_t*)tok_hit_counts, (const uint32_t*)dev_seq,
-        (CpuMoeMailbox*)mb_dev_ptr, M, K
+        (CpuMoeMailbox*)mb_dev_ptr, M, K,
+        vault_dev_seq, vmb
     );
+}
+
+RemoteVaultMailbox* cuda_vault_alloc_mailbox(RemoteVaultMailbox** dev0_out,
+                                             int vault_dev,
+                                             RemoteVaultMailbox** dev1_out) {
+    *dev0_out = nullptr;
+    *dev1_out = nullptr;
+    RemoteVaultMailbox* host_ptr = nullptr;
+    cudaError_t err = cudaHostAlloc(&host_ptr, sizeof(RemoteVaultMailbox),
+                                    cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err != cudaSuccess) return nullptr;
+    memset(host_ptr, 0, sizeof(RemoteVaultMailbox));
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    err = cudaHostGetDevicePointer(dev0_out, host_ptr, 0);
+    if (err == cudaSuccess && cudaSetDevice(vault_dev) == cudaSuccess) {
+        err = cudaHostGetDevicePointer(dev1_out, host_ptr, 0);
+    }
+    cudaSetDevice(caller_device);
+    return host_ptr;
+}
+
+void cuda_vault_free_mailbox(RemoteVaultMailbox* host_ptr) {
+    if (host_ptr) cudaFreeHost(host_ptr);
+}
+
+void* cuda_vault_create_stream(int vault_dev) {
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    cudaStream_t stream = nullptr;
+    cudaError_t err = cudaSetDevice(vault_dev);
+    if (err == cudaSuccess) {
+        err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    }
+    cudaSetDevice(caller_device);
+    return err == cudaSuccess ? (void*)stream : nullptr;
+}
+
+void cuda_vault_destroy_stream(int vault_dev, void* stream) {
+    if (!stream) return;
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    cudaSetDevice(vault_dev);
+    cudaStreamDestroy((cudaStream_t)stream);
+    cudaSetDevice(caller_device);
+}
+
+int cuda_vault_begin_capture(int vault_dev, void* stream) {
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    cudaError_t err = cudaSetDevice(vault_dev);
+    if (err == cudaSuccess) {
+        err = cudaStreamBeginCapture((cudaStream_t)stream,
+                                     cudaStreamCaptureModeThreadLocal);
+    }
+    cudaSetDevice(caller_device);
+    return (int)err;
+}
+
+int cuda_vault_end_capture(int vault_dev, void* stream, int m_slot) {
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    cudaError_t err = cudaSetDevice(vault_dev);
+    cudaGraph_t graph = nullptr;
+    if (err == cudaSuccess) {
+        err = cudaStreamEndCapture((cudaStream_t)stream, &graph);
+    }
+    if (err == cudaSuccess && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        err = cudaGraphInstantiate(&g_vault_exec[m_slot], graph, nullptr,
+                                   nullptr, 0);
+    }
+    if (err == cudaSuccess && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        g_vault_owned[m_slot] = true;
+    }
+    if (graph) cudaGraphDestroy(graph);
+    cudaSetDevice(caller_device);
+    return (int)err;
+}
+
+void cuda_vault_register_exec(int m_slot, void* graph_exec) {
+    if (m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        g_vault_exec[m_slot] = (cudaGraphExec_t)graph_exec;
+        g_vault_owned[m_slot] = false;
+    }
+}
+
+void cuda_vault_launch_unpack(const void* vmb_dev1, void* dst_x,
+                              void* dst_topk, void* dst_weights,
+                              void* dst_layer_idx, void* dst_tok_counts,
+                              int M, int topk, int K, void* stream) {
+    vault_unpack_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const RemoteVaultMailbox*)vmb_dev1, (uint16_t*)dst_x,
+        (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
+        (int32_t*)dst_tok_counts, M, topk, K);
+}
+
+void cuda_vault_launch_remap_eids(void* expert_ids,
+                                  const void* vault_slot_of,
+                                  const void* layer_idx_dev, int num_eids,
+                                  int num_experts, void* stream) {
+    vault_remap_eids_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (int32_t*)expert_ids, (const int32_t*)vault_slot_of,
+        (const int32_t*)layer_idx_dev, num_eids, num_experts);
+}
+
+void cuda_vault_launch_pack_and_signal(const void* src_y,
+                                       const void* tok_counts,
+                                       void* vmb_dev1, int M, int K,
+                                       void* stream) {
+    vault_pack_and_signal_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const uint16_t*)src_y, (const int32_t*)tok_counts,
+        (RemoteVaultMailbox*)vmb_dev1, M, K);
+}
+
+void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
+    g_vault_stop.store(false, std::memory_order_relaxed);
+    RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
+    cudaStream_t cuda_stream = (cudaStream_t)stream;
+    g_vault_thread = std::thread([vmb, vault_dev, cuda_stream]() {
+        cudaSetDevice(vault_dev);
+        const char* dbg = std::getenv("VLLM_HUMMING_VAULT_DEBUG");
+        bool debug = dbg && dbg[0] != 0 && dbg[0] != '0';
+        int dbg_cnt = 0;
+        uint32_t last = 0;
+        int spin = 0;
+        while (!g_vault_stop.load(std::memory_order_relaxed)) {
+            const uint32_t cur = __atomic_load_n(
+                (const uint32_t*)&vmb->doorbell, __ATOMIC_ACQUIRE);
+            if (cur != last) {
+                last = cur;
+                spin = 0;
+                const int m = vmb->M;
+                if (debug && dbg_cnt < 8) {
+                    fprintf(stderr,
+                            "[HummingRemoteVault] doorbell=%u M=%d layer=%d "
+                            "routes=%d\n",
+                            cur, vmb->M, vmb->layer_idx,
+                            vmb->n_vault_routes);
+                    fflush(stderr);
+                    ++dbg_cnt;
+                }
+                if (m >= 0 && m <= CPU_MOE_MAX_M &&
+                    g_vault_exec[m] != nullptr) {
+                    cudaError_t err = cudaGraphLaunch(
+                        g_vault_exec[m], cuda_stream);
+                    if (err == cudaSuccess) {
+                        err = cudaStreamSynchronize(cuda_stream);
+                    }
+                    if (err != cudaSuccess) {
+                        fprintf(stderr,
+                                "[HummingRemoteVault] M=%d layer=%d failed: "
+                                "%s\n",
+                                m, vmb->layer_idx,
+                                cudaGetErrorString(err));
+                        fflush(stderr);
+                        __atomic_store_n((uint32_t*)&vmb->done, cur,
+                                         __ATOMIC_RELEASE);
+                    }
+                } else {
+                    __atomic_store_n((uint32_t*)&vmb->done, cur,
+                                     __ATOMIC_RELEASE);
+                }
+            } else {
+                if (++spin >= 80000) {
+                    usleep(50);
+                }
+#if defined(__x86_64__)
+                else {
+                    _mm_pause();
+                }
+#endif
+            }
+        }
+    });
+}
+
+void cuda_vault_watcher_stop() {
+    g_vault_stop.store(true, std::memory_order_relaxed);
+    if (g_vault_thread.joinable()) g_vault_thread.join();
+    for (int i = 0; i <= CPU_MOE_MAX_M; ++i) {
+        if (g_vault_exec[i] != nullptr) {
+            if (g_vault_owned[i]) cudaGraphExecDestroy(g_vault_exec[i]);
+            g_vault_exec[i] = nullptr;
+            g_vault_owned[i] = false;
+        }
+    }
 }
 
 } // extern C

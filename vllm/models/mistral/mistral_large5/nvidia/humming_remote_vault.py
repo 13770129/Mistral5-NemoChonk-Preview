@@ -1,0 +1,466 @@
+"""Remote vault GPU cache for cold experts evicted from the GPU0 Humming pool.
+
+Experts not resident in the GPU0 ``HummingCpuMoe`` slot table are spilled to a
+second CUDA device (the vault). Their weights live in persistent per-weight-type
+pools allocated here; the C++ vault watcher thread consumes routes through the
+zero-copy ``RemoteVaultMailbox`` and executes them via per-batch-size captured
+graphs on the vault stream.
+"""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import os
+
+import torch
+
+from vllm.logger import init_logger
+
+from .humming_cpu_moe import _load_or_build_lib
+
+logger = init_logger(__name__)
+
+_VAULT_RESERVE_GIB = 1.2
+
+
+def _bind_vault_lib(lib: ctypes.CDLL) -> None:
+    """Bind argtypes/restype for every cuda_vault_* entry point."""
+
+    lib.cuda_vault_alloc_mailbox.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.cuda_vault_alloc_mailbox.restype = ctypes.c_void_p
+
+    lib.cuda_vault_free_mailbox.argtypes = [ctypes.c_void_p]
+    lib.cuda_vault_free_mailbox.restype = None
+
+    lib.cuda_vault_create_stream.argtypes = [ctypes.c_int]
+    lib.cuda_vault_create_stream.restype = ctypes.c_void_p
+
+    lib.cuda_vault_destroy_stream.argtypes = [
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_destroy_stream.restype = None
+
+    lib.cuda_vault_begin_capture.argtypes = [
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_begin_capture.restype = ctypes.c_int
+
+    lib.cuda_vault_end_capture.argtypes = [
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    lib.cuda_vault_end_capture.restype = ctypes.c_int
+
+    lib.cuda_vault_launch_unpack.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_unpack.restype = None
+
+    lib.cuda_vault_launch_remap_eids.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_remap_eids.restype = None
+
+    lib.cuda_vault_launch_pack_and_signal.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_pack_and_signal.restype = None
+
+    lib.cuda_vault_watcher_start.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_watcher_start.restype = None
+
+    lib.cuda_vault_watcher_stop.argtypes = []
+    lib.cuda_vault_watcher_stop.restype = None
+
+    lib.cuda_vault_register_exec.argtypes = [
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_register_exec.restype = None
+
+
+class HummingRemoteVault:
+    """Second-GPU expert cache backing HummingCpuMoe cold misses."""
+
+    def __init__(
+        self,
+        layers_data: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor,
+                                torch.Tensor]],
+        template_fe: torch.Tensor,
+        gpu0_slot_of_cpu: torch.Tensor,
+        device0: torch.device,
+        vault_dev_idx: int = 1,
+        max_vram_gib: float = 21.5,
+    ) -> None:
+        self._closed = False
+        self.lib = _load_or_build_lib()
+        _bind_vault_lib(self.lib)
+        self.device0 = torch.device(device0)
+        self.vault_dev_idx = int(vault_dev_idx)
+        self.vault_device = torch.device("cuda", self.vault_dev_idx)
+        self.max_vram_gib = float(max_vram_gib)
+        self.layers_data = layers_data
+        self.num_layers = len(layers_data)
+        if not layers_data:
+            raise ValueError("layers_data must be non-empty")
+
+        # Per-expert footprint for budget planning.
+        w13, w2, s13, s2 = layers_data[0]
+        self.bytes_per_expert = sum(int(t[0].nbytes) for t in layers_data[0])
+
+        # Collect experts not resident on GPU0 (gpu0_slot_of_cpu < 0).
+        flat_slots = gpu0_slot_of_cpu.reshape(-1).cpu()
+        self.num_experts = flat_slots.numel() // self.num_layers
+        cands = [
+            [e for e in range(self.num_experts)
+             if int(flat_slots[l * self.num_experts + e]) < 0]
+            for l in range(self.num_layers)
+        ]
+        total_cands = sum(len(c) for c in cands)
+
+        # Slot budget: VLLM_HUMMING_VAULT_SLOTS overrides the VRAM-derived
+        # cap (max_vram_gib minus the reserve).
+        env_slots = os.getenv("VLLM_HUMMING_VAULT_SLOTS")
+        if env_slots is not None:
+            n_slots = min(total_cands, max(0, int(env_slots)))
+        elif self.bytes_per_expert > 0:
+            free_b, total_b = torch.cuda.mem_get_info(self.vault_device)
+            used_b = total_b - free_b
+            reserve_b = int(_VAULT_RESERVE_GIB * 1024**3)
+            avail_b = max(
+                0, min(free_b - reserve_b,
+                       int(self.max_vram_gib * 1024**3) - used_b - reserve_b))
+            n_slots = min(total_cands, avail_b // self.bytes_per_expert)
+        else:
+            n_slots = 0
+
+        # Round-robin assignment across layers keeps every layer represented.
+        vault_slot_of_cpu = torch.full(
+            (self.num_layers * self.num_experts,), -1,
+            dtype=torch.int32,
+        )
+        cursors = [0] * self.num_layers
+        next_slot = 0
+        while next_slot < n_slots:
+            any_left = False
+            for l in range(self.num_layers):
+                cursor = cursors[l]
+                if cursor < len(cands[l]):
+                    any_left = True
+                    if next_slot < n_slots:
+                        e = cands[l][cursor]
+                        cursors[l] = cursor + 1
+                        vault_slot_of_cpu[
+                            l * self.num_experts + e] = next_slot
+                        next_slot += 1
+            if not any_left:
+                break
+        self.n_slots = next_slot
+        self.vault_n_slots = self.n_slots
+        self.vault_slot_of_dev0 = vault_slot_of_cpu.to(self.device0)
+
+        self.pool_w13 = torch.empty(
+            (self.n_slots, *w13.shape[1:]), dtype=w13.dtype,
+            device=self.vault_device)
+        self.pool_w2 = torch.empty(
+            (self.n_slots, *w2.shape[1:]), dtype=w2.dtype,
+            device=self.vault_device)
+        self.pool_s13 = torch.empty(
+            (self.n_slots, *s13.shape[1:]), dtype=s13.dtype,
+            device=self.vault_device)
+        self.pool_s2 = torch.empty(
+            (self.n_slots, *s2.shape[1:]), dtype=s2.dtype,
+            device=self.vault_device)
+        self.vault_slot_of_dev1 = vault_slot_of_cpu.to(self.vault_device)
+
+        # Copy assigned expert weights into the vault pools: gather in
+        # chunks of 32 experts via CPU to avoid UVA map-buffer failures.
+        if self.n_slots:
+            mapping = vault_slot_of_cpu.view(
+                self.num_layers, self.num_experts)
+            for l, (w13, w2, s13, s2) in enumerate(layers_data):
+                row = mapping[l]
+                sel = torch.nonzero(row >= 0).squeeze(1)
+                if sel.numel() == 0:
+                    continue
+                slots = row[sel].long().to(self.vault_device)
+                for start in range(0, sel.numel(), 32):
+                    c_sel = sel[start:start + 32]
+                    c_sel_src = c_sel.to(w13.device) if w13.is_cuda else c_sel
+                    c_slots = slots[start:start + 32]
+                    self.pool_w13.index_copy_(
+                        0, c_slots,
+                        w13[c_sel_src].cpu().to(self.vault_device))
+                    self.pool_w2.index_copy_(
+                        0, c_slots,
+                        w2[c_sel_src].cpu().to(self.vault_device))
+                    self.pool_s13.view(torch.uint8).index_copy_(
+                        0, c_slots,
+                        s13.view(torch.uint8)[c_sel_src].cpu().to(
+                            self.vault_device))
+                    self.pool_s2.view(torch.uint8).index_copy_(
+                        0, c_slots,
+                        s2.view(torch.uint8)[c_sel_src].cpu().to(
+                            self.vault_device))
+
+        # Free temporary copy buffers used to populate the vault pools before
+        # capturing the per-M graphs below.
+        torch.cuda.empty_cache()
+
+        # Zero-copy mailbox shared by device0 and the vault.
+        dev0_ptr = ctypes.c_void_p()
+        dev1_ptr = ctypes.c_void_p()
+        host_ptr = self.lib.cuda_vault_alloc_mailbox(
+            ctypes.byref(dev0_ptr), self.vault_dev_idx,
+            ctypes.byref(dev1_ptr))
+        if not host_ptr:
+            raise RuntimeError("cuda_vault_alloc_mailbox failed")
+        self.vmb_host = host_ptr
+        self.vmb_dev0 = dev0_ptr.value
+        self.vmb_dev1 = dev1_ptr.value
+
+        self.vault_stream = self.lib.cuda_vault_create_stream(
+            self.vault_dev_idx)
+        if not self.vault_stream:
+            self.lib.cuda_vault_free_mailbox(self.vmb_host)
+            raise RuntimeError("cuda_vault_create_stream failed")
+
+        self._vault_stream = int(self.vault_stream)
+
+        self.vault_dev_seq = torch.zeros((2,), dtype=torch.int32,
+                                        device=self.device0)
+
+        self._capture_graphs(template_fe)
+        self.lib.cuda_vault_watcher_start(
+            self.vmb_host, self.vault_dev_idx, self.vault_stream)
+        atexit.register(self.close)
+        logger.info(
+            "HummingRemoteVault active on cuda:%d: %d/%d experts "
+            "(budget %.1f GiB, %d slots)", self.vault_dev_idx,
+            self.n_slots, total_cands,
+            self.max_vram_gib - _VAULT_RESERVE_GIB, self.n_slots)
+
+    def _capture_graphs(self, template_fe: torch.Tensor) -> None:
+        self._graphs = {}
+        if template_fe is None:
+            return
+
+        import dataclasses
+        import json
+
+        import vllm.utils.humming as _hm
+        from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+            moe_align_block_size,
+        )
+        from vllm.model_executor.layers.quantization.utils.humming.activation import (
+            get_humming_activation,
+        )
+
+        w13_cfg = dataclasses.replace(
+            template_fe.humming_configs["w13"],
+            num_experts=self.vault_n_slots)
+        w2_cfg = dataclasses.replace(
+            template_fe.humming_configs["w2"],
+            num_experts=self.vault_n_slots)
+
+        def _heuristics(layer_config):
+            return _hm.get_heuristics_config(
+                layer_config=layer_config,
+                use_f16_accum=template_fe.compute_config["use_f16_accum"],
+                use_batch_invariant=template_fe.compute_config[
+                    "use_batch_invariant"],
+                gemm_type=template_fe.humming_gemm_type())
+
+        w13_tc = _heuristics(w13_cfg)
+        w2_tc = _heuristics(w2_cfg)
+        w13_tc_str = json.dumps(w13_tc)
+        w2_tc_str = json.dumps(w2_tc)
+
+        topk = int(template_fe.moe_config.experts_per_token)
+        K = int(template_fe._hidden_dim)
+        N_gate = int(template_fe._gate_up_dim)
+        down_w = int(template_fe._down_input_width)
+        down_dtype = template_fe._down_a_torch_dtype
+        c_dtype = template_fe._c_torch_dtype
+        compute_cfg_str = template_fe.compute_config_str
+        act_kwargs = get_humming_activation(
+            template_fe.moe_config.activation, template_fe.activation_config)
+        v_locks = (
+            torch.zeros_like(template_fe.locks, device=self.vault_device)
+            if getattr(template_fe, 'locks', None) is not None else None)
+        self._v_locks = v_locks
+
+        def _pick_bs(tc, valid_m):
+            for lower, upper, config in tc:
+                if lower < valid_m <= upper:
+                    return config["block_shape"][0]
+            return 64
+
+        self._graph_bufs = {}
+        with torch.cuda.device(self.vault_device):
+            ext_stream = torch.cuda.ExternalStream(
+                int(self._vault_stream), device=self.vault_device)
+            for M in range(1, 9):
+                v_x = torch.zeros(
+                    (M, K), dtype=torch.bfloat16, device=self.vault_device)
+                v_topk = torch.full(
+                    (M, topk), -1, dtype=torch.int32,
+                    device=self.vault_device)
+                v_weights = torch.zeros(
+                    (M, topk), dtype=torch.float32, device=self.vault_device)
+                v_layer_idx = torch.zeros(
+                    (1,), dtype=torch.int32, device=self.vault_device)
+                v_tok_counts = torch.zeros(
+                    (M,), dtype=torch.int32, device=self.vault_device)
+                v_gate_up = torch.empty(
+                    (M * topk, N_gate), dtype=c_dtype,
+                    device=self.vault_device)
+                v_down_in = torch.empty(
+                    (M * topk, down_w), dtype=down_dtype,
+                    device=self.vault_device)
+                v_down_out = torch.empty(
+                    (M * topk, K), dtype=c_dtype, device=self.vault_device)
+                v_out = torch.zeros(
+                    (M, K), dtype=c_dtype, device=self.vault_device)
+                self._graph_bufs[M] = (
+                    v_x, v_topk, v_weights, v_layer_idx, v_tok_counts,
+                    v_gate_up, v_down_in, v_down_out, v_out)
+
+                valid_m = M * topk
+                bs1 = _pick_bs(w13_tc, valid_m)
+                bs2 = _pick_bs(w2_tc, valid_m)
+
+                def _step():
+                    cur_stream = int(torch.cuda.current_stream(
+                        self.vault_device).cuda_stream)
+                    self.lib.cuda_vault_launch_unpack(
+                        self.vmb_dev1, v_x.data_ptr(), v_topk.data_ptr(),
+                        v_weights.data_ptr(), v_layer_idx.data_ptr(),
+                        v_tok_counts.data_ptr(), M, topk, K,
+                        cur_stream)
+                    (sorted_ids, expert_ids, num_padded) = (
+                        moe_align_block_size(
+                            topk_ids=v_topk, block_size=bs1,
+                            num_experts=self.num_experts,
+                            ignore_invalid_experts=True)[:3])
+                    self.lib.cuda_vault_launch_remap_eids(
+                        expert_ids.data_ptr(),
+                        self.vault_slot_of_dev1.data_ptr(),
+                        v_layer_idx.data_ptr(), expert_ids.numel(),
+                        self.num_experts, cur_stream)
+                    _hm.humming_forward(
+                        w13_cfg, inputs=v_x, weight=self.pool_w13,
+                        weight_scale=self.pool_s13, outputs=v_gate_up,
+                        sorted_ids=sorted_ids, expert_ids=expert_ids,
+                        num_tokens_padded=num_padded, top_k=topk,
+                        compute_config=compute_cfg_str,
+                        tuning_config=w13_tc_str, valid_shape_m=valid_m,
+                        locks=v_locks)
+                    w2_in, w2_s, w2_s2 = _hm.may_process_input(
+                        w2_cfg, inputs=v_gate_up, outputs=v_down_in,
+                        **act_kwargs)
+                    if bs2 != bs1:
+                        (sorted_ids2, expert_ids2, num_padded2) = (
+                            moe_align_block_size(
+                                topk_ids=v_topk, block_size=bs2,
+                                num_experts=self.num_experts,
+                                ignore_invalid_experts=True)[:3])
+                        self.lib.cuda_vault_launch_remap_eids(
+                            expert_ids2.data_ptr(),
+                            self.vault_slot_of_dev1.data_ptr(),
+                            v_layer_idx.data_ptr(), expert_ids2.numel(),
+                            self.num_experts, cur_stream)
+                    else:
+                        sorted_ids2, expert_ids2, num_padded2 = (
+                            sorted_ids, expert_ids, num_padded)
+                    _hm.humming_forward(
+                        w2_cfg, inputs=w2_in, weight=self.pool_w2,
+                        weight_scale=self.pool_s2, input_scale=w2_s,
+                        input_scale_2=w2_s2, outputs=v_down_out,
+                        sorted_ids=sorted_ids2, expert_ids=expert_ids2,
+                        num_tokens_padded=num_padded2, top_k=1,
+                        compute_config=compute_cfg_str,
+                        tuning_config=w2_tc_str, valid_shape_m=valid_m,
+                        locks=v_locks)
+                    moe_fused_mul_sum(
+                        inputs=v_down_out.view(M, topk, K),
+                        topk_weights=v_weights, topk_ids=v_topk,
+                        expert_map=None, outputs=v_out)
+                    self.lib.cuda_vault_launch_pack_and_signal(
+                        v_out.data_ptr(), v_tok_counts.data_ptr(),
+                        self.vmb_dev1, M, K, cur_stream)
+
+                # Warm up on the external stream; the third execution is
+                # captured into the per-M graph.
+                with torch.cuda.stream(ext_stream):
+                    for _ in range(2):
+                        _step()
+                torch.cuda.synchronize(self.vault_device)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=ext_stream):
+                    _step()
+                self._graphs[M] = g
+                self.lib.cuda_vault_register_exec(
+                    M, int(g.raw_cuda_graph_exec()))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.lib.cuda_vault_watcher_stop()
+        except Exception:
+            pass
+        self._graphs.clear()
+        if getattr(self, "vault_stream", None):
+            try:
+                self.lib.cuda_vault_destroy_stream(
+                    self.vault_dev_idx, self.vault_stream)
+            except Exception:
+                pass
+            self.vault_stream = None
+        if getattr(self, "vmb_host", None):
+            try:
+                self.lib.cuda_vault_free_mailbox(self.vmb_host)
+            except Exception:
+                pass
+            self.vmb_host = None
+        for attr in ("pool_w13", "pool_w2", "pool_s13", "pool_s2",
+                     "vault_slot_of_dev0", "vault_slot_of_dev1",
+                     "vault_dev_seq"):
+            try:
+                setattr(self, attr, None)
+            except Exception:
+                pass
