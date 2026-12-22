@@ -105,6 +105,11 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
+from vllm.models.mistral.mistral_large5.nvidia.freeweights import (
+    apply_freeweights,
+    get_freeweights_config,
+    load_freeweights_layer_basis,
+)
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
     WideRead,
     WideReadResult,
@@ -327,6 +332,13 @@ class MistralLarge5DecoderLayer(nn.Module):
         super().__init__()
         self.spec = spec
         self.layer_idx = layer_idx
+        _, self._fw_strength, self._fw_mode = get_freeweights_config()
+        fw_dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else None
+        fw_basis = load_freeweights_layer_basis(layer_idx, device=fw_dev)
+        if fw_basis is not None:
+            self.register_buffer("_fw_basis", fw_basis, persistent=False)
+        else:
+            self._fw_basis = None
         self.hidden_size = config.hidden_size
         self.fuse_wide_ar = fuse_wide_ar
         self.routed_moe_overlap: RoutedMoEOverlap | None = None
@@ -550,6 +562,12 @@ class MistralLarge5DecoderLayer(nn.Module):
             if scatter is not None
             else mixer_output
         )
+        if self._fw_basis is not None:
+            if self._fw_basis.device != update.device or self._fw_basis.dtype != update.dtype:
+                self._fw_basis = self._fw_basis.to(device=update.device, dtype=update.dtype)
+            update = apply_freeweights(
+                update, self._fw_basis, self._fw_strength, self._fw_mode
+            )
         if overlap is not None:
             torch.ops.vllm.mistral_large5_routed_moe_late_fork(
                 overlap_shortcut, mixer_output, layer_name, 1
@@ -686,6 +704,19 @@ class MistralLarge5DecoderLayer(nn.Module):
                 if scatter is not None:
                     update = maybe_scatter_sublayer(self.mlp, update, scatter)
 
+        if self._fw_basis is not None and self.mlp is not None:
+            if self._fw_basis.device != update.device or self._fw_basis.dtype != update.dtype:
+                self._fw_basis = self._fw_basis.to(device=update.device, dtype=update.dtype)
+            update = apply_freeweights(
+                update, self._fw_basis, self._fw_strength, self._fw_mode
+            )
+            if extra_update is not None:
+                extra_update = apply_freeweights(
+                    extra_update,
+                    self._fw_basis,
+                    self._fw_strength,
+                    self._fw_mode,
+                )
         if self.next_wide_reads is None:
             if reduce_update:
                 update = tensor_model_parallel_all_reduce(update)
