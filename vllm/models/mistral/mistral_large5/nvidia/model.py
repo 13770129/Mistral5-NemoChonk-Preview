@@ -1283,6 +1283,16 @@ class MistralLarge5ForCausalLM(
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        df12_w = getattr(self.lm_head, "_df12_weight", None)
+        if df12_w is not None:
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                df12_linear,
+            )
+            logits = df12_linear(hidden_states, df12_w)
+            sc = self.logits_processor.soft_cap
+            if sc is not None:
+                logits = sc * torch.tanh(logits / sc)
+            return logits
         return self.logits_processor(self.lm_head, hidden_states)
 
     def _packed_weights_mapper(self) -> WeightsMapper:
@@ -1326,10 +1336,38 @@ class MistralLarge5ForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(
+        loaded = loader.load_weights(
             self._prepare_weights(weights),
             mapper=self._packed_weights_mapper(),
         )
+        if (
+            os.environ.get("VLLM_DFLOAT11_LM_HEAD") == "1"
+            and isinstance(self.lm_head, ParallelLMHead)
+            and self.lm_head.tp_size == 1
+            and self.lm_head.weight.dtype == torch.bfloat16
+            and self.lm_head.weight.shape[1] % 16 == 0
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                compress_bf16_to_df12,
+            )
+            w = self.lm_head.weight.data
+            orig_mb = w.numel() * 2 / (1024 * 1024)
+            df12_w = compress_bf16_to_df12(w)
+            self.lm_head._df12_weight = df12_w
+            self.lm_head.weight = nn.Parameter(
+                torch.empty((0, w.shape[1]), dtype=w.dtype, device=w.device),
+                requires_grad=False,
+            )
+            del w
+            torch.cuda.empty_cache()
+            logger.info(
+                "VLLM_DFLOAT11_LM_HEAD=1: bit-exact DF12 lm_head "
+                "%.1f MiB -> %.1f MiB (saved %.1f MiB)",
+                orig_mb,
+                df12_w.nbytes / (1024 * 1024),
+                orig_mb - df12_w.nbytes / (1024 * 1024),
+            )
+        return loaded
 
 
 @MULTIMODAL_REGISTRY.register_processor(

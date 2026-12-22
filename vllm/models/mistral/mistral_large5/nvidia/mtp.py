@@ -522,6 +522,21 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        df12_w = getattr(self.lm_head, "_df12_weight", None)
+        if df12_w is not None:
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                df12_linear,
+            )
+
+            # Fast path for the DF12-compressed lm_head.
+            logits = df12_linear(
+                hidden_states, df12_w, n_rows=self.draft_vocab_cap or None
+            )
+            sc = self.logits_processor.soft_cap
+            if sc is not None:
+                logits = sc * torch.tanh(logits / sc)
+            return logits
+
         if self.draft_vocab_cap:
             # `share_target_lm_head` swaps in the target head after `__init__`,
             # so build/refresh the capped view lazily on the live head.
