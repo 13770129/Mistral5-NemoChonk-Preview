@@ -302,7 +302,16 @@ class ExtensibleKVCache:
             )
             deficit = (needed_bytes + self._elastic_headroom_bytes) - avail_b
             if deficit > 0 and self._elastic_expert_cache is not None:
-                self._elastic_expert_cache.shrink_to_free(int(deficit))
+                torch.cuda.empty_cache()
+                free_b, total_b = torch.cuda.mem_get_info(self.buffer.device)
+                avail_b = (
+                    max(0, target_b - (total_b - free_b))
+                    if target_b > 0
+                    else free_b
+                )
+                deficit = (needed_bytes + self._elastic_headroom_bytes) - avail_b
+                if deficit > 0:
+                    self._elastic_expert_cache.shrink_to_free(int(deficit))
             for b in unmapped:
                 self.buffer.ensure_byte_range_mapped(
                     b * stride, (b + 1) * stride, zero_new=True

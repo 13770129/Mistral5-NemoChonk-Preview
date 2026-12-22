@@ -110,6 +110,12 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     lib.cuda_vault_register_exec.restype = None
 
 
+def _pick_bs(tc, valid_m):
+    for lower, upper, config in tc:
+        if lower < valid_m <= upper:
+            return config["block_shape"][0]
+    return 64
+
 class HummingRemoteVault:
     """Second-GPU expert cache backing HummingCpuMoe cold misses."""
 
@@ -262,6 +268,12 @@ class HummingRemoteVault:
                                         device=self.device0)
 
         self._capture_graphs(template_fe)
+        self._prefill_stream = torch.cuda.Stream(device=self.vault_device)
+        self._ev_start = torch.cuda.Event()
+        self._ev_done = torch.cuda.Event()
+        self._prefill_bufs = None
+        self._prefill_host_bufs = None
+        self._prefill_out_dev0 = None
         self.lib.cuda_vault_watcher_start(
             self.vmb_host, self.vault_dev_idx, self.vault_stream)
         atexit.register(self.close)
@@ -321,12 +333,13 @@ class HummingRemoteVault:
             torch.zeros_like(template_fe.locks, device=self.vault_device)
             if getattr(template_fe, 'locks', None) is not None else None)
         self._v_locks = v_locks
-
-        def _pick_bs(tc, valid_m):
-            for lower, upper, config in tc:
-                if lower < valid_m <= upper:
-                    return config["block_shape"][0]
-            return 64
+        self._w13_cfg, self._w2_cfg = w13_cfg, w2_cfg
+        self._w13_tc, self._w2_tc = w13_tc, w2_tc
+        self._w13_tc_str, self._w2_tc_str = w13_tc_str, w2_tc_str
+        self._compute_cfg_str = compute_cfg_str
+        self._act_kwargs = act_kwargs
+        self._topk, self._K, self._N_gate, self._down_w = topk, K, N_gate, down_w
+        self._down_dtype, self._c_dtype = down_dtype, c_dtype
 
         self._graph_bufs = {}
         with torch.cuda.device(self.vault_device):
@@ -435,6 +448,148 @@ class HummingRemoteVault:
                 self.lib.cuda_vault_register_exec(
                     M, int(g.raw_cuda_graph_exec()))
 
+    def launch_prefill_async(self, layer_idx: int, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+        import vllm.utils.humming as _hm
+        from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+    
+        base = layer_idx * self.num_experts
+        lv0 = self.vault_slot_of_dev0[base:base + self.num_experts]
+        valid = (topk_ids >= 0) & (topk_ids < self.num_experts)
+        safe = topk_ids.clamp(0, self.num_experts - 1).long()
+        in_v = valid & (lv0[safe] >= 0)
+        vt0 = torch.where(in_v, topk_ids, -1).to(torch.int32).contiguous()
+        local_topk_ids = torch.where(in_v, -1, topk_ids)
+    
+        x0 = (hidden_states if (hidden_states.is_contiguous()
+                                and hidden_states.dtype == torch.bfloat16)
+               else hidden_states.to(torch.bfloat16).contiguous())
+        tw0 = (topk_weights if (topk_weights.is_contiguous()
+                                and topk_weights.dtype == torch.float32)
+               else topk_weights.to(torch.float32).contiguous())
+    
+        M = int(topk_ids.size(0))
+        out = self._prefill_out_dev0
+        if (out is None or out.device != self.device0 or out.dtype != self._c_dtype
+                or out.shape[0] < M or out.shape[1] != self._K):
+            out = self._prefill_out_dev0 = torch.empty(
+                (M, self._K), dtype=self._c_dtype, device=self.device0)
+    
+        if (self._prefill_host_bufs is None
+                or self._prefill_host_bufs[0].shape[0] < M):
+            self._prefill_host_bufs = (
+                torch.empty((M, self._K), dtype=torch.bfloat16,
+                            pin_memory=True),
+                torch.empty((M, self._topk), dtype=torch.int32,
+                            pin_memory=True),
+                torch.empty((M, self._topk), dtype=torch.float32,
+                            pin_memory=True),
+                torch.empty((M, self._K), dtype=self._c_dtype,
+                            pin_memory=True),
+            )
+        h_x, h_vt, h_tw, h_out = self._prefill_host_bufs
+
+        h_x[:M].copy_(x0, non_blocking=True)
+        h_vt[:M].copy_(vt0, non_blocking=True)
+        h_tw[:M].copy_(tw0, non_blocking=True)
+
+        self._ev_start.record(torch.cuda.current_stream(self.device0))
+    
+        with torch.cuda.device(self.vault_device), torch.cuda.stream(self._prefill_stream):
+            self._prefill_stream.wait_event(self._ev_start)
+            CHUNK = 1024
+            if self._prefill_bufs is None:
+                v_gate_up = torch.empty(
+                    (CHUNK * self._topk, self._N_gate), dtype=self._c_dtype,
+                    device=self.vault_device)
+                v_down_in = torch.empty(
+                    (CHUNK * self._topk, self._down_w), dtype=self._down_dtype,
+                    device=self.vault_device)
+                v_down_out = torch.empty(
+                    (CHUNK * self._topk, self._K), dtype=self._c_dtype,
+                    device=self.vault_device)
+                v_out = torch.empty(
+                    (CHUNK, self._K), dtype=self._c_dtype,
+                    device=self.vault_device)
+                self._prefill_bufs = (v_gate_up, v_down_in, v_down_out, v_out)
+            v_gate_up, v_down_in, v_down_out, v_out = self._prefill_bufs
+    
+            x_v = h_x[:M].to(self.vault_device, non_blocking=True)
+            tids_v = h_vt[:M].to(self.vault_device, non_blocking=True)
+            tw_v = h_tw[:M].to(self.vault_device, non_blocking=True)
+    
+            lv1 = self.vault_slot_of_dev1[base:base + self.num_experts]
+    
+            def _remap(eids):
+                ve = (eids >= 0) & (eids < self.num_experts)
+                se = eids.clamp(0, self.num_experts - 1).long()
+                return torch.where(ve, lv1[se].clamp_min(0), eids)
+    
+            for s in range(0, M, CHUNK):
+                e = min(M, s + CHUNK)
+                cm = e - s
+                valid_m = cm * self._topk
+    
+                v_out_c = v_out[:cm]
+                v_out_c.zero_()
+    
+                bs1 = _pick_bs(self._w13_tc, valid_m)
+                bs2 = _pick_bs(self._w2_tc, valid_m)
+    
+                sids, eids, npad = moe_align_block_size(
+                    topk_ids=tids_v[s:e], block_size=bs1,
+                    num_experts=self.num_experts,
+                    ignore_invalid_experts=True)[:3]
+                eids = _remap(eids)
+    
+                _hm.humming_forward(
+                    self._w13_cfg, inputs=x_v[s:e], weight=self.pool_w13,
+                    weight_scale=self.pool_s13, outputs=v_gate_up[:valid_m],
+                    sorted_ids=sids, expert_ids=eids,
+                    num_tokens_padded=npad, top_k=self._topk,
+                    compute_config=self._compute_cfg_str,
+                    tuning_config=self._w13_tc_str, valid_shape_m=valid_m,
+                    locks=self._v_locks)
+    
+                w2_in, w2_s, w2_s2 = _hm.may_process_input(
+                    self._w2_cfg, inputs=v_gate_up[:valid_m],
+                    outputs=v_down_in[:valid_m], **self._act_kwargs)
+    
+                if bs2 != bs1:
+                    sids2, eids2, npad2 = moe_align_block_size(
+                        topk_ids=tids_v[s:e], block_size=bs2,
+                        num_experts=self.num_experts,
+                        ignore_invalid_experts=True)[:3]
+                    eids2 = _remap(eids2)
+                else:
+                    sids2, eids2, npad2 = sids, eids, npad
+    
+                _hm.humming_forward(
+                    self._w2_cfg, inputs=w2_in, weight=self.pool_w2,
+                    weight_scale=self.pool_s2, input_scale=w2_s,
+                    input_scale_2=w2_s2, outputs=v_down_out[:valid_m],
+                    sorted_ids=sids2, expert_ids=eids2,
+                    num_tokens_padded=npad2, top_k=1,
+                    compute_config=self._compute_cfg_str,
+                    tuning_config=self._w2_tc_str, valid_shape_m=valid_m,
+                    locks=self._v_locks)
+    
+                moe_fused_mul_sum(
+                    inputs=v_down_out[:valid_m].view(cm, self._topk, self._K),
+                    topk_weights=tw_v[s:e], topk_ids=tids_v[s:e],
+                    expert_map=None, outputs=v_out_c)
+    
+                h_out[s:e].copy_(v_out_c, non_blocking=True)
+    
+            self._ev_done.record(self._prefill_stream)
+    
+        return local_topk_ids
+    
+    def finish_prefill_async(self, output: torch.Tensor, num_tokens: int) -> None:
+        torch.cuda.current_stream(self.device0).wait_event(self._ev_done)
+        self._prefill_out_dev0[:num_tokens].copy_(
+            self._prefill_host_bufs[3][:num_tokens], non_blocking=True)
+        output.add_(self._prefill_out_dev0[:num_tokens])
     def close(self) -> None:
         if self._closed:
             return
@@ -459,7 +614,8 @@ class HummingRemoteVault:
             self.vmb_host = None
         for attr in ("pool_w13", "pool_w2", "pool_s13", "pool_s2",
                      "vault_slot_of_dev0", "vault_slot_of_dev1",
-                     "vault_dev_seq"):
+                     "vault_dev_seq", "_prefill_bufs",
+                     "_prefill_host_bufs", "_prefill_out_dev0"):
             try:
                 setattr(self, attr, None)
             except Exception:

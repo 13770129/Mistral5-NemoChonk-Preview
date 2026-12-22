@@ -21,6 +21,7 @@ def _classify_and_evict_kernel(
     layer_idx, active_n_slots_ptr,
     NUM_EXPERTS: tl.constexpr, BLOCK_S: tl.constexpr, DEMOTE: tl.constexpr,
     HIT_BONUS: tl.constexpr, MAX_BONUS: tl.constexpr,
+    PIN_PREV_STEP: tl.constexpr = False,
 ):
     # Load dynamic pool size so CUDA-graph captures observe growth/shrink.
     n_slots = tl.load(active_n_slots_ptr)
@@ -53,6 +54,7 @@ def _classify_and_evict_kernel(
     INF_KEY: tl.constexpr = 4611686018427387903
     s_base_offs = tl.arange(0, BLOCK_S)
     miss_score = 1 if DEMOTE else cur_step
+    evict_cutoff = cur_step - 1 if PIN_PREV_STEP else cur_step
     for i in range(n_miss):
         best_key = tl.full((), INF_KEY, dtype=tl.int64)
         s0 = 0
@@ -61,7 +63,7 @@ def _classify_and_evict_kernel(
             sm = so < n_slots
             ls = tl.load(last_step_ptr + so, mask=sm, other=cur_step)
             u = tl.load(usage_ptr + so, mask=sm, other=INF_KEY)
-            eligible = sm & (ls < cur_step)
+            eligible = sm & (ls < evict_cutoff)
             key = tl.where(eligible, (u << 16) | so.to(tl.int64), INF_KEY)
             best_key = tl.minimum(best_key, tl.min(key, axis=0))
             s0 += BLOCK_S

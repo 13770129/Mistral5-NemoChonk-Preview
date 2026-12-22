@@ -775,6 +775,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        if self._expert_cache is not None and not self.is_batched() and M > 4096:
+            ws1, ws2, _ = self._workspace_shapes(4096, topk, activation)
+            return (ws1, ws2, (M, self._hidden_dim))
         return self._workspace_shapes(M, topk, activation)
 
     def prepare_buffers(
@@ -997,21 +1000,22 @@ class HummingIndexedExperts(HummingExpertsBase):
         assert not apply_router_weight_on_input
 
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
-        buffers = self.prepare_buffers(
-            workspace13,
-            workspace2,
-            topk_ids.size(0),
-            topk_ids.size(1),
-            activation,
-        )
+        M = topk_ids.size(0)
 
         use_hybrid_cpu = (
             self._expert_cache is not None
             and expert_map is None
-            and not self._uses_post_gemm2_hook(topk_ids.size(0))
+            and not self._uses_post_gemm2_hook(M)
             and self._expert_cache.can_hybrid_decode(
-                topk_ids.size(0), hidden_states.size(-1)
+                M, hidden_states.size(-1)
             )
+        )
+        use_vault_prefill = (
+            not use_hybrid_cpu
+            and self._expert_cache is not None
+            and expert_map is None
+            and not self._uses_post_gemm2_hook(M)
+            and self._expert_cache.can_vault_prefill(M)
         )
         if use_hybrid_cpu:
             if self._pre_dispatched_hit_topk_ids is not None:
@@ -1021,10 +1025,120 @@ class HummingIndexedExperts(HummingExpertsBase):
                 topk_ids = self._expert_cache.prepare_layer_hybrid(
                     self._cache_layer_idx, hidden_states, topk_ids, topk_weights
                 )
+        elif use_vault_prefill:
+            topk_ids = self._expert_cache.prepare_layer_prefill_with_vault(
+                self._cache_layer_idx, hidden_states, topk_ids, topk_weights
+            )
         else:
             self._pre_dispatched_hit_topk_ids = None
             if self._expert_cache is not None:
                 self._expert_cache.prepare_layer(self._cache_layer_idx, topk_ids)
+
+        if (
+            not use_hybrid_cpu
+            and self._expert_cache is not None
+            and expert_map is None
+            and not self._uses_post_gemm2_hook(M)
+            and M > 4096
+        ):
+            # Chunked prefill: reuse the 4096-token workspaces per block.
+            self._expert_cache.maybe_prefetch_next_layer(
+                self._cache_layer_idx, M
+            )
+            if use_vault_prefill:
+                output.zero_()
+            for s in range(0, M, 4096):
+                e = min(M, s + 4096)
+                sub_bufs = self.prepare_buffers(
+                    workspace13,
+                    workspace2,
+                    e - s,
+                    topk_ids.size(1),
+                    activation,
+                )
+                moe_kwargs1, moe_kwargs2, scatter_idx = (
+                    self.prepare_humming_moe_kwargs(
+                        topk_ids=topk_ids[s:e],
+                        expert_map=None,
+                        expert_tokens_meta=None,
+                    )
+                )
+                e1 = moe_kwargs1["expert_ids"]
+                e2 = moe_kwargs2["expert_ids"]
+                re1 = self._expert_cache.remap_expert_ids(
+                    self._cache_layer_idx, e1
+                )
+                moe_kwargs1["expert_ids"] = re1
+                moe_kwargs2["expert_ids"] = (
+                    re1
+                    if e2 is e1
+                    else self._expert_cache.remap_expert_ids(
+                        self._cache_layer_idx, e2
+                    )
+                )
+                w1 = self._expert_cache.pool_w13
+                w2 = self._expert_cache.pool_w2
+                inputs, input_scale, input_scale_2 = self.process_input(
+                    "w13",
+                    inputs=hidden_states[s:e],
+                    input_scale=(
+                        a1q_scale[s:e]
+                        if a1q_scale is not None
+                        else None
+                    ),
+                    quanted_input=sub_bufs.get(
+                        "quanted_gate_up_input", None
+                    ),
+                )
+                self.humming_forward(
+                    "w13",
+                    inputs=inputs,
+                    weight=w1,
+                    input_scale=input_scale,
+                    input_scale_2=input_scale_2,
+                    outputs=sub_bufs["gate_up_output"],
+                    **moe_kwargs1,
+                )
+                inputs, input_scale, input_scale_2 = self.process_input(
+                    "w2",
+                    inputs=sub_bufs["gate_up_output"],
+                    quanted_input=sub_bufs["quanted_down_input"],
+                    activation=activation,
+                    scatter_idx=scatter_idx,
+                )
+                self.humming_forward(
+                    "w2",
+                    inputs=inputs,
+                    weight=w2,
+                    input_scale=input_scale,
+                    input_scale_2=input_scale_2,
+                    outputs=sub_bufs["down_output"].view(
+                        -1, hidden_states.size(-1)
+                    ),
+                    **moe_kwargs2,
+                )
+                moe_fused_mul_sum(
+                    inputs=sub_bufs["down_output"].view(
+                        e - s, topk_ids.size(1), -1
+                    ),
+                    topk_weights=topk_weights[s:e],
+                    topk_ids=topk_ids[s:e],
+                    expert_map=None,
+                    outputs=output[s:e],
+                )
+            if use_vault_prefill:
+                self._expert_cache.finish_layer_prefill_with_vault(
+                    output, M
+                )
+            return
+
+        buffers = self.prepare_buffers(
+            workspace13,
+            workspace2,
+            M,
+            topk_ids.size(1),
+            activation,
+        )
 
         moe_kwargs1, moe_kwargs2, scatter_idx = self.prepare_humming_moe_kwargs(
             topk_ids=topk_ids,
@@ -1033,13 +1147,13 @@ class HummingIndexedExperts(HummingExpertsBase):
         )
 
         if self._expert_cache is not None:
-            e1 = moe_kwargs1['expert_ids']
-            e2 = moe_kwargs2['expert_ids']
+            e1 = moe_kwargs1["expert_ids"]
+            e2 = moe_kwargs2["expert_ids"]
             re1 = self._expert_cache.remap_expert_ids(
                 self._cache_layer_idx, e1
             )
-            moe_kwargs1['expert_ids'] = re1
-            moe_kwargs2['expert_ids'] = (
+            moe_kwargs1["expert_ids"] = re1
+            moe_kwargs2["expert_ids"] = (
                 re1
                 if e2 is e1
                 else self._expert_cache.remap_expert_ids(
@@ -1048,6 +1162,11 @@ class HummingIndexedExperts(HummingExpertsBase):
             )
             w1 = self._expert_cache.pool_w13
             w2 = self._expert_cache.pool_w2
+
+        if not use_hybrid_cpu and self._expert_cache is not None:
+            self._expert_cache.maybe_prefetch_next_layer(
+                self._cache_layer_idx, M
+            )
 
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",
@@ -1091,7 +1210,7 @@ class HummingIndexedExperts(HummingExpertsBase):
         if expert_tokens_meta and expert_tokens_meta.psum_recv_per_rank is not None:
             valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
 
-        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+        if self._uses_post_gemm2_hook(M):
             if valid_tokens is not None:
                 raise NotImplementedError(
                     "post_gemm2_hook does not support deferred-globalization dispatch."
@@ -1104,6 +1223,9 @@ class HummingIndexedExperts(HummingExpertsBase):
             )
             return
 
+        if use_vault_prefill:
+            output.zero_()
+
         moe_fused_mul_sum(
             inputs=buffers["down_output"].view(*topk_ids.shape, -1),
             topk_weights=topk_weights,
@@ -1113,11 +1235,13 @@ class HummingIndexedExperts(HummingExpertsBase):
             num_valid_tokens=valid_tokens,
         )
 
+        if use_vault_prefill:
+            self._expert_cache.finish_layer_prefill_with_vault(output, M)
+
         if use_hybrid_cpu:
             self._expert_cache.finish_layer_hybrid(
-                self._cache_layer_idx, output, topk_ids.size(0)
+                self._cache_layer_idx, output, M
             )
-
 
 class HummingGroupedExperts(HummingExpertsBase):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:

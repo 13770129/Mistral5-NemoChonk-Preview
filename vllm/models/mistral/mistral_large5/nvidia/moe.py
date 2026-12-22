@@ -479,6 +479,26 @@ class MistralLatentMoE(nn.Module):
         routed_output, _ = self.routed_expert_up_proj(routed_output)
         return routed_output
 
+    def _run_shared_experts(self, ffn_input):
+        q = isinstance(ffn_input, QuantizedActivation)
+        n = ffn_input.data.shape[0] if q else ffn_input.shape[0]
+        if n <= 4096:
+            return self.shared_experts(ffn_input)
+        out = []
+        for i in range(0, n, 4096):
+            j = min(n, i + 4096)
+            if q:
+                sub = QuantizedActivation(
+                    data=ffn_input.data[i:j], scale=ffn_input.scale[i:j],
+                    orig_dtype=ffn_input.orig_dtype,
+                    orig_shape=(j - i, *ffn_input.orig_shape[1:]),
+                    quant_key=ffn_input.quant_key,
+                )
+            else:
+                sub = ffn_input[i:j]
+            out.append(self.shared_experts(sub))
+        return torch.cat(out, dim=0)
+
     def forward(
         self,
         ffn_input: torch.Tensor | QuantizedActivation,
@@ -490,7 +510,7 @@ class MistralLatentMoE(nn.Module):
         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if early_routed is not None:
-            shared_output = self.shared_experts(ffn_input)
+            shared_output = self._run_shared_experts(ffn_input)
             routed_input, router_logits = early_routed
             routed_output = self.experts(routed_input, router_logits)
             if scatter is not None:
@@ -510,5 +530,5 @@ class MistralLatentMoE(nn.Module):
             routed_output = scatter(routed_output)
         routed_output = self.routed_expert_norm(routed_output)
         routed_output, _ = self.routed_expert_up_proj(routed_output)
-        shared_output = self.shared_experts(ffn_input)
+        shared_output = self._run_shared_experts(ffn_input)
         return routed_output, shared_output

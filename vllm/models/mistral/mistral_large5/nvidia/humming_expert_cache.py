@@ -150,7 +150,120 @@ class HummingExpertCache:
                 ),
             )
 
+        self._vault_prefill_enabled = os.getenv(
+            "VLLM_HUMMING_VAULT_PREFILL", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self._prefill_prefetch_enabled = os.getenv(
+            "VLLM_HUMMING_PREFILL_PREFETCH", "0"
+        ).strip().lower() not in ("0", "false", "no")
+        self._prefetch_stream = torch.cuda.Stream(device=device)
+        self._prefetch_ev_start = torch.cuda.Event()
+        self._prefetch_ev_done = torch.cuda.Event()
+        self._prefetch_pending_layer: int = -1
+        self._prefetch_active_buf = torch.zeros(
+            (self.num_experts,), dtype=torch.int32, device=device
+        )
+        self._prefetch_slots = torch.empty(
+            (self.num_experts,), dtype=torch.int32, device=device
+        )
+        self._prefetch_experts = torch.empty(
+            (self.num_experts,), dtype=torch.int32, device=device
+        )
+        self._prefetch_count = torch.zeros(
+            (1,), dtype=torch.int32, device=device
+        )
+        if self._remote_vault is not None:
+            self._non_vault_masks = [
+                (self._remote_vault.vault_slot_of_dev0[
+                    l * self.num_experts:(l + 1) * self.num_experts] < 0)
+                .to(torch.int32).contiguous()
+                for l in range(self.num_layers)
+            ]
+        else:
+            self._non_vault_masks = [
+                torch.ones((self.num_experts,), dtype=torch.int32,
+                           device=device)
+                for _ in range(self.num_layers)
+            ]
+
+    def _sync_pending_prefetch(self) -> None:
+        if self._prefetch_pending_layer >= 0:
+            torch.cuda.current_stream(self.device).wait_event(
+                self._prefetch_ev_done
+            )
+            self._prefetch_pending_layer = -1
+
+    def can_vault_prefill(self, num_tokens: int) -> bool:
+        return (
+            self._remote_vault is not None
+            and self._vault_prefill_enabled
+            and num_tokens >= 64
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def prepare_layer_prefill_with_vault(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        local_topk_ids = self._remote_vault.launch_prefill_async(
+            layer_idx, hidden_states, topk_ids, topk_weights
+        )
+        self.prepare_layer(layer_idx, local_topk_ids)
+        return local_topk_ids
+
+    def finish_layer_prefill_with_vault(
+        self, output: torch.Tensor, num_tokens: int
+    ) -> None:
+        self._remote_vault.finish_prefill_async(output, num_tokens)
+
+    def maybe_prefetch_next_layer(
+        self, layer_idx: int, num_tokens: int
+    ) -> None:
+        if (
+            not self._prefill_prefetch_enabled
+            or num_tokens < 1024
+            or layer_idx + 1 >= self.num_layers
+            or self.active_slots < (768 if self._remote_vault is not None else 1152)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        next_l = layer_idx + 1
+        self._sync_pending_prefetch()
+        self._prefetch_ev_start.record(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(self._prefetch_stream):
+            self._prefetch_stream.wait_event(self._prefetch_ev_start)
+            self._prefetch_active_buf.copy_(self._non_vault_masks[next_l])
+            _classify_and_evict_kernel[(1,)](
+                self._prefetch_active_buf, self.slot_of, self.owner,
+                self.usage, self.last_step, self.step,
+                self._prefetch_slots, self._prefetch_experts,
+                self._prefetch_count, self.stats,
+                next_l, self.active_n_slots_dev,
+                NUM_EXPERTS=self.num_experts, BLOCK_S=512, DEMOTE=True,
+                HIT_BONUS=64, MAX_BONUS=512, PIN_PREV_STEP=True,
+                num_warps=4,
+            )
+            _fetch_experts_kernel[(self.fetch_grid,)](
+                self.host_w13_i32[next_l], self.pool_w13_i32,
+                self.w13_elems_i32,
+                self.host_w2_i32[next_l], self.pool_w2_i32,
+                self.w2_elems_i32,
+                self.host_s13_u8[next_l], self.pool_s13_u8,
+                self.s13_elems_u8,
+                self.host_s2_u8[next_l], self.pool_s2_u8,
+                self.s2_elems_u8,
+                self._prefetch_slots, self._prefetch_experts,
+                self._prefetch_count,
+                BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
+            )
+            self._prefetch_ev_done.record(self._prefetch_stream)
+        self._prefetch_pending_layer = next_l
+
     def prepare_layer(self, layer_idx: int, topk_ids: torch.Tensor) -> None:
+        self._sync_pending_prefetch()
         flat_ids = topk_ids.reshape(-1)
         num_routes = flat_ids.numel()
         if num_routes == 0:
@@ -197,6 +310,7 @@ class HummingExpertCache:
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> torch.Tensor:
+        self._sync_pending_prefetch()
         assert self._cpu_moe is not None
         vault_kwargs = {}
         if self._remote_vault is not None:
@@ -349,6 +463,7 @@ class HummingExpertCache:
         return self.active_slots
 
     def shrink_to_free(self, needed_bytes: int) -> int:
+        self._sync_pending_prefetch()
         if self._vmm_pool is None or needed_bytes <= 0:
             return 0
         n_slabs = (
