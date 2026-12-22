@@ -93,7 +93,10 @@ __global__ void hybrid_dispatch_kernel(
     const int32_t* __restrict__ vault_slot_of,
     uint32_t* __restrict__ vault_dev_seq,
     RemoteVaultMailbox* __restrict__ vmb,
-    int64_t* __restrict__ ghost_step
+    int64_t* __restrict__ ghost_step,
+    int64_t* __restrict__ route_counts,
+    int hit_bonus,
+    int max_bonus
 ) {
     __shared__ int s_n_miss;
     __shared__ int s_n_vault;
@@ -132,6 +135,7 @@ __global__ void hybrid_dispatch_kernel(
                     continue;
                 }
                 n_active_routes++;
+                if (route_counts != nullptr) route_counts[layer_base + e] += 8;
                 int s = slot_of[layer_base + e];
                 if (s >= 0) {
                     hit_topk_ids[idx] = e;
@@ -141,8 +145,8 @@ __global__ void hybrid_dispatch_kernel(
                     last_step[s] = cur_step;
                     int64_t old_u = usage[s];
                     int64_t base_u = old_u > cur_step ? old_u : cur_step;
-                    int64_t boosted = base_u + 64;
-                    if (boosted > cur_step + 512) boosted = cur_step + 512;
+                    int64_t boosted = base_u + hit_bonus;
+                    if (boosted > cur_step + max_bonus) boosted = cur_step + max_bonus;
                     usage[s] = boosted;
                 } else if (vault_enabled &&
                            vault_slot_of[layer_base + e] >= 0) {
@@ -277,7 +281,7 @@ __global__ void hybrid_dispatch_kernel(
                         owner[best_slot] = new_owner;
                         slot_of[new_owner] = best_slot;
                         last_step[best_slot] = cur_step;
-                        usage[best_slot] = cur_step + (s_cand_ghost[p] ? 128 : 64);
+                        usage[best_slot] = cur_step + (s_cand_ghost[p] ? max_bonus : hit_bonus);
                         if (ghost_step != nullptr) ghost_step[new_owner] = 0;
                         miss_count[layer_base + e] = 0;
                         fetch_slots[actual] = best_slot;
@@ -489,6 +493,9 @@ void cuda_moe_launch_dispatch(
     const int32_t* vault_slot_of, uint32_t* vault_dev_seq,
     RemoteVaultMailbox* vmb,
     int64_t* ghost_step,
+    int64_t* route_counts,
+    int hit_bonus,
+    int max_bonus,
     void* cuda_stream
 ) {
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
@@ -500,7 +507,8 @@ void cuda_moe_launch_dispatch(
         (int32_t*)fetch_slots, (int32_t*)fetch_experts, (int32_t*)fetch_count,
         layer_idx, num_experts, M, topk, K,
         active_n_slots_ptr, promote_thresh, max_promote,
-        vault_slot_of, vault_dev_seq, vmb, ghost_step
+        vault_slot_of, vault_dev_seq, vmb, ghost_step,
+        route_counts, hit_bonus, max_bonus
     );
 }
 

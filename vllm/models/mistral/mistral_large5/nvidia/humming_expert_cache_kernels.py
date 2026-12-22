@@ -18,10 +18,11 @@ def _mark_active_kernel(
 def _classify_and_evict_kernel(
     active_ptr, slot_of_ptr, owner_ptr, usage_ptr, last_step_ptr, step_ptr,
     fetch_slots_ptr, fetch_experts_ptr, fetch_count_ptr, stats_ptr,
-    layer_idx, active_n_slots_ptr,
+    layer_idx, active_n_slots_ptr, route_counts_ptr,
     NUM_EXPERTS: tl.constexpr, BLOCK_S: tl.constexpr, DEMOTE: tl.constexpr,
     HIT_BONUS: tl.constexpr, MAX_BONUS: tl.constexpr,
     PIN_PREV_STEP: tl.constexpr = False,
+    COUNT_ROUTES: tl.constexpr = False, ROUTE_WEIGHT: tl.constexpr = 1,
 ):
     # Load dynamic pool size so CUDA-graph captures observe growth/shrink.
     n_slots = tl.load(active_n_slots_ptr)
@@ -34,6 +35,10 @@ def _classify_and_evict_kernel(
     tl.store(active_ptr + e_offs, 0)
 
     layer_base = layer_idx * NUM_EXPERTS
+    if COUNT_ROUTES:
+        rc = tl.load(route_counts_ptr + layer_base + e_offs)
+        rc = rc + tl.where(is_active, ROUTE_WEIGHT, 0).to(tl.int64)
+        tl.store(route_counts_ptr + layer_base + e_offs, rc)
     s = tl.load(slot_of_ptr + layer_base + e_offs)
     is_hit = is_active & (s >= 0)
     is_miss = is_active & (s < 0)
@@ -136,20 +141,20 @@ def _fetch_experts_kernel(
         if rem < chunks_w13:
             offs1 = rem * BLOCK_W + tl.arange(0, BLOCK_W)
             m1 = offs1 < w13_elems
-            tl.store(dst_w13_ptr + sl * w13_elems + offs1, tl.load(src_w13_ptr + e * w13_elems + offs1, mask=m1, eviction_policy="evict_first"), mask=m1)
+            tl.store(dst_w13_ptr + sl * w13_elems + offs1, tl.load(src_w13_ptr + e * w13_elems + offs1, mask=m1, eviction_policy="evict_first"), mask=m1, cache_modifier=".wt")
         elif rem < chunks_w13 + chunks_w2:
             r2 = rem - chunks_w13
             offs2 = r2 * BLOCK_W + tl.arange(0, BLOCK_W)
             m2 = offs2 < w2_elems
-            tl.store(dst_w2_ptr + sl * w2_elems + offs2, tl.load(src_w2_ptr + e * w2_elems + offs2, mask=m2, eviction_policy="evict_first"), mask=m2)
+            tl.store(dst_w2_ptr + sl * w2_elems + offs2, tl.load(src_w2_ptr + e * w2_elems + offs2, mask=m2, eviction_policy="evict_first"), mask=m2, cache_modifier=".wt")
         elif rem < chunks_w13 + chunks_w2 + chunks_s13:
             r3 = rem - chunks_w13 - chunks_w2
             offs3 = r3 * BLOCK_S + tl.arange(0, BLOCK_S)
             m3 = offs3 < s13_elems
-            tl.store(dst_s13_ptr + sl * s13_elems + offs3, tl.load(src_s13_ptr + e * s13_elems + offs3, mask=m3, eviction_policy="evict_first"), mask=m3)
+            tl.store(dst_s13_ptr + sl * s13_elems + offs3, tl.load(src_s13_ptr + e * s13_elems + offs3, mask=m3, eviction_policy="evict_first"), mask=m3, cache_modifier=".wt")
         else:
             r4 = rem - chunks_w13 - chunks_w2 - chunks_s13
             offs4 = r4 * BLOCK_S + tl.arange(0, BLOCK_S)
             m4 = offs4 < s2_elems
-            tl.store(dst_s2_ptr + sl * s2_elems + offs4, tl.load(src_s2_ptr + e * s2_elems + offs4, mask=m4, eviction_policy="evict_first"), mask=m4)
+            tl.store(dst_s2_ptr + sl * s2_elems + offs4, tl.load(src_s2_ptr + e * s2_elems + offs4, mask=m4, eviction_policy="evict_first"), mask=m4, cache_modifier=".wt")
         c += num_progs

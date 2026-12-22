@@ -128,6 +128,7 @@ class HummingRemoteVault:
         device0: torch.device,
         vault_dev_idx: int = 1,
         max_vram_gib: float = 21.5,
+        hot_order: list[tuple[int, int]] | None = None,
     ) -> None:
         self._closed = False
         self.lib = _load_or_build_lib()
@@ -178,6 +179,19 @@ class HummingRemoteVault:
         )
         cursors = [0] * self.num_layers
         next_slot = 0
+        # Hot experts (e.g., Zipfian-ranked) take priority over round-robin.
+        used_hot = False
+        if hot_order:
+            for l, e in hot_order:
+                if next_slot >= n_slots:
+                    break
+                if 0 <= l < self.num_layers and 0 <= e < self.num_experts:
+                    key = l * self.num_experts + e
+                    if int(flat_slots[key]) < 0 and int(
+                            vault_slot_of_cpu[key]) < 0:
+                        vault_slot_of_cpu[key] = next_slot
+                        next_slot += 1
+                        used_hot = True
         while next_slot < n_slots:
             any_left = False
             for l in range(self.num_layers):
@@ -187,9 +201,10 @@ class HummingRemoteVault:
                     if next_slot < n_slots:
                         e = cands[l][cursor]
                         cursors[l] = cursor + 1
-                        vault_slot_of_cpu[
-                            l * self.num_experts + e] = next_slot
-                        next_slot += 1
+                        key = l * self.num_experts + e
+                        if int(vault_slot_of_cpu[key]) < 0:
+                            vault_slot_of_cpu[key] = next_slot
+                            next_slot += 1
             if not any_left:
                 break
         self.n_slots = next_slot
@@ -279,9 +294,10 @@ class HummingRemoteVault:
         atexit.register(self.close)
         logger.info(
             "HummingRemoteVault active on cuda:%d: %d/%d experts "
-            "(budget %.1f GiB, %d slots)", self.vault_dev_idx,
+            "(budget %.1f GiB, %d slots) (%s)", self.vault_dev_idx,
             self.n_slots, total_cands,
-            self.max_vram_gib - _VAULT_RESERVE_GIB, self.n_slots)
+            self.max_vram_gib - _VAULT_RESERVE_GIB, self.n_slots,
+            "Zipfian" if used_hot else "round-robin")
 
     def _capture_graphs(self, template_fe: torch.Tensor) -> None:
         self._graphs = {}

@@ -171,7 +171,8 @@ def _load_or_build_lib() -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
     ]
     lib.cuda_moe_launch_dispatch.restype = None
 
@@ -206,6 +207,8 @@ class HummingCpuMoe:
         self.num_threads = int(num_threads)
         self.promote_thresh = int(os.getenv("VLLM_HUMMING_CPU_PROMOTE_THRESH", "2"))
         self.max_promote = int(os.getenv("VLLM_HUMMING_CPU_PROMOTE_MAX", "2"))
+        self.hit_bonus = int(os.getenv('VLLM_HUMMING_HIT_BONUS', '32'))
+        self.max_bonus = int(os.getenv('VLLM_HUMMING_MAX_BONUS', '128'))
 
         dev_ptr = ctypes.c_void_p()
         host_ptr = self.lib.cuda_moe_alloc_mailbox(ctypes.byref(dev_ptr))
@@ -272,6 +275,7 @@ class HummingCpuMoe:
         vault_dev_seq: torch.Tensor | None = None,
         vmb_dev0: int | None = None,
         ghost_step: torch.Tensor | None = None,
+        route_counts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         M, topk = int(topk_ids.size(0)), int(topk_ids.size(1))
         x = hidden_states if (hidden_states.is_contiguous() and hidden_states.dtype == torch.bfloat16) else hidden_states.to(torch.bfloat16).contiguous()
@@ -297,6 +301,8 @@ class HummingCpuMoe:
             ),
             ctypes.c_void_p(vmb_dev0 if vmb_dev0 is not None else 0),
             ctypes.c_void_p(ghost_step.data_ptr() if ghost_step is not None else 0),
+            ctypes.c_void_p(route_counts.data_ptr() if route_counts is not None else 0),
+            self.hit_bonus, self.max_bonus,
             stream,
         )
         return hit_ids

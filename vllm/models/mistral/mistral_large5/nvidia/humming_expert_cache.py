@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import json
 import os
+import time
 from typing import Any
 
+import numpy as np
 import torch
 
 import vllm.utils.humming as _hm
@@ -22,6 +25,25 @@ from vllm.models.mistral.mistral_large5.nvidia.humming_vmm_pool import (
 from vllm.triton_utils import triton
 
 logger = init_logger(__name__)
+
+
+def _load_hot_profile(path: str, num_layers: int, num_experts: int
+                      ) -> list[tuple[int, int]] | None:
+    """Load a Zipfian hot-expert profile into (layer, expert) order."""
+    try:
+        arr = np.load(path)
+    except Exception:
+        logger.warning("Failed to load hot profile %s", path)
+        return None
+    if arr.size != num_layers * num_experts:
+        logger.warning(
+            "Hot profile %s has %d entries, expected %d", path, arr.size,
+            num_layers * num_experts)
+        return None
+    arr = arr.reshape(num_layers, num_experts)
+    order = np.argsort(-arr.reshape(-1), kind='stable')
+    return [(int(idx // num_experts), int(idx % num_experts))
+            for idx in order]
 
 
 class HummingExpertCache:
@@ -42,6 +64,10 @@ class HummingExpertCache:
 
         w13_0, w2_0, s13_0, s2_0 = layers_data[0]
         self.num_experts = int(w13_0.shape[0])
+        hp = os.getenv('VLLM_HUMMING_HOT_PROFILE', '').strip()
+        self._hot_order = (
+            _load_hot_profile(hp, self.num_layers, self.num_experts)
+            if hp else None)
 
         if elastic_max_slots > n_slots:
             self._vmm_pool = HummingVmmPool(
@@ -91,8 +117,11 @@ class HummingExpertCache:
 
         n_init = min(self.active_slots, self.num_layers * self.num_experts)
         for slot in range(n_init):
-            l_idx = slot % self.num_layers
-            e_idx = slot // self.num_layers
+            if self._hot_order is not None:
+                l_idx, e_idx = self._hot_order[slot]
+            else:
+                l_idx = slot % self.num_layers
+                e_idx = slot // self.num_layers
             w13, w2, s13, s2 = layers_data[l_idx]
             self.pool_w13[slot].copy_(w13[e_idx], non_blocking=True)
             self.pool_w2[slot].copy_(w2[e_idx], non_blocking=True)
@@ -132,6 +161,19 @@ class HummingExpertCache:
                 n_threads = int(os.getenv('VLLM_HUMMING_CPU_THREADS', '12'))
                 self._cpu_moe = HummingCpuMoe(layers_data, n1=n1, k1=k1, device=device, num_threads=n_threads)
 
+        self._hit_bonus = int(os.getenv('VLLM_HUMMING_HIT_BONUS', '32'))
+        self._max_bonus = int(os.getenv('VLLM_HUMMING_MAX_BONUS', '128'))
+        self._freq_dump_path = os.getenv(
+            'VLLM_HUMMING_FREQ_DUMP', '').strip()
+        if self._freq_dump_path:
+            self.route_counts = torch.zeros(
+                (self.num_layers * self.num_experts,), dtype=torch.int64,
+                device=device)
+            self._last_freq_dump = time.monotonic()
+            atexit.register(self._dump_route_counts)
+        else:
+            self.route_counts = None
+
         self._remote_vault = None
         if (
             self._cpu_moe is not None
@@ -150,6 +192,7 @@ class HummingExpertCache:
                 max_vram_gib=float(
                     os.getenv("VLLM_HUMMING_VAULT_MAX_VRAM_GIB", "21.5")
                 ),
+                hot_order=self._hot_order,
             )
 
         self._vault_prefill_enabled = os.getenv(
@@ -159,7 +202,7 @@ class HummingExpertCache:
             "VLLM_HUMMING_PREFILL_PREFETCH", "0"
         ).strip().lower() not in ("0", "false", "no")
         self._async_promo_enabled = os.getenv("VLLM_HUMMING_ASYNC_PROMO", "1").strip().lower() not in ("0", "false", "no")
-        self._promo_stream = torch.cuda.Stream(device=device)
+        self._promo_stream = torch.cuda.Stream(device=device, priority=-1)
         self._promo_ev_start = torch.cuda.Event()
         self._promo_ev_done = torch.cuda.Event()
         self._prefetch_stream = torch.cuda.Stream(device=device)
@@ -248,9 +291,11 @@ class HummingExpertCache:
                 self._prefetch_slots, self._prefetch_experts,
                 self._prefetch_count, self.stats,
                 next_l, self.active_n_slots_dev,
+                self.route_counts if self.route_counts is not None
+                else self.stats,
                 NUM_EXPERTS=self.num_experts, BLOCK_S=512, DEMOTE=True,
-                HIT_BONUS=64, MAX_BONUS=512, PIN_PREV_STEP=True,
-                num_warps=4,
+                HIT_BONUS=self._hit_bonus, MAX_BONUS=self._max_bonus,
+                PIN_PREV_STEP=True, num_warps=4,
             )
             _fetch_experts_kernel[(self.async_fetch_grid,)](
                 self.host_w13_i32[next_l], self.pool_w13_i32,
@@ -279,11 +324,16 @@ class HummingExpertCache:
             flat_ids, self.active_buf, num_routes, NUM_EXPERTS=self.num_experts, BLOCK_R=256, num_warps=4,
         )
         _classify_and_evict_kernel[(1,)](
-            self.active_buf, self.slot_of, self.owner, self.usage, self.last_step, self.step,
-            self.fetch_slots, self.fetch_experts, self.fetch_count, self.stats,
-            layer_idx, self.active_n_slots_dev,
+            self.active_buf, self.slot_of, self.owner, self.usage,
+            self.last_step, self.step,
+            self.fetch_slots, self.fetch_experts, self.fetch_count,
+            self.stats, layer_idx, self.active_n_slots_dev,
+            self.route_counts if self.route_counts is not None
+            else self.stats,
             NUM_EXPERTS=self.num_experts, BLOCK_S=512, DEMOTE=demote,
-            HIT_BONUS=64, MAX_BONUS=512, num_warps=4,
+            HIT_BONUS=self._hit_bonus, MAX_BONUS=self._max_bonus,
+            COUNT_ROUTES=(self.route_counts is not None),
+            ROUTE_WEIGHT=(1 if demote else 8), num_warps=4,
         )
         _fetch_experts_kernel[(self.fetch_grid,)](
             self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
@@ -293,6 +343,11 @@ class HummingExpertCache:
             self.fetch_slots, self.fetch_experts, self.fetch_count,
             BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
         )
+        if (self.route_counts is not None and demote
+                and not torch.cuda.is_current_stream_capturing()
+                and time.monotonic() - self._last_freq_dump >= 5.0):
+            self._last_freq_dump = time.monotonic()
+            self._dump_route_counts()
 
     def remap_expert_ids(self, layer_idx: int, expert_ids: torch.Tensor) -> torch.Tensor:
         base = layer_idx * self.num_experts
@@ -343,6 +398,7 @@ class HummingExpertCache:
             fetch_experts=self.fetch_experts,
             fetch_count=self.fetch_count,
             active_n_slots_dev=self.active_n_slots_dev,
+            route_counts=self.route_counts,
             **vault_kwargs,
         )
         if self._async_promo_enabled and self._cpu_moe.max_promote > 0:
@@ -386,6 +442,19 @@ class HummingExpertCache:
         if self._cpu_moe.max_promote > 0 and self._async_promo_enabled:
             torch.cuda.current_stream(self.device).wait_event(self._promo_ev_done)
 
+    def _dump_route_counts(self) -> None:
+        if self.route_counts is None or not self._freq_dump_path:
+            return
+        try:
+            counts = self.route_counts.view(
+                self.num_layers, self.num_experts).cpu().numpy()
+            tmp = self._freq_dump_path + '.tmp.npy'
+            np.save(tmp, counts)
+            os.replace(tmp, self._freq_dump_path)
+        except Exception:
+            logger.exception("Failed to dump route counts to %s",
+                            self._freq_dump_path)
+
     def _invalidate_tail_slots(self, new_slots: int, old_slots: int) -> None:
         _invalidate_tail_slots_kernel[(1,)](
             self.slot_of, self.owner, self.usage, self.last_step,
@@ -425,23 +494,36 @@ class HummingExpertCache:
                 num_layers = self.num_layers
                 num_experts = self.num_experts
                 pairs = [[] for _ in range(num_layers)]
+                hot_iter = (
+                    iter(self._hot_order)
+                    if self._hot_order is not None else None)
                 for s in range(old_active, new_active):
                     if owner_list[s] >= 0:
                         continue
-                    l = s % num_layers
-                    e = s // num_layers
-                    while e < num_experts:
-                        key = l * num_experts + e
-                        if slot_list[key] < 0 and (
-                            vault_list is None or vault_list[key] < 0
-                        ):
+                    if hot_iter is not None:
+                        for l, e in hot_iter:
+                            key = l * num_experts + e
+                            if slot_list[key] < 0 and (
+                                vault_list is None or vault_list[key] < 0
+                            ):
+                                break
+                        else:
                             break
-                        l += 1
-                        if l == num_layers:
-                            l = 0
-                            e += 1
-                    if e >= num_experts:
-                        break
+                    else:
+                        l = s % num_layers
+                        e = s // num_layers
+                        while e < num_experts:
+                            key = l * num_experts + e
+                            if slot_list[key] < 0 and (
+                                vault_list is None or vault_list[key] < 0
+                            ):
+                                break
+                            l += 1
+                            if l == num_layers:
+                                l = 0
+                                e += 1
+                        if e >= num_experts:
+                            break
                     pairs[l].append((s, e))
                     slot_list[key] = s
                     owner_list[s] = key
