@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import dataclasses
+import os
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -55,6 +57,80 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+_MD_REUSE = os.environ.get("VLLM_MAMBA_MD_REUSE", "1")
+
+
+class MDReuse:
+    """Metadata of the Mamba-type KV cache groups from the last qualifying step.
+
+    A FULL-graph decode step's Mamba builders stage buffers that depend only on
+    the batch's request slots and the groups' block-table rows; `key` holds
+    both for the step that last ran the builders. Any other step that runs
+    them clears the saved state first, because it rewrites their buffers.
+    """
+
+    __slots__ = ("key", "saved", "refresh", "num_checked")
+
+    def __init__(self) -> None:
+        self.key: Any = None
+        self.saved: dict[int, dict[str, Any]] = {}
+        # Speculative decoding: the builders' accepted-token buffers,
+        # restaged on every reuse.
+        self.refresh: list[torch.Tensor] = []
+        self.num_checked = 0
+
+    def clear(self) -> None:
+        self.key = None
+        self.saved = {}
+        self.refresh = []
+
+
+def _md_snapshot(
+    saved: dict[int, dict[str, Any]],
+) -> dict[int, dict[str, dict[str, Any]]]:
+    """Check mode: the tensor fields' values before the builders run again."""
+    snap: dict[int, dict[str, dict[str, Any]]] = {}
+    for group_id, by_layer in saved.items():
+        snap[group_id] = {}
+        seen: dict[int, dict[str, Any]] = {}
+        for layer_name, metadata in by_layer.items():
+            if id(metadata) not in seen:
+                seen[id(metadata)] = {
+                    f.name: (v.clone() if isinstance(v, torch.Tensor) else v)
+                    for f in dataclasses.fields(metadata)
+                    for v in [getattr(metadata, f.name)]
+                }
+            snap[group_id][layer_name] = seen[id(metadata)]
+    return snap
+
+
+def _md_compare(
+    snap: dict[int, dict[str, dict[str, Any]]],
+    attn_metadata: dict[str, Any],
+) -> None:
+    for group_id, by_layer in snap.items():
+        for layer_name, old in by_layer.items():
+            new = attn_metadata[layer_name]
+            for name, a in old.items():
+                b = getattr(new, name)
+                if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+                    same = (
+                        isinstance(a, torch.Tensor)
+                        and isinstance(b, torch.Tensor)
+                        and a.shape == b.shape
+                        and a.dtype == b.dtype
+                        and bool(torch.equal(a, b))
+                    )
+                elif isinstance(a, (int, bool, str, type(None))):
+                    same = a == b
+                else:
+                    continue
+                assert same, (
+                    f"mamba-md-reuse: group {group_id} layer {layer_name} "
+                    f"field {name} differs from the reused metadata: "
+                    f"{a} vs {b}"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,7 +609,25 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    md_reuse: MDReuse | None = None,
+    md_reuse_key: Any = None,
 ) -> dict[str, Any]:
+    hit = False
+    snap = None
+    accepted = getattr(model_specific_attn_metadata, "num_accepted_tokens", None)
+    if md_reuse is not None:
+        hit = md_reuse_key is not None and md_reuse.key == md_reuse_key
+        if hit and md_reuse.refresh:
+            torch._foreach_copy_(
+                md_reuse.refresh,
+                [accepted[: dst.shape[0]] for dst in md_reuse.refresh],
+                non_blocking=True,
+            )
+        if hit and _MD_REUSE == "check":
+            snap = _md_snapshot(md_reuse.saved)
+            hit = False
+        if not hit:
+            md_reuse.clear()
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
         # FULL graphs include inactive padded requests. Their prompt lengths
@@ -562,6 +656,16 @@ def build_attn_metadata(
         groups = groups_with_metadata_builders(attn_groups[i])
         if not groups:
             continue
+        if hit:
+            assert md_reuse is not None
+            if i in md_reuse.saved:
+                attn_metadata.update(md_reuse.saved[i])
+                continue
+        save = (
+            md_reuse is not None
+            and md_reuse_key is not None
+            and all(isinstance(g.kv_cache_spec, MambaSpec) for g in groups)
+        )
         block_table = block_tables[i]
         slot_mapping = slot_mappings[i]
         # Per-group causal for hybrid drafters (mixed SWA/full attention).
@@ -641,5 +745,45 @@ def build_attn_metadata(
                 cached_metadata[reuse_key] = metadata
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
+            if save:
+                assert md_reuse is not None
+                by_layer = md_reuse.saved.setdefault(i, {})
+                for layer_name in attn_group.layer_names:
+                    by_layer[layer_name] = metadata
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
+    if md_reuse is not None:
+        if not hit:
+            md_reuse.key = md_reuse_key
+            if md_reuse_key is not None and accepted is not None:
+                # The buffers the saved metadata reads its accepted-token counts
+                # from.
+                seen: set[int] = set()
+                for by_layer in md_reuse.saved.values():
+                    for metadata in by_layer.values():
+                        dst = getattr(metadata, "num_accepted_tokens", None)
+                        if dst is None or dst.data_ptr() in seen:
+                            continue
+                        seen.add(dst.data_ptr())
+                        if (
+                            dst.data_ptr() == accepted.data_ptr()
+                            or dst.shape[0] > accepted.shape[0]
+                            or dst.dtype != accepted.dtype
+                        ):
+                            # Not staged into a builder buffer: nothing a later
+                            # step could refresh.
+                            md_reuse.clear()
+                            break
+                        md_reuse.refresh.append(dst)
+                    if md_reuse.key is None:
+                        break
+        if snap is not None:
+            _md_compare(snap, attn_metadata)
+            md_reuse.num_checked += 1
+            if md_reuse.num_checked in (100, 2000) or (
+                md_reuse.num_checked % 20000 == 0
+            ):
+                logger.info(
+                    "mamba-md-reuse: %d reuses checked against a rebuild",
+                    md_reuse.num_checked,
+                )
     return attn_metadata

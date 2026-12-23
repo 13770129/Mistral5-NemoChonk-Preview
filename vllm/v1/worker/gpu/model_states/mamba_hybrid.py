@@ -20,8 +20,12 @@ from vllm.v1.attention.backends.short_conv_attn import (
     ShortConvAttentionMetadataBuilder,
 )
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.worker.gpu.attn_utils import (
+    _MD_REUSE,
+    MDReuse,
+    build_attn_metadata,
+)
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -115,6 +119,20 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        self._md_block_tables: BlockTables | None = None
+        self._md_mamba_groups: tuple[int, ...] = ()
+        self._md_reuse = (
+            MDReuse()
+            if _MD_REUSE != "0"
+            and not self.cache_config.use_replayssm
+            and not self._use_replayssm_trackers
+            and self.recoverssm is None
+            and not (
+                vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.enable_adaptive_verification
+            )
+            else None
+        )
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -147,6 +165,16 @@ class MambaHybridModelState(DefaultModelState):
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
+        self._md_block_tables = block_tables
+        self._md_mamba_groups = tuple(
+            i
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
+            if any(
+                isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values()
+            )
+        )
+        if self._md_reuse is not None:
+            self._md_reuse.clear()
         if self.cache_config.use_replayssm:
             assign_replayssm_decode_planners(
                 kv_cache_config,
@@ -285,6 +313,7 @@ class MambaHybridModelState(DefaultModelState):
         # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        num_decode_draft_tokens_np = None
         if not for_capture and self.num_speculative_tokens > 0:
             accepted_batch = self._mamba_num_accepted_tokens_batch
             if accepted_batch is None:
@@ -347,6 +376,63 @@ class MambaHybridModelState(DefaultModelState):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
+        md_reuse_key = None
+        n = input_batch.num_reqs
+        if (
+            self._md_reuse is not None
+            and self._md_block_tables is not None
+            and cudagraph_mode == CUDAGraphMode.FULL
+            and not for_capture
+            and n > 0
+            and not input_batch.has_prefill
+            and int(seq_lens_cpu_upper_bound[:n].min()) > 1
+            and (
+                (max_query_len == 1 and input_batch.num_tokens == n)
+                if num_decode_draft_tokens_np is None
+                else bool((num_decode_draft_tokens_np[:n] >= 0).all())
+            )
+            and getattr(input_batch, "num_admitted_draft_tokens", None) is None
+        ):
+            versions = self._md_block_tables.md_group_versions
+            key_parts = [
+                id(attn_groups),
+                num_reqs,
+                num_tokens,
+                n,
+                input_batch.idx_mapping_np.tobytes(),
+                input_batch.query_start_loc_np[: n + 1].tobytes(),
+                tuple(versions[g] for g in self._md_mamba_groups),
+                None
+                if num_decode_draft_tokens_np is None
+                else (
+                    input_batch.num_scheduled_tokens.tobytes(),
+                    num_decode_draft_tokens_np.tobytes(),
+                ),
+            ]
+            if self.prefix_caching:
+                ctx = self._mamba_ctx
+                assert ctx is not None
+                qsl = input_batch.query_start_loc_np
+                computed = input_batch.num_computed_tokens_np
+                lag = (
+                    self.num_speculative_tokens
+                    if self.num_speculative_tokens > 0
+                    and self.vllm_config.scheduler_config.async_scheduling
+                    else 0
+                )
+                slots = []
+                for i in range(n):
+                    qlen = qsl[i + 1] - qsl[i]
+                    hi = (computed[i] + qlen - 1) // ctx.block_size
+                    lo = max(computed[i] - lag + qlen - 1, 0) // ctx.block_size
+                    if lo != hi:
+                        break
+                    slots.append(hi)
+                else:
+                    key_parts.extend([id(ctx), tuple(slots)])
+                    md_reuse_key = tuple(key_parts)
+            else:
+                md_reuse_key = tuple(key_parts)
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -365,6 +451,8 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
+            md_reuse=self._md_reuse,
+            md_reuse_key=md_reuse_key,
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

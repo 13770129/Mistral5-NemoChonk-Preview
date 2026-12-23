@@ -61,6 +61,9 @@ class BlockTables:
 
         self.num_kv_cache_groups = len(self.block_sizes)
         assert len(max_num_blocks_per_group) == self.num_kv_cache_groups
+        # Bumped whenever a row of the group's table is written, so consumers
+        # can tell whether a batch's rows still hold what they last read.
+        self.md_group_versions = [0] * self.num_kv_cache_groups
         if slot_mapping_enabled is None:
             slot_mapping_enabled = [True] * self.num_kv_cache_groups
         assert len(slot_mapping_enabled) == self.num_kv_cache_groups
@@ -158,6 +161,8 @@ class BlockTables:
                 )
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
+            if overwrite or block_ids:
+                self.md_group_versions[i] += 1
 
     def apply_staged_writes(self) -> None:
         if self.num_kv_cache_groups == 0:
