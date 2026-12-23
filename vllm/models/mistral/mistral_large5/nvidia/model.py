@@ -21,12 +21,16 @@ from typing import ClassVar, cast
 
 import regex as re
 import os
+import numpy as np
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
+
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.distributed import (
     get_pp_group,
     tensor_model_parallel_all_reduce,
@@ -1178,6 +1182,13 @@ class MistralLarge5ForCausalLM(
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.quant_config = vllm_config.quant_config
+        self._split_lm_head = None
+        self._use_fp64_gumbel = bool(
+            vllm_config.model_config.use_fp64_gumbel
+        )
+        self._max_num_reqs = int(
+            vllm_config.scheduler_config.max_num_seqs
+        )
         self.model = MistralLarge5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -1308,6 +1319,12 @@ class MistralLarge5ForCausalLM(
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if self._split_lm_head is not None:
+            logits = self._split_lm_head.forward_full(hidden_states)
+            sc = self.logits_processor.soft_cap
+            if sc is not None:
+                logits = sc * torch.tanh(logits / sc)
+            return logits
         df12_w = getattr(self.lm_head, "_df12_weight", None)
         if df12_w is not None:
             from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
@@ -1319,6 +1336,135 @@ class MistralLarge5ForCausalLM(
                 logits = sc * torch.tanh(logits / sc)
             return logits
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def try_split_lm_head_sample(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch,
+        sampler,
+        rejection_sampler,
+        speculator,
+    ):
+        if (
+            self._split_lm_head is None
+            or rejection_sampler is None
+            or speculator is None
+        ):
+            return None
+        if self.logits_processor.soft_cap is not None:
+            return None
+        if input_batch.num_reqs == 0 or input_batch.num_draft_tokens == 0:
+            return None
+        if (
+            not rejection_sampler.use_exact_ze
+            or rejection_sampler.watermark_key is not None
+            or rejection_sampler.synthetic_conditional_rates is not None
+            or rejection_sampler.fly_window_size != 0
+        ):
+            return None
+        if getattr(rejection_sampler, "enable_adaptive_verification", False):
+            return None
+        if (
+            sampler is None
+            or sampler.compute_nans
+            or sampler.return_sampling_mask
+            or sampler.trace_replay_state is not None
+        ):
+            return None
+        idx_mapping_np = input_batch.idx_mapping_np
+        if sampler.get_logprobs_dims(idx_mapping_np) is not None:
+            return None
+        if np.any(sampler.has_extra_logits_proc[idx_mapping_np]):
+            return None
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        ):
+            return None
+        if input_batch.expanded_idx_mapping.shape[0] != hidden_states.shape[0]:
+            return None
+        m = hidden_states.shape[0]
+        if m <= 0 or m > self._split_lm_head.max_rows:
+            return None
+        if hidden_states.shape[1] != self._split_lm_head.K:
+            return None
+        from vllm.v1.worker.gpu.input_batch import (
+            get_num_sampled_and_rejected,
+        )
+        from vllm.v1.worker.gpu.sample.output import SamplerOutput
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+            gather_draft_sampled,
+        )
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+            _exact_ze_verify_kernel,
+        )
+
+        draft_sampled, pos = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            sampler.req_states.prefill_len.gpu,
+        )
+        min_p_np = sampler.sampling_states.min_p.np[idx_mapping_np]
+        temp_np = sampler.sampling_states.temperature.np[idx_mapping_np]
+        has_min_p = bool(np.any((min_p_np > 0.0) & (temp_np != 0.0)))
+        min_p = sampler.sampling_states.min_p.gpu if has_min_p else None
+        logger.info_once(
+            "VLLM_SPLIT_VOCAB_LM_HEAD fast compact decode path active "
+            "(M=%d, max_rows=%d)",
+            m,
+            self._split_lm_head.max_rows,
+        )
+        best_tok, best_val = self._split_lm_head.exact_ze_argmax(
+            hidden_states,
+            input_batch.expanded_idx_mapping,
+            sampler.sampling_states.temperature.gpu,
+            sampler.sampling_states.seeds.gpu,
+            pos,
+            min_p,
+            has_min_p,
+            sampler.use_fp64_gumbel,
+        )
+        sampled = draft_sampled.new_empty(
+            input_batch.num_reqs,
+            rejection_sampler.num_speculative_steps + 1,
+            dtype=torch.int64,
+        )
+        num_sampled = sampled.new_empty(
+            input_batch.num_reqs, dtype=torch.int32
+        )
+        best_tok_col = best_tok.view(m, 1)
+        best_val_col = best_val.view(m, 1)
+        _exact_ze_verify_kernel[(input_batch.num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            draft_sampled,
+            best_val_col,
+            best_val_col.stride(0),
+            best_tok_col,
+            best_tok_col.stride(0),
+            input_batch.cu_num_logits,
+            1,
+            PADDED_VOCAB_NUM_BLOCKS=1,
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=None,
+        )
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -1377,21 +1523,72 @@ class MistralLarge5ForCausalLM(
             )
             w = self.lm_head.weight.data
             orig_mb = w.numel() * 2 / (1024 * 1024)
-            df12_w = compress_bf16_to_df12(w)
-            self.lm_head._df12_weight = df12_w
-            self.lm_head.weight = nn.Parameter(
-                torch.empty((0, w.shape[1]), dtype=w.dtype, device=w.device),
-                requires_grad=False,
-            )
-            del w
-            torch.cuda.empty_cache()
-            logger.info(
-                "VLLM_DFLOAT11_LM_HEAD=1: bit-exact DF12 lm_head "
-                "%.1f MiB -> %.1f MiB (saved %.1f MiB)",
-                orig_mb,
-                df12_w.nbytes / (1024 * 1024),
-                orig_mb - df12_w.nbytes / (1024 * 1024),
-            )
+            split_env = os.environ.get(
+                "VLLM_SPLIT_VOCAB_LM_HEAD", ""
+            ).strip().lower()
+            if (
+                split_env in ("1", "true", "yes")
+                and torch.accelerator.device_count() >= 2
+                and w.shape[0] % 2 == 0
+                and (w.shape[0] // 2) % 8192 == 0
+            ):
+                from vllm.models.mistral.mistral_large5.nvidia.split_lm_head import (
+                    SplitDF12LMHead,
+                    split_df12_weight,
+                )
+                half = w.shape[0] // 2
+                max_rows = int(
+                    os.environ.get(
+                        "VLLM_SPLIT_VOCAB_LM_HEAD_MAX_ROWS", "16"
+                    )
+                )
+                lo, hi = split_df12_weight(w, torch.device("cuda", 1))
+                self._split_lm_head = SplitDF12LMHead(
+                    lo,
+                    hi,
+                    w.device,
+                    torch.device("cuda", 1),
+                    self._use_fp64_gumbel,
+                    max_rows,
+                    self._max_num_reqs,
+                )
+                self.lm_head._df12_weight = lo
+                self.lm_head._df12_split = self._split_lm_head
+                self.lm_head.weight = nn.Parameter(
+                    torch.empty((0, w.shape[1]), dtype=w.dtype,
+                               device=w.device),
+                    requires_grad=False,
+                )
+                del w
+                torch.accelerator.empty_cache()
+                logger.info(
+                    "VLLM_SPLIT_VOCAB_LM_HEAD=1: bit-exact DF12 lm_head "
+                    "split [0..%d) lo %.1f MiB GPU0 + [%d..%d) hi "
+                    "%.1f MiB GPU1 (saved %.1f MiB GPU0)",
+                    half,
+                    lo.nbytes / (1024 * 1024),
+                    half,
+                    2 * half,
+                    hi.nbytes / (1024 * 1024),
+                    orig_mb - lo.nbytes / (1024 * 1024),
+                )
+            else:
+                df12_w = compress_bf16_to_df12(w)
+                self.lm_head._df12_weight = df12_w
+                self.lm_head.weight = nn.Parameter(
+                    torch.empty((0, w.shape[1]), dtype=w.dtype,
+                               device=w.device),
+                    requires_grad=False,
+                )
+                del w
+                torch.accelerator.empty_cache()
+                logger.info(
+                    "VLLM_DFLOAT11_LM_HEAD=1: bit-exact DF12 lm_head "
+                    "%.1f MiB -> %.1f MiB (saved %.1f MiB)",
+                    orig_mb,
+                    df12_w.nbytes / (1024 * 1024),
+                    orig_mb - df12_w.nbytes / (1024 * 1024),
+                )
         df12_trunk = os.environ.get('VLLM_DFLOAT11_TRUNK', '').strip().lower()
         if df12_trunk in ('1', 'true', 'all', 'wqkv'):
             from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (

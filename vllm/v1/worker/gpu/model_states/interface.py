@@ -273,6 +273,25 @@ class ModelState(ABC):
         """Project the sampled hidden states to the logits fed to the sampler."""
         return cast(Any, self.model).compute_logits(hidden_states)
 
+    def try_split_lm_head_sample(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: Any,
+        sampler: Any,
+        rejection_sampler: Any,
+        speculator: Any,
+    ) -> Any:
+        """Optional model-specific split-lm-head sampling; None means skip."""
+        model = self.model
+        hook = getattr(model, "try_split_lm_head_sample", None)
+        if hook is None and hasattr(model, "get_language_model"):
+            hook = getattr(
+                model.get_language_model(), "try_split_lm_head_sample", None
+            )
+        if hook is None:
+            return None
+        return hook(hidden_states, input_batch, sampler, rejection_sampler, speculator)
+
     def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
         """Run a model-specific sampler profiling pass.
 

@@ -150,6 +150,7 @@ def _exact_ze_target_argmax_kernel(
     # [num_logits]
     row_max_ptr,
     vocab_size,
+    vocab_offset,
     BLOCK_SIZE: tl.constexpr,
     USE_FP64: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr = False,
@@ -190,7 +191,7 @@ def _exact_ze_target_argmax_kernel(
             )
     value, idx = gumbel_noised_argmax(
         target_logits,
-        block_offsets,
+        vocab_offset + block_offsets,
         mask,
         seed,
         pos,
@@ -203,7 +204,7 @@ def _exact_ze_target_argmax_kernel(
         target_local_argmax_ptr
         + logit_idx * target_local_argmax_stride
         + block_idx,
-        block_idx * BLOCK_SIZE + idx,
+        vocab_offset + block_idx * BLOCK_SIZE + idx,
     )
     if USE_FP64:
         tl.store(
@@ -1492,6 +1493,7 @@ def rejection_sample(
             min_p,
             row_max,
             vocab_size,
+            vocab_offset=0,
             BLOCK_SIZE=VOCAB_BLOCK_SIZE,
             USE_FP64=use_fp64,
             APPLY_TEMPERATURE=apply_temperature,

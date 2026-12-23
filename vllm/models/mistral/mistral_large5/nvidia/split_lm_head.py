@@ -1,0 +1,620 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Split-vocab DF12 lm_head across two GPUs (opt-in, zero-slot-loss).
+
+The lm_head weight is split in half along the vocab dimension. Each half is
+compressed into DF12 and placed on a different GPU. The draft/hidden GEMV then
+runs concurrently on both devices, and exact zero-entropy verification computes
+the Gumbel-max argmax with each half on its own device, using token-id-indexed
+noise keys so the result is bit-identical to the full single-GPU path.
+
+Cross-device transfers stage through pinned host memory (events on both
+streams) because direct peer-to-peer mappings are not assumed available.
+"""
+
+from __future__ import annotations
+
+import ctypes
+
+import torch
+
+from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+    DF12Weight,
+    _load_or_build_lib,
+    compress_bf16_to_df12,
+    df12_linear,
+)
+from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+    _exact_ze_target_argmax_kernel,
+)
+
+_BLOCK_SIZE = 8192
+
+
+def _as_int32(t: torch.Tensor) -> torch.Tensor:
+    return t if t.dtype == torch.int32 else t.to(torch.int32)
+
+
+class _CrossCopy:
+    """Async GPU-to-GPU copy via pinned host staging (no P2P assumed).
+
+    Each named stream (key) has its own pinned staging buffer and event, so
+    concurrent transfers never share slots or ordering barriers.
+    """
+
+    def __init__(self) -> None:
+        self._bufs: dict[str, torch.Tensor] = {}
+
+    def _slot(self, key: str, src: torch.Tensor) -> torch.Tensor:
+        buf = self._bufs.get(key)
+        if buf is None or buf.numel() < src.numel():
+            buf = torch.empty(
+                max(src.numel(), 256), dtype=src.dtype, pin_memory=True
+            )
+            self._bufs[key] = buf
+        return buf[: src.numel()].reshape(src.shape)
+
+    def _event(self, key: str) -> torch.cuda.Event:
+        return torch.cuda.Event()
+
+    def g0_to_g1(
+        self,
+        key: str,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        stream0: torch.cuda.Stream,
+        stream1: torch.cuda.Stream,
+    ) -> None:
+        slot = self._slot(key, src)
+        ev = self._event(key)
+        with torch.accelerator.device_index(
+            stream0.device_index
+        ), torch.cuda.stream(stream0):
+            slot.copy_(src, non_blocking=True)
+            ev.record(stream0)
+        stream1.wait_event(ev)
+        with torch.accelerator.device_index(
+            stream1.device_index
+        ), torch.cuda.stream(stream1):
+            dst.copy_(slot, non_blocking=True)
+
+    def g1_to_g0(
+        self,
+        key: str,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        stream1: torch.cuda.Stream,
+        stream0: torch.cuda.Stream,
+    ) -> None:
+        slot = self._slot(key, src)
+        ev = self._event(key)
+        with torch.accelerator.device_index(
+            stream1.device_index
+        ), torch.cuda.stream(stream1):
+            slot.copy_(src, non_blocking=True)
+            ev.record(stream1)
+        stream0.wait_event(ev)
+        with torch.accelerator.device_index(
+            stream0.device_index
+        ), torch.cuda.stream(stream0):
+            dst.copy_(slot, non_blocking=True)
+
+
+def split_df12_weight(
+    w_bf16: torch.Tensor, device1: torch.device
+) -> tuple[DF12Weight, DF12Weight]:
+    """Compress [N, K] BF16 weight into two DF12 halves for two GPUs.
+
+    The hi half is staged through host memory: direct peer mappings between the
+    devices are not assumed.
+    """
+    n, _ = w_bf16.shape
+    assert n % 2 == 0
+    half = n // 2
+    w_bf16 = w_bf16.to(torch.bfloat16).contiguous()
+    lo = compress_bf16_to_df12(w_bf16[:half])
+    hi = compress_bf16_to_df12(w_bf16[half:])
+    hi = DF12Weight(
+        sm_u8=hi.sm_u8.cpu().to(device1),
+        exp_nib=hi.exp_nib.cpu().to(device1),
+        exp_lut=hi.exp_lut.cpu().to(device1),
+        esc_row_ptr=hi.esc_row_ptr.cpu().to(device1),
+        esc_col_idx=hi.esc_col_idx.cpu().to(device1),
+        esc_exp_u8=hi.esc_exp_u8.cpu().to(device1),
+        N=hi.N,
+        K=hi.K,
+        exp_base=hi.exp_base,
+    )
+    return lo, hi
+
+
+@triton.jit(do_not_specialize=["num_blocks"])
+def _reduce_half_best_kernel(
+    local_max_ptr,
+    local_max_stride,
+    local_argmax_ptr,
+    local_argmax_stride,
+    best_val_ptr,
+    best_idx_ptr,
+    num_blocks,
+    PADDED_BLOCKS: tl.constexpr,
+):
+    """Reduce per-block local maxima of one half to the best token (global id)."""
+    row = tl.program_id(0)
+    blocks = tl.arange(0, PADDED_BLOCKS)
+    mask = blocks < num_blocks
+    lm = tl.load(local_max_ptr + row * local_max_stride + blocks, mask=mask,
+                 other=float("-inf"))
+    # NaN breaks tl.argmax index bounds; map to -inf as in rejection kernels.
+    lm = tl.where(lm != lm, float("-inf"), lm)
+    max_block = tl.argmax(lm, axis=0)
+    tl.store(best_val_ptr + row, tl.max(lm, axis=0))
+    tl.store(best_idx_ptr + row,
+             tl.load(local_argmax_ptr + row * local_argmax_stride + max_block).to(
+                 tl.int32))
+
+
+@triton.jit(do_not_specialize=["num_blocks"])
+def _combine_split_best_kernel(
+    lo_max_ptr,
+    lo_max_stride,
+    lo_argmax_ptr,
+    lo_argmax_stride,
+    hi_val_ptr,
+    hi_idx_ptr,
+    best_val_ptr,
+    best_tok_ptr,
+    num_blocks,
+    PADDED_BLOCKS: tl.constexpr,
+):
+    """Pick the better half winner; ties stay on the low half (lower block)."""
+    row = tl.program_id(0)
+    blocks = tl.arange(0, PADDED_BLOCKS)
+    mask = blocks < num_blocks
+    lm = tl.load(lo_max_ptr + row * lo_max_stride + blocks, mask=mask,
+                 other=float("-inf"))
+    lm = tl.where(lm != lm, float("-inf"), lm)
+    max_block = tl.argmax(lm, axis=0)
+    lo_val = tl.max(lm, axis=0)
+    lo_tok = tl.load(lo_argmax_ptr + row * lo_argmax_stride + max_block).to(
+        tl.int64)
+    hi_val = tl.load(hi_val_ptr + row)
+    hi_tok = tl.load(hi_idx_ptr + row).to(tl.int64)
+    is_hi = hi_val > lo_val
+    tl.store(best_val_ptr + row, tl.where(is_hi, hi_val, lo_val))
+    tl.store(best_tok_ptr + row, tl.where(is_hi, hi_tok, lo_tok))
+
+
+@triton.jit
+def _row_max_partial_kernel(
+    x_ptr, x_stride, out_ptr, out_stride, ncols,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    blk = tl.program_id(1)
+    offs = blk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    vals = tl.load(
+        x_ptr + row * x_stride + offs, mask=offs < ncols,
+        other=float("-inf"),
+    ).to(tl.float32)
+    tl.store(out_ptr + row * out_stride + blk, tl.max(vals, axis=0))
+
+
+@triton.jit
+def _row_max_reduce_kernel(
+    part_ptr, part_stride, out_ptr, num_blocks,
+    PADDED_BLOCKS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    blocks = tl.arange(0, PADDED_BLOCKS)
+    vals = tl.load(
+        part_ptr + row * part_stride + blocks,
+        mask=blocks < num_blocks, other=float("-inf"),
+    )
+    tl.store(out_ptr + row, tl.max(vals, axis=0))
+
+
+@triton.jit
+def _max_rows_kernel(a_ptr, b_ptr, out_ptr):
+    row = tl.program_id(0)
+    tl.store(
+        out_ptr + row,
+        tl.maximum(tl.load(a_ptr + row), tl.load(b_ptr + row)),
+    )
+
+
+class SplitDF12LMHead:
+    """Bit-exact DF12 lm_head split across two GPUs (vocab split)."""
+
+    def __init__(
+        self,
+        lo: DF12Weight,
+        hi: DF12Weight,
+        device0: torch.device,
+        device1: torch.device,
+        use_fp64_gumbel: bool,
+        max_rows: int = 16,
+        max_num_reqs: int = 4,
+    ):
+        self.lo = lo
+        self.hi = hi
+        self.half = lo.N
+        self.K = lo.K
+        self.dev0 = torch.device(device0)
+        self.dev1 = torch.device(device1)
+        self.use_fp64 = use_fp64_gumbel
+        self.max_rows = min(max_rows, 16)
+        self.max_num_reqs = max(int(max_num_reqs), 1)
+        self.stream1 = torch.cuda.Stream(device=self.dev1)
+        self._copier = _CrossCopy()
+        self._val_dtype = torch.float64 if use_fp64_gumbel else torch.float32
+        self._val_bytes = 8 if use_fp64_gumbel else 4
+        self._num_blocks = triton.cdiv(self.half, _BLOCK_SIZE)
+        self._padded_blocks = triton.next_power_of_2(self._num_blocks)
+
+        # GEMV / argmax workspaces.
+        self._logits0 = torch.empty(
+            (self.max_rows, self.half), dtype=torch.bfloat16,
+            device=self.dev0)
+        self._logits0b = torch.empty(
+            (self.max_rows, self.half), dtype=torch.bfloat16,
+            device=self.dev0)
+        self._hidden1 = torch.empty(
+            (self.max_rows, self.K), dtype=torch.bfloat16,
+            device=self.dev1)
+        self._logits1 = torch.empty(
+            (self.max_rows, self.half), dtype=torch.bfloat16,
+            device=self.dev1)
+        self._local_max0 = torch.empty(
+            (self.max_rows, self._padded_blocks), dtype=self._val_dtype,
+            device=self.dev0)
+        self._local_argmax0 = torch.empty(
+            (self.max_rows, self._padded_blocks), dtype=torch.int64,
+            device=self.dev0)
+        self._local_max1 = torch.empty(
+            (self.max_rows, self._padded_blocks), dtype=self._val_dtype,
+            device=self.dev1)
+        self._local_argmax1 = torch.empty(
+            (self.max_rows, self._padded_blocks), dtype=torch.int64,
+            device=self.dev1)
+        self._row_max0 = torch.empty(
+            (self.max_rows,), dtype=torch.float32, device=self.dev0)
+        self._row_max0_dev1 = torch.empty(
+            (self.max_rows,), dtype=torch.float32, device=self.dev1)
+        self._rm_host = torch.empty(
+            (self.max_rows,), dtype=torch.float32, pin_memory=True)
+        self._best_val0 = torch.empty(
+            (self.max_rows,), dtype=self._val_dtype, device=self.dev0)
+        self._best_tok0 = torch.empty(
+            (self.max_rows,), dtype=torch.int64, device=self.dev0)
+        self._rowmax_partial0 = torch.empty(
+            (self.max_rows, self._num_blocks), dtype=torch.float32,
+            device=self.dev0)
+        self._rowmax_partial1 = torch.empty(
+            (self.max_rows, self._num_blocks), dtype=torch.float32,
+            device=self.dev1)
+        self._global_max0 = torch.empty(
+            (self.max_rows,), dtype=torch.float32, device=self.dev0)
+        self._global_max1 = torch.empty(
+            (self.max_rows,), dtype=torch.float32, device=self.dev1)
+
+        # Packed GPU0->GPU1 input staging layout (byte-aligned sections).
+        def a8(x: int) -> int:
+            return (x + 7) // 8 * 8
+
+        def a16(x: int) -> int:
+            return (x + 15) // 16 * 16
+
+        mreq = max(self.max_num_reqs, self.max_rows)
+        off = 0
+        self._off_temp = off
+        off += mreq * 4
+        off = a8(off)
+        self._off_seeds = off
+        off += mreq * 8
+        off = a8(off)
+        self._off_minp = off
+        off += mreq * 4
+        off = a16(off)
+        self._off_exp = off
+        off += self.max_rows * 4
+        off = a16(off)
+        self._off_pos = off
+        off += self.max_rows * 4
+        off = a16(off)
+        self._off_hidden = off
+        off += self.max_rows * self.K * 2
+        self._in_bytes = off
+        self._in_gpu0 = torch.empty(
+            self._in_bytes, dtype=torch.uint8, device=self.dev0)
+        self._in_gpu1 = torch.empty(
+            self._in_bytes, dtype=torch.uint8, device=self.dev1)
+        self._in_host = torch.empty(
+            self._in_bytes, dtype=torch.uint8, pin_memory=True)
+
+        # Packed GPU1->GPU0 output staging layout.
+        off = self.max_rows * self._val_bytes
+        off = a16(off)
+        self._off_idx = off
+        off += self.max_rows * 4
+        off = a16(off)
+        self._off_rm = off
+        off += self.max_rows * 4
+        self._out_bytes = a16(off)
+        self._out_gpu1 = torch.empty(
+            self._out_bytes, dtype=torch.uint8, device=self.dev1)
+        self._out_gpu0 = torch.empty(
+            self._out_bytes, dtype=torch.uint8, device=self.dev0)
+        self._out_host = torch.empty(
+            self._out_bytes, dtype=torch.uint8, pin_memory=True)
+
+    def _input_views(self, buf: torch.Tensor):
+        mreq = max(self.max_num_reqs, self.max_rows)
+        temp = buf[
+            self._off_temp:self._off_temp + mreq * 4].view(torch.float32)
+        seeds = buf[
+            self._off_seeds:self._off_seeds + mreq * 8].view(torch.int64)
+        minp = buf[
+            self._off_minp:self._off_minp + mreq * 4].view(torch.float32)
+        exp = buf[
+            self._off_exp:self._off_exp + self.max_rows * 4].view(torch.int32)
+        pos = buf[
+            self._off_pos:self._off_pos + self.max_rows * 4].view(torch.int32)
+        hidden = buf[
+            self._off_hidden:self._off_hidden + self.max_rows * self.K * 2
+        ].view(torch.bfloat16).view(self.max_rows, self.K)
+        return temp, seeds, minp, exp, pos, hidden
+
+    def _output_views(self, buf: torch.Tensor):
+        val = buf[:self.max_rows * self._val_bytes].view(self._val_dtype)
+        idx = buf[
+            self._off_idx:self._off_idx + self.max_rows * 4].view(torch.int32)
+        rm = buf[self._off_rm:self._off_rm + self.max_rows * 4].view(
+            torch.float32)
+        return val, idx, rm
+
+    def _gemv_out(self, x2d: torch.Tensor, df12: DF12Weight,
+                  out: torch.Tensor) -> None:
+        lib = _load_or_build_lib()
+        m, n = x2d.shape[0], out.shape[1]
+        assert df12.K % 16 == 0
+        stream = torch.cuda.current_stream(x2d.device).cuda_stream
+        lib.sm86_df12_gemv(
+            ctypes.c_void_p(x2d.data_ptr()),
+            ctypes.c_void_p(df12.sm_u8.data_ptr()),
+            ctypes.c_void_p(df12.exp_nib.data_ptr()),
+            ctypes.c_void_p(df12.exp_lut.data_ptr()),
+            ctypes.c_void_p(df12.esc_row_ptr.data_ptr()),
+            ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
+            ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_int(m),
+            ctypes.c_int(n),
+            ctypes.c_int(df12.K),
+            ctypes.c_int(df12.exp_base),
+            ctypes.c_void_p(stream),
+        )
+
+    def draft_linear(self, hidden_states: torch.Tensor,
+                     n_rows: int | None = None) -> torch.Tensor:
+        """Capped draft path: keep on GPU0 when the cap fits the low half."""
+        if n_rows is None or n_rows <= self.half:
+            return df12_linear(hidden_states, self.lo, n_rows=n_rows)
+        return self.forward_full(hidden_states)[..., :n_rows]
+
+    def forward_full(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Full-vocab BF16 logits on GPU0 from concurrent half GEMVs."""
+        x2d = hidden_states.reshape(-1, self.K).contiguous()
+        m = x2d.shape[0]
+        if m == 0:
+            return x2d.new_empty(*hidden_states.shape[:-1], 2 * self.half)
+        cur0 = torch.cuda.current_stream(self.dev0)
+        ev_hidden = torch.cuda.Event()
+        ev_hi = torch.cuda.Event()
+        ev_hidden.record(cur0)
+        with torch.accelerator.device_index(self.dev1.index), torch.cuda.stream(
+            self.stream1
+        ):
+            self.stream1.wait_event(ev_hidden)
+            if m <= self.max_rows:
+                x1 = self._hidden1[:m]
+                logits1 = self._logits1[:m]
+            else:
+                x1 = torch.empty((m, self.K), dtype=torch.bfloat16,
+                                 device=self.dev1)
+                logits1 = torch.empty((m, self.half), dtype=torch.bfloat16,
+                                      device=self.dev1)
+            self._copier.g0_to_g1(
+                "full_hidden", x2d, x1, cur0, self.stream1
+            )
+            self._gemv_out(x1, self.hi, logits1)
+            ev_hi.record(self.stream1)
+        lo_out = df12_linear(x2d, self.lo)
+        cur0.wait_event(ev_hi)
+        if m <= self.max_rows:
+            hi0 = self._logits0b[:m]
+        else:
+            hi0 = torch.empty((m, self.half), dtype=torch.bfloat16,
+                              device=self.dev0)
+        self._copier.g1_to_g0(
+            "full_logits", logits1, hi0, self.stream1, cur0
+        )
+        torch.cuda.set_stream(cur0)
+        return torch.cat([lo_out, hi0], dim=-1).reshape(
+            *hidden_states.shape[:-1], 2 * self.half)
+
+    def exact_ze_argmax(
+        self,
+        hidden_states: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        pos: torch.Tensor,
+        min_p: torch.Tensor | None,
+        has_min_p: bool,
+        use_fp64: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gumbel-max argmax over the full vocab across two GPUs.
+
+        Returns (best_tok [M] int64, best_val [M]) on GPU0. Packed staging
+        keeps the steady-state cross-device exchange to one input transfer,
+        one optional row_max transfer, and one output transfer.
+        """
+        m = hidden_states.shape[0]
+        assert 0 < m <= self.max_rows
+        assert hidden_states.dtype == torch.bfloat16
+        assert hidden_states.shape[1] == self.K
+        x2d = hidden_states.contiguous().view(m, self.K)
+        cur0 = torch.cuda.current_stream(self.dev0)
+        ev_input = torch.cuda.Event()
+        ev_rowmax0 = torch.cuda.Event()
+        ev_output = torch.cuda.Event()
+
+        temp0, seeds0, minp0, exp0, pos0, hidden0 = self._input_views(
+            self._in_gpu0
+        )
+        temp_len = temperature.numel()
+        seeds_len = seeds.numel()
+        temp0[:temp_len].copy_(temperature, non_blocking=True)
+        seeds0[:seeds_len].copy_(seeds, non_blocking=True)
+        minp_len = 0
+        if has_min_p:
+            assert min_p is not None
+            minp_len = min_p.numel()
+            minp0[:minp_len].copy_(min_p, non_blocking=True)
+        exp0[:m].copy_(
+            _as_int32(expanded_idx_mapping[:m]), non_blocking=True
+        )
+        pos0[:m].copy_(_as_int32(pos[:m]), non_blocking=True)
+        hidden0[:m].copy_(x2d, non_blocking=True)
+        tot_in = self._off_hidden + m * self.K * 2
+        self._in_host[:tot_in].copy_(
+            self._in_gpu0[:tot_in], non_blocking=True
+        )
+        ev_input.record(cur0)
+
+        self._gemv_out(x2d, self.lo, self._logits0[:m])
+        if has_min_p:
+            _row_max_partial_kernel[(m, self._num_blocks)](
+                self._logits0[:m], self._logits0.stride(0),
+                self._rowmax_partial0[:m], self._rowmax_partial0.stride(0),
+                self.half, BLOCK_SIZE=_BLOCK_SIZE,
+            )
+            _row_max_reduce_kernel[(m,)](
+                self._rowmax_partial0[:m], self._rowmax_partial0.stride(0),
+                self._row_max0[:m], self._num_blocks,
+                PADDED_BLOCKS=self._padded_blocks,
+            )
+            self._rm_host[:m].copy_(self._row_max0[:m], non_blocking=True)
+            ev_rowmax0.record(cur0)
+
+        with torch.accelerator.device_index(self.dev1.index), torch.cuda.stream(
+            self.stream1
+        ):
+            self.stream1.wait_event(ev_input)
+            self._in_gpu1[:tot_in].copy_(
+                self._in_host[:tot_in], non_blocking=True
+            )
+            temp1, seeds1, minp1, exp1, pos1, hidden1 = self._input_views(
+                self._in_gpu1
+            )
+            self._gemv_out(hidden1[:m], self.hi, self._logits1[:m])
+            outv1_val, outv1_idx, outv1_rm = self._output_views(
+                self._out_gpu1
+            )
+            if has_min_p:
+                _row_max_partial_kernel[(m, self._num_blocks)](
+                    self._logits1[:m], self._logits1.stride(0),
+                    self._rowmax_partial1[:m],
+                    self._rowmax_partial1.stride(0),
+                    self.half, BLOCK_SIZE=_BLOCK_SIZE,
+                )
+                _row_max_reduce_kernel[(m,)](
+                    self._rowmax_partial1[:m],
+                    self._rowmax_partial1.stride(0),
+                    outv1_rm[:m], self._num_blocks,
+                    PADDED_BLOCKS=self._padded_blocks,
+                )
+                self.stream1.wait_event(ev_rowmax0)
+                self._row_max0_dev1[:m].copy_(
+                    self._rm_host[:m], non_blocking=True
+                )
+                _max_rows_kernel[(m,)](
+                    outv1_rm[:m], self._row_max0_dev1[:m],
+                    self._global_max1[:m],
+                )
+                global_max1 = self._global_max1[:m]
+            else:
+                global_max1 = None
+            _exact_ze_target_argmax_kernel[(m, self._num_blocks)](
+                self._local_argmax1[:m], self._local_argmax1.stride(0),
+                self._local_max1[:m], self._local_max1.stride(0),
+                self._logits1[:m], self._logits1.stride(0),
+                exp1[:m], temp1[:temp_len], seeds1[:seeds_len], pos1[:m],
+                minp1[:minp_len] if has_min_p else None,
+                global_max1,
+                self.half, vocab_offset=self.half,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                USE_FP64=use_fp64,
+                APPLY_TEMPERATURE=True,
+                HAS_MIN_P=has_min_p,
+            )
+            _reduce_half_best_kernel[(m,)](
+                self._local_max1[:m], self._local_max1.stride(0),
+                self._local_argmax1[:m], self._local_argmax1.stride(0),
+                outv1_val[:m], outv1_idx[:m],
+                self._num_blocks,
+                PADDED_BLOCKS=self._padded_blocks,
+            )
+            self._out_host[:self._out_bytes].copy_(
+                self._out_gpu1[:self._out_bytes], non_blocking=True
+            )
+            ev_output.record(self.stream1)
+        # torch.cuda.stream() bypasses vLLM's patched set_stream on exit.
+        torch.cuda.set_stream(cur0)
+
+        if not has_min_p:
+            _exact_ze_target_argmax_kernel[(m, self._num_blocks)](
+                self._local_argmax0[:m], self._local_argmax0.stride(0),
+                self._local_max0[:m], self._local_max0.stride(0),
+                self._logits0[:m], self._logits0.stride(0),
+                exp0[:m], temp0[:temp_len], seeds0[:seeds_len], pos0[:m],
+                None, None,
+                self.half, vocab_offset=0,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                USE_FP64=use_fp64,
+                APPLY_TEMPERATURE=True,
+                HAS_MIN_P=False,
+            )
+        cur0.wait_event(ev_output)
+        self._out_gpu0[:self._out_bytes].copy_(
+            self._out_host[:self._out_bytes], non_blocking=True
+        )
+        outv0_val, outv0_idx, outv0_rm = self._output_views(self._out_gpu0)
+        if has_min_p:
+            _max_rows_kernel[(m,)](
+                self._row_max0[:m], outv0_rm[:m], self._global_max0[:m]
+            )
+            global_max0 = self._global_max0[:m]
+            _exact_ze_target_argmax_kernel[(m, self._num_blocks)](
+                self._local_argmax0[:m], self._local_argmax0.stride(0),
+                self._local_max0[:m], self._local_max0.stride(0),
+                self._logits0[:m], self._logits0.stride(0),
+                exp0[:m], temp0[:temp_len], seeds0[:seeds_len], pos0[:m],
+                minp0[:minp_len], global_max0,
+                self.half, vocab_offset=0,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                USE_FP64=use_fp64,
+                APPLY_TEMPERATURE=True,
+                HAS_MIN_P=True,
+            )
+        _combine_split_best_kernel[(m,)](
+            self._local_max0[:m], self._local_max0.stride(0),
+            self._local_argmax0[:m], self._local_argmax0.stride(0),
+            outv0_val[:m], outv0_idx[:m],
+            self._best_val0[:m], self._best_tok0[:m],
+            self._num_blocks,
+            PADDED_BLOCKS=self._padded_blocks,
+        )
+        return self._best_tok0[:m], self._best_val0[:m]

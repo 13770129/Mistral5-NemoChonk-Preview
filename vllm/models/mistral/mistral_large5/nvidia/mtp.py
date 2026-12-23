@@ -520,6 +520,21 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        split = getattr(self.lm_head, "_df12_split", None)
+        if split is not None:
+            if self.draft_vocab_cap and self.draft_vocab_cap <= split.half:
+                logits = split.draft_linear(
+                    hidden_states, self.draft_vocab_cap
+                )
+            else:
+                logits = split.forward_full(hidden_states)
+            sc = self.logits_processor.soft_cap
+            if sc is not None:
+                logits = sc * torch.tanh(logits / sc)
+            head_dtype = self.logits_processor.head_dtype
+            if head_dtype is not None and logits.dtype != head_dtype:
+                logits = logits.to(head_dtype)
+            return logits
         df12_w = getattr(self.lm_head, "_df12_weight", None)
         if df12_w is not None:
             from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
