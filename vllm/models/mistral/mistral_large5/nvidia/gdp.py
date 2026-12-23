@@ -58,6 +58,10 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
+from vllm.models.mistral.mistral_large5.nvidia.layer_major_prefill import (
+    is_layer_major_prefill_enabled,
+    layer_major_chunk_size,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sm86_gdp_fused import (
     gdp_decode_fused,
 )
@@ -222,6 +226,68 @@ def _contiguous_state_indices(state_indices: torch.Tensor) -> torch.Tensor:
     GDN metadata gives column 0 of a block table with `num_spec + 1` columns, a
     strided view. Cached: the layers of a step share their metadata tensors."""
     return state_indices.contiguous()
+
+
+@tensor_cache
+def _gdn_prefill_chunk_plan(
+    prefill_starts: torch.Tensor,
+    prefill_starts_cpu: torch.Tensor,
+    prefill_indices: torch.Tensor,
+) -> list[tuple[int, int, torch.Tensor, torch.Tensor]]:
+    """Split each prefill sequence at multiples of FLA_CHUNK_SIZE and pack the
+    pieces greedily into calls of at most `layer_major_chunk_size()` tokens.
+    Cached: the layers of a step share their metadata tensors."""
+    chunk_size = max(
+        FLA_CHUNK_SIZE,
+        layer_major_chunk_size() // FLA_CHUNK_SIZE * FLA_CHUNK_SIZE,
+    )
+    offsets = prefill_starts_cpu.tolist()
+    pieces: list[tuple[int, int, int]] = []
+    for seq_idx, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        for piece_start in range(start, end, chunk_size):
+            pieces.append((seq_idx, piece_start, min(piece_start + chunk_size, end)))
+
+    calls: list[list[tuple[int, int, int]]] = []
+    call_pieces: list[tuple[int, int, int]] = []
+    call_tokens = 0
+    for seq_idx, start, end in pieces:
+        if call_pieces and call_tokens + end - start > chunk_size:
+            calls.append(call_pieces)
+            call_pieces = []
+            call_tokens = 0
+        call_pieces.append((seq_idx, start, end))
+        call_tokens += end - start
+    if call_pieces:
+        calls.append(call_pieces)
+
+    plan: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
+    for call_pieces in calls:
+        seq_idxs: list[int] = []
+        starts: list[int] = []
+        ends: list[int] = []
+        cu_seqlens = [0]
+        for seq_idx, start, end in call_pieces:
+            seq_idxs.append(seq_idx)
+            starts.append(start)
+            ends.append(end)
+            cu_seqlens.append(cu_seqlens[-1] + end - start)
+        device = prefill_indices.device
+        plan.append(
+            (
+                starts[0],
+                ends[-1],
+                torch.tensor(
+                    cu_seqlens, dtype=prefill_starts.dtype, device=device
+                ),
+                prefill_indices.index_select(
+                    0,
+                    torch.tensor(
+                        seq_idxs, dtype=prefill_indices.dtype, device=device
+                    ),
+                ),
+            )
+        )
+    return plan
 
 
 # cuDNN graphs of `gated_delta_net_prefill_cudnn_in_pool` with their tensors and
@@ -1593,22 +1659,48 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                         ),
                     )
                 return
-            initial_state = ssm_state[prefill_indices]
-            initial_state[~prefill_has_state] = 0
             g, beta = self._gates(
                 decay[num_decode_tokens:], beta_logits[num_decode_tokens:]
             )
-            prefill_output, final_state = gated_delta_net_prefill(
-                q[num_decode_tokens:],
-                k[num_decode_tokens:],
-                v[num_decode_tokens:],
-                g,
-                beta,
-                initial_state,
-                prefill_starts,
-            )
-            output[num_decode_tokens:] = prefill_output
-            ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
+            prefill_starts_cpu = metadata.prefill_query_start_loc_cpu
+            if (
+                is_layer_major_prefill_enabled()
+                and not self._exports_checkpoints
+                and prefill_starts_cpu is not None
+            ):
+                ssm_state.index_fill_(
+                    0, _fresh_state_rows(prefill_indices, prefill_has_state), 0
+                )
+                for t0, t1, cu_seqlens, state_indices in _gdn_prefill_chunk_plan(
+                    prefill_starts, prefill_starts_cpu, prefill_indices
+                ):
+                    piece_out, final_state = gated_delta_net_prefill(
+                        q[num_decode_tokens + t0 : num_decode_tokens + t1],
+                        k[num_decode_tokens + t0 : num_decode_tokens + t1],
+                        v[num_decode_tokens + t0 : num_decode_tokens + t1],
+                        g[t0:t1],
+                        beta[t0:t1],
+                        ssm_state[state_indices],
+                        cu_seqlens,
+                    )
+                    output[num_decode_tokens + t0 : num_decode_tokens + t1].copy_(
+                        piece_out
+                    )
+                    ssm_state[state_indices] = final_state.to(ssm_state.dtype)
+            else:
+                initial_state = ssm_state[prefill_indices]
+                initial_state[~prefill_has_state] = 0
+                prefill_output, final_state = gated_delta_net_prefill(
+                    q[num_decode_tokens:],
+                    k[num_decode_tokens:],
+                    v[num_decode_tokens:],
+                    g,
+                    beta,
+                    initial_state,
+                    prefill_starts,
+                )
+                output[num_decode_tokens:] = prefill_output
+                ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
 
     def forward(
         self,

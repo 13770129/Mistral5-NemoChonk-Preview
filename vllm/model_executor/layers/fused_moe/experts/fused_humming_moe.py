@@ -4,6 +4,7 @@
 
 import json
 import math
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -90,6 +91,14 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+def _layer_major_prefill_enabled() -> bool:
+    return os.getenv("VLLM_HUMMING_LAYER_MAJOR_PREFILL", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def _is_humming_quant_method() -> bool:
@@ -252,6 +261,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             layer.w13_weight_scale,
             layer.w2_weight_scale,
         )
+
+    supports_chunked_large_m = False
 
     def __init__(
         self,
@@ -775,7 +786,19 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        if self._expert_cache is not None and not self.is_batched() and M > 4096:
+        if (
+            not self.is_batched()
+            and M > 4096
+            and global_num_experts == local_num_experts
+            and not self._uses_post_gemm2_hook(M)
+            and (
+                self._expert_cache is not None
+                or (
+                    self.supports_chunked_large_m
+                    and _layer_major_prefill_enabled()
+                )
+            )
+        ):
             ws1, ws2, _ = self._workspace_shapes(4096, topk, activation)
             return (ws1, ws2, (M, self._hidden_dim))
         return self._workspace_shapes(M, topk, activation)
@@ -856,6 +879,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
 
 class HummingIndexedExperts(HummingExpertsBase):
+    supports_chunked_large_m = True
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -1037,15 +1062,19 @@ class HummingIndexedExperts(HummingExpertsBase):
 
         if (
             not use_hybrid_cpu
-            and self._expert_cache is not None
+            and (
+                self._expert_cache is not None
+                or _layer_major_prefill_enabled()
+            )
             and expert_map is None
             and not self._uses_post_gemm2_hook(M)
             and M > 4096
         ):
             # Chunked prefill: reuse the 4096-token workspaces per block.
-            self._expert_cache.maybe_prefetch_next_layer(
-                self._cache_layer_idx, M
-            )
+            if self._expert_cache is not None:
+                self._expert_cache.maybe_prefetch_next_layer(
+                    self._cache_layer_idx, M
+                )
             if use_vault_prefill:
                 output.zero_()
             for s in range(0, M, 4096):
@@ -1064,21 +1093,24 @@ class HummingIndexedExperts(HummingExpertsBase):
                         expert_tokens_meta=None,
                     )
                 )
-                e1 = moe_kwargs1["expert_ids"]
-                e2 = moe_kwargs2["expert_ids"]
-                re1 = self._expert_cache.remap_expert_ids(
-                    self._cache_layer_idx, e1
-                )
-                moe_kwargs1["expert_ids"] = re1
-                moe_kwargs2["expert_ids"] = (
-                    re1
-                    if e2 is e1
-                    else self._expert_cache.remap_expert_ids(
-                        self._cache_layer_idx, e2
+                if self._expert_cache is not None:
+                    e1 = moe_kwargs1["expert_ids"]
+                    e2 = moe_kwargs2["expert_ids"]
+                    re1 = self._expert_cache.remap_expert_ids(
+                        self._cache_layer_idx, e1
                     )
-                )
-                w1 = self._expert_cache.pool_w13
-                w2 = self._expert_cache.pool_w2
+                    moe_kwargs1["expert_ids"] = re1
+                    moe_kwargs2["expert_ids"] = (
+                        re1
+                        if e2 is e1
+                        else self._expert_cache.remap_expert_ids(
+                            self._cache_layer_idx, e2
+                        )
+                    )
+                    sub_w1 = self._expert_cache.pool_w13
+                    sub_w2 = self._expert_cache.pool_w2
+                else:
+                    sub_w1, sub_w2 = w1, w2
                 inputs, input_scale, input_scale_2 = self.process_input(
                     "w13",
                     inputs=hidden_states[s:e],
@@ -1094,7 +1126,7 @@ class HummingIndexedExperts(HummingExpertsBase):
                 self.humming_forward(
                     "w13",
                     inputs=inputs,
-                    weight=w1,
+                    weight=sub_w1,
                     input_scale=input_scale,
                     input_scale_2=input_scale_2,
                     outputs=sub_bufs["gate_up_output"],
@@ -1110,7 +1142,7 @@ class HummingIndexedExperts(HummingExpertsBase):
                 self.humming_forward(
                     "w2",
                     inputs=inputs,
-                    weight=w2,
+                    weight=sub_w2,
                     input_scale=input_scale,
                     input_scale_2=input_scale_2,
                     outputs=sub_bufs["down_output"].view(
