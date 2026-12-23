@@ -129,6 +129,7 @@ class HummingRemoteVault:
         vault_dev_idx: int = 1,
         max_vram_gib: float = 21.5,
         hot_order: list[tuple[int, int]] | None = None,
+        reserved_keys: set[int] | None = None,
     ) -> None:
         self._closed = False
         self.lib = _load_or_build_lib()
@@ -150,8 +151,13 @@ class HummingRemoteVault:
         flat_slots = gpu0_slot_of_cpu.reshape(-1).cpu()
         self.num_experts = flat_slots.numel() // self.num_layers
         cands = [
-            [e for e in range(self.num_experts)
-             if int(flat_slots[l * self.num_experts + e]) < 0]
+            [
+                e
+                for e in range(self.num_experts)
+                if int(flat_slots[l * self.num_experts + e]) < 0
+                and (reserved_keys is None
+                     or l * self.num_experts + e not in reserved_keys)
+            ]
             for l in range(self.num_layers)
         ]
         total_cands = sum(len(c) for c in cands)
@@ -187,8 +193,11 @@ class HummingRemoteVault:
                     break
                 if 0 <= l < self.num_layers and 0 <= e < self.num_experts:
                     key = l * self.num_experts + e
-                    if int(flat_slots[key]) < 0 and int(
-                            vault_slot_of_cpu[key]) < 0:
+                    if (
+                        (reserved_keys is None or key not in reserved_keys)
+                        and int(flat_slots[key]) < 0
+                        and int(vault_slot_of_cpu[key]) < 0
+                    ):
                         vault_slot_of_cpu[key] = next_slot
                         next_slot += 1
                         used_hot = True

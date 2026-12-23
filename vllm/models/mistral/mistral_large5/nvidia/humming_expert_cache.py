@@ -174,6 +174,25 @@ class HummingExpertCache:
         else:
             self.route_counts = None
 
+        reserved_keys: set[int] | None = None
+        after_gpu0 = os.getenv("VLLM_HUMMING_VAULT_AFTER_GPU0", "0").strip().lower()
+        if (
+            after_gpu0 not in ("", "0", "false", "no")
+            and self._hot_order is not None
+            and self._vmm_pool is not None
+        ):
+            if after_gpu0 in ("1", "true", "yes"):
+                reserve_slots = self.n_slots
+            else:
+                try:
+                    reserve_slots = max(0, int(after_gpu0))
+                except ValueError:
+                    reserve_slots = 0
+            if reserve_slots > 0:
+                reserved_keys = {
+                    layer_idx * self.num_experts + e
+                    for layer_idx, e in self._hot_order[:reserve_slots]
+                }
         self._remote_vault = None
         if (
             self._cpu_moe is not None
@@ -193,6 +212,7 @@ class HummingExpertCache:
                     os.getenv("VLLM_HUMMING_VAULT_MAX_VRAM_GIB", "21.5")
                 ),
                 hot_order=self._hot_order,
+                reserved_keys=reserved_keys,
             )
 
         self._vault_prefill_enabled = os.getenv(
