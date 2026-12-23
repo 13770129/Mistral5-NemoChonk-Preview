@@ -58,6 +58,9 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
+from vllm.models.mistral.mistral_large5.nvidia.sm86_gdp_fused import (
+    gdp_decode_fused,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
@@ -935,6 +938,67 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         # In float32 as in training: in bf16, any beta above ~0.998 rounds to 1.
         return g, beta_logits.float().sigmoid()
 
+    def _use_fused_sm86_gdp(
+        self,
+        mixed_qkv: torch.Tensor,
+        decay: torch.Tensor,
+        beta_logits: torch.Tensor,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        output: torch.Tensor,
+        kv_out: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> bool:
+        """Whether `gdp_decode_fused` runs this decode batch."""
+        if os.environ.get("VLLM_SM86_FUSED_GDP", "0").lower() not in (
+            "1",
+            "true",
+            "yes",
+        ):
+            return False
+        if kv_out is not None:
+            return False
+        if not current_platform.is_device_capability((8, 6)):
+            return False
+        if not 1 <= mixed_qkv.shape[0] <= 8:
+            return False
+        if self.local_k_heads != self.local_v_heads:
+            return False
+        if self.head_k_dim != 128 or self.head_v_dim != 64:
+            return False
+        if self.num_householder != 3:
+            return False
+        if self.decay_lower_bound is not None and not isinstance(
+            self.decay_lower_bound, float
+        ):
+            return False
+        if mixed_qkv.stride(-1) != 1:
+            return False
+        if decay.stride(-1) != 1:
+            return False
+        if (
+            beta_logits.stride(-1) != 1
+            or beta_logits.stride(-2) != self.num_householder
+        ):
+            return False
+        if output.stride(-1) != 1:
+            return False
+        ssm_state = self.kv_cache[1]
+        if (
+            ssm_state.ndim != 4
+            or ssm_state.shape[1] != self.local_v_heads
+            or ssm_state.shape[2] != self.head_v_dim
+            or ssm_state.shape[3] != self.head_k_dim
+            or ssm_state.dtype != torch.float32
+        ):
+            return False
+        if state_indices.ndim != 2:
+            return False
+        if query_start_loc.numel() != state_indices.shape[0] + 1:
+            return False
+        if mixed_qkv.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        return output.dtype in (torch.bfloat16, torch.float16)
+
     def _split_qkv(
         self, mixed_qkv: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1355,6 +1419,29 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         [tokens, heads, householder]. `kv_out` holds `gdn_decode_prep`'s
         update-major k and v instead of `mixed_qkv`; `window_slots` are the
         windows' `cake_window_slots`."""
+        if self._use_fused_sm86_gdp(
+            mixed_qkv,
+            decay,
+            beta_logits,
+            state_indices,
+            query_start_loc,
+            output,
+            kv_out,
+        ):
+            gdp_decode_fused(
+                mixed_qkv,
+                decay,
+                beta_logits,
+                self.A_log,
+                self.dt_bias,
+                self.decay_lower_bound,
+                self.kv_cache[1],
+                state_indices,
+                query_start_loc,
+                num_accepted_tokens,
+                output,
+            )
+            return
         q, k, v = self._split_qkv(mixed_qkv)
         if kv_out is not None:
             k, v = kv_out[0].transpose(1, 2), kv_out[1].transpose(1, 2)
