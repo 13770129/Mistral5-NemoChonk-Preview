@@ -187,7 +187,13 @@ def local_router_logits(gate: nn.Module, x: torch.Tensor) -> torch.Tensor:
     rows = x.shape[0]
     if rows < ROUTER_MIN_ROWS:
         x = F.pad(x, (0, 0, 0, ROUTER_MIN_ROWS - rows))
-    logits, _ = gate(x)
+    w = getattr(gate, "weight", None)
+    if w is not None and w.dtype == torch.bfloat16:
+        logits = F.linear(
+            x.to(torch.float32), w.to(torch.float32), getattr(gate, "bias", None)
+        )
+    else:
+        logits, _ = gate(x)
     return logits[:rows]
 
 

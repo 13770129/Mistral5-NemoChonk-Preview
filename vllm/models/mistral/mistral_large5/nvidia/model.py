@@ -85,7 +85,10 @@ from vllm.models.mistral.mistral_large5.nvidia.indexer import (
     packed_hybrid_block_size,
 )
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
-from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
+from vllm.models.mistral.mistral_large5.nvidia.moe import (
+    MistralLatentMoE,
+    _latent_up,
+)
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_MXFP4_MOE_METHODS,
 )
@@ -644,7 +647,9 @@ class MistralLarge5DecoderLayer(nn.Module):
                         routed_output = self.mlp.routed_expert_norm(
                             scatter(routed_output)
                         )
-                        routed_output, _ = self.mlp.routed_expert_up_proj(routed_output)
+                        routed_output = _latent_up(
+                            self.mlp.routed_expert_up_proj, routed_output
+                        )
                     elif overlap.runs_side_all_reduce:
                         routed_output, shared_output = (
                             torch.ops.vllm.mistral_large5_routed_moe_join_ordered(
@@ -1436,6 +1441,91 @@ class MistralLarge5ForCausalLM(
                     orig_bytes / (1024 * 1024),
                     comp_bytes / (1024 * 1024),
                     (orig_bytes - comp_bytes) / (1024 * 1024),
+                )
+        if os.environ.get('VLLM_DFLOAT11_LATENT', '').strip().lower() in (
+            '1', 'true', 'yes'
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                compress_bf16_to_df12,
+            )
+            orig_bytes = 0
+            comp_bytes = 0
+            n_comp = 0
+            for layer in self.model.layers:
+                mlp = getattr(layer, 'mlp', None)
+                targets = (
+                    getattr(mlp, 'routed_expert_down_proj', None),
+                    getattr(mlp, 'routed_expert_up_proj', None),
+                )
+                for lin in targets:
+                    if (
+                        lin is None
+                        or not hasattr(lin, 'weight')
+                        or lin.weight.dtype != torch.bfloat16
+                        or lin.weight.ndim != 2
+                        or not lin.weight.is_cuda
+                        or lin.weight.shape[0] <= 0
+                        or lin.weight.shape[1] % 16 != 0
+                    ):
+                        continue
+                    w = lin.weight.data
+                    df12_w = compress_bf16_to_df12(w)
+                    if df12_w.exp_base < 0:
+                        del df12_w
+                        continue
+                    orig_bytes += w.numel() * 2
+                    comp_bytes += df12_w.nbytes
+                    lin._df12_weight = df12_w
+                    lin.weight = nn.Parameter(
+                        torch.empty((0, w.shape[1]), dtype=w.dtype,
+                                   device=w.device),
+                        requires_grad=False,
+                    )
+                    del w
+                    n_comp += 1
+            if n_comp:
+                torch.accelerator.empty_cache()
+                logger.info(
+                    'VLLM_DFLOAT11_LATENT=1: bit-exact DF12 compressed %d '
+                    'latent MoE projections %.1f MiB -> %.1f MiB '
+                    '(saved %.1f MiB)',
+                    n_comp,
+                    orig_bytes / (1024 * 1024),
+                    comp_bytes / (1024 * 1024),
+                    (orig_bytes - comp_bytes) / (1024 * 1024),
+                )
+        if os.environ.get('VLLM_BF16_ROUTER_WEIGHT', '').strip().lower() in (
+            '1', 'true', 'yes'
+        ):
+            n_conv = 0
+            saved_bytes = 0
+            for layer in self.model.layers:
+                gate = getattr(getattr(layer, 'mlp', None), 'gate', None)
+                if (
+                    gate is None
+                    or not hasattr(gate, 'weight')
+                    or gate.weight.dtype != torch.float32
+                    or gate.weight.ndim != 2
+                ):
+                    continue
+                w = gate.weight.data
+                w_bf16 = w.to(torch.bfloat16)
+                if torch.equal(w, w_bf16.to(torch.float32)):
+                    gate.weight.data = w_bf16.data
+                    saved_bytes += w.numel() * 2
+                    n_conv += 1
+                else:
+                    logger.warning_once(
+                        'VLLM_BF16_ROUTER_WEIGHT=1: layer %s gate weight is '
+                        'not representable in BF16; keeping FP32',
+                        layer.layer_idx,
+                    )
+            if n_conv:
+                logger.info(
+                    'VLLM_BF16_ROUTER_WEIGHT=1: converted %d router weights to '
+                    'BF16 (saved %.1f MiB)',
+                    n_conv,
+                    saved_bytes / (1024 * 1024),
                 )
         return loaded
 

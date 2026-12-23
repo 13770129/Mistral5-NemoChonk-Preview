@@ -109,6 +109,25 @@ def _load_or_build_lib() -> ctypes.CDLL:
     ]
     lib.sm86_launch_fused_rmsnorm_up_proj.restype = None
 
+    lib.sm86_launch_fused_routed_prologue_df12.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    lib.sm86_launch_fused_routed_prologue_df12.restype = None
+
+    lib.sm86_launch_fused_rmsnorm_up_proj_df12.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float,
+    ]
+    lib.sm86_launch_fused_rmsnorm_up_proj_df12.restype = None
+
     _LIB = lib
     return lib
 
@@ -166,6 +185,72 @@ def fused_rmsnorm_up_proj(
         ctypes.c_void_p(x.data_ptr()),
         ctypes.c_void_p(w_norm.data_ptr()),
         ctypes.c_void_p(w_up.data_ptr()),
+        ctypes.c_void_p(out_up.data_ptr()),
+        ctypes.c_int(m), ctypes.c_int(k), ctypes.c_int(n_up),
+        ctypes.c_float(float(eps)),
+    )
+    return out_up
+
+
+def fused_routed_prologue_df12(
+    x: torch.Tensor,
+    df12_w,
+    w_gate: torch.Tensor,
+    gate_bf16: bool,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Launch fused routed down/gate-projection prologue on DF12 weights."""
+    if df12_w.exp_base < 0:
+        return None
+    lib = _load_or_build_lib()
+    m, k = x.shape
+    n_down = df12_w.N
+    n_gate = w_gate.shape[0]
+    out_down = torch.empty((m, n_down), dtype=torch.bfloat16, device=x.device)
+    out_gate = torch.empty((m, n_gate), dtype=torch.float32, device=x.device)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    lib.sm86_launch_fused_routed_prologue_df12(
+        ctypes.c_void_p(stream),
+        ctypes.c_void_p(x.data_ptr()),
+        ctypes.c_void_p(df12_w.sm_u8.data_ptr()),
+        ctypes.c_void_p(df12_w.exp_nib.data_ptr()),
+        ctypes.c_void_p(df12_w.esc_row_ptr.data_ptr()),
+        ctypes.c_void_p(df12_w.esc_col_idx.data_ptr()),
+        ctypes.c_void_p(df12_w.esc_exp_u8.data_ptr()),
+        ctypes.c_int(int(df12_w.exp_base)),
+        ctypes.c_void_p(w_gate.data_ptr()),
+        ctypes.c_int(int(gate_bf16)),
+        ctypes.c_void_p(out_down.data_ptr()),
+        ctypes.c_void_p(out_gate.data_ptr()),
+        ctypes.c_int(m), ctypes.c_int(k),
+        ctypes.c_int(n_down), ctypes.c_int(n_gate),
+    )
+    return out_down, out_gate
+
+
+def fused_rmsnorm_up_proj_df12(
+    x: torch.Tensor,
+    w_norm: torch.Tensor,
+    df12_w,
+    eps: float,
+) -> torch.Tensor | None:
+    """Launch fused RMSNorm + up projection on DF12 weights."""
+    if df12_w.exp_base < 0:
+        return None
+    lib = _load_or_build_lib()
+    m, k = x.shape
+    n_up = df12_w.N
+    out_up = torch.empty((m, n_up), dtype=torch.bfloat16, device=x.device)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    lib.sm86_launch_fused_rmsnorm_up_proj_df12(
+        ctypes.c_void_p(stream),
+        ctypes.c_void_p(x.data_ptr()),
+        ctypes.c_void_p(w_norm.data_ptr()),
+        ctypes.c_void_p(df12_w.sm_u8.data_ptr()),
+        ctypes.c_void_p(df12_w.exp_nib.data_ptr()),
+        ctypes.c_void_p(df12_w.esc_row_ptr.data_ptr()),
+        ctypes.c_void_p(df12_w.esc_col_idx.data_ptr()),
+        ctypes.c_void_p(df12_w.esc_exp_u8.data_ptr()),
+        ctypes.c_int(int(df12_w.exp_base)),
         ctypes.c_void_p(out_up.data_ptr()),
         ctypes.c_int(m), ctypes.c_int(k), ctypes.c_int(n_up),
         ctypes.c_float(float(eps)),
