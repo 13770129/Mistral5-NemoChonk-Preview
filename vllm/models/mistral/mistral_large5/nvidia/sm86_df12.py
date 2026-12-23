@@ -6,6 +6,7 @@ and exposes PyTorch wrappers for compression, dequantization, and GEMV.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import os
@@ -49,13 +50,21 @@ class DF12Weight:
     esc_exp_u8: torch.Tensor
     N: int
     K: int
+    exp_base: int
 
     @property
     def nbytes(self) -> int:
-        return sum(t.nbytes for t in (
-            self.sm_u8, self.exp_nib, self.exp_lut,
-            self.esc_row_ptr, self.esc_col_idx, self.esc_exp_u8,
-        ))
+        return sum(
+            t.nbytes
+            for t in (
+                self.sm_u8,
+                self.exp_nib,
+                self.exp_lut,
+                self.esc_row_ptr,
+                self.esc_col_idx,
+                self.esc_exp_u8,
+            )
+        )
 
 
 def _find_nvcc() -> str | None:
@@ -70,10 +79,8 @@ def _find_nvcc() -> str | None:
         base = sysconfig.get_paths().get(key)
         if base:
             bases.append(base)
-    try:
+    with contextlib.suppress(Exception):
         bases.extend(site.getsitepackages())
-    except Exception:
-        pass
     for base in dict.fromkeys(bases):
         nvidia_root = os.path.join(base, "nvidia")
         if not os.path.isdir(nvidia_root):
@@ -119,9 +126,17 @@ def _load_or_build_lib() -> ctypes.CDLL:
         logger.info("Compiling SM86 DF12 extension (%s) -> %s", arch, so_path)
         subprocess.run(
             [
-                nvcc, "-O3", f"-arch={arch}", "-std=c++17",
-                "--compiler-options", "-fPIC", "-shared",
-                f"-I{src_dir}", str(cu_src), "-o", str(tmp_so),
+                nvcc,
+                "-O3",
+                f"-arch={arch}",
+                "-std=c++17",
+                "--compiler-options",
+                "-fPIC",
+                "-shared",
+                f"-I{src_dir}",
+                str(cu_src),
+                "-o",
+                str(tmp_so),
             ],
             check=True,
         )
@@ -129,18 +144,32 @@ def _load_or_build_lib() -> ctypes.CDLL:
 
     lib = ctypes.CDLL(str(so_path))
     lib.sm86_df12_dequant.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p,
-        ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
         ctypes.c_void_p,
     ]
     lib.sm86_df12_dequant.restype = ctypes.c_int
     lib.sm86_df12_gemv.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
         ctypes.c_void_p,
     ]
     lib.sm86_df12_gemv.restype = ctypes.c_int
@@ -167,17 +196,18 @@ def compress_bf16_to_df12(w_bf16: torch.Tensor) -> DF12Weight:
     # Pass 1: exponent histogram across all rows.
     hist = torch.zeros(256, dtype=torch.int64, device=device)
     for i in range(n_chunks):
-        rows = w_bf16[i * chunk:(i + 1) * chunk]
+        rows = w_bf16[i * chunk : (i + 1) * chunk]
         u32 = rows.view(torch.int16).to(torch.int32) & 0xFFFF
         exp8 = ((u32 >> 7) & 0xFF).to(torch.uint8)
         hist += torch.bincount(exp8.flatten(), minlength=256)
 
     # Top-15 most frequent exponent bytes become the nibble lookup table.
     exp_lut = torch.topk(hist, 15).indices.sort().values.to(torch.uint8)
+    lut_host = exp_lut.cpu().tolist()
+    contiguous = all(lut_host[i] == lut_host[0] + i for i in range(15))
+    exp_base = int(lut_host[0]) if contiguous else -1
     inv_lut = torch.full((256,), 15, dtype=torch.uint8, device=device)
-    inv_lut[exp_lut.long()] = torch.arange(
-        15, dtype=torch.uint8, device=device
-    )
+    inv_lut[exp_lut.long()] = torch.arange(15, dtype=torch.uint8, device=device)
 
     # Pass 2: encode chunks and collect escape (nibble 15) entries.
     sm_parts: list[torch.Tensor] = []
@@ -213,10 +243,12 @@ def compress_bf16_to_df12(w_bf16: torch.Tensor) -> DF12Weight:
 
     # Sparse CSR layout for escape exponents, sorted by (row, col).
     counts = torch.bincount(esc_row, minlength=n)
-    esc_row_ptr = torch.cat([
-        torch.zeros(1, dtype=torch.int64, device=device),
-        counts.cumsum(0),
-    ]).to(torch.int32)
+    esc_row_ptr = torch.cat(
+        [
+            torch.zeros(1, dtype=torch.int64, device=device),
+            counts.cumsum(0),
+        ]
+    ).to(torch.int32)
     esc_col_idx = esc_col.to(torch.uint16)
     esc_exp_u8 = esc_exp
     if esc_col_idx.numel() == 0:
@@ -233,6 +265,7 @@ def compress_bf16_to_df12(w_bf16: torch.Tensor) -> DF12Weight:
         esc_exp_u8=esc_exp_u8,
         N=n,
         K=k,
+        exp_base=exp_base,
     )
 
 
@@ -243,8 +276,7 @@ def df12_dequant(
     """Dequantize rows [0, n) of a DF12 weight back to BF16."""
     lib = _load_or_build_lib()
     n = df12.N if n_rows is None else min(n_rows, df12.N)
-    out = torch.empty((n, df12.K), dtype=torch.bfloat16,
-                      device=df12.sm_u8.device)
+    out = torch.empty((n, df12.K), dtype=torch.bfloat16, device=df12.sm_u8.device)
     stream = torch.cuda.current_stream(out.device).cuda_stream
     lib.sm86_df12_dequant(
         ctypes.c_void_p(df12.sm_u8.data_ptr()),
@@ -254,7 +286,9 @@ def df12_dequant(
         ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
         ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
         ctypes.c_void_p(out.data_ptr()),
-        ctypes.c_int(n), ctypes.c_int(df12.K),
+        ctypes.c_int(n),
+        ctypes.c_int(df12.K),
+        ctypes.c_int(df12.exp_base),
         ctypes.c_void_p(stream),
     )
     return out
@@ -268,17 +302,14 @@ def df12_linear_tiled(
 ) -> torch.Tensor:
     """Tiled dequant + GEMM for wide weights (rows > tile_rows)."""
     lib = _load_or_build_lib()
-    out = torch.empty((x2d.shape[0], n), dtype=torch.bfloat16,
-                      device=x2d.device)
+    out = torch.empty((x2d.shape[0], n), dtype=torch.bfloat16, device=x2d.device)
     stream = torch.cuda.current_stream(x2d.device).cuda_stream
-    scratch = _get_dequant_scratch(
-        x2d.device, min(tile_rows, n) * df12.K
-    )
+    scratch = _get_dequant_scratch(x2d.device, min(tile_rows, n) * df12.K)
 
     for r0 in range(0, n, tile_rows):
         r1 = min(r0 + tile_rows, n)
         nr = r1 - r0
-        buf = scratch[:nr * df12.K].view(nr, df12.K)
+        buf = scratch[: nr * df12.K].view(nr, df12.K)
         lib.sm86_df12_dequant(
             ctypes.c_void_p(df12.sm_u8[r0:r1].data_ptr()),
             ctypes.c_void_p(df12.exp_nib[r0:r1].data_ptr()),
@@ -287,7 +318,9 @@ def df12_linear_tiled(
             ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
             ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
             ctypes.c_void_p(buf.data_ptr()),
-            ctypes.c_int(nr), ctypes.c_int(df12.K),
+            ctypes.c_int(nr),
+            ctypes.c_int(df12.K),
+            ctypes.c_int(df12.exp_base),
             ctypes.c_void_p(stream),
         )
         torch.mm(x2d, buf.t(), out=out[:, r0:r1])
@@ -320,7 +353,10 @@ def df12_linear(
             ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
             ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
             ctypes.c_void_p(out.data_ptr()),
-            ctypes.c_int(m), ctypes.c_int(n), ctypes.c_int(df12.K),
+            ctypes.c_int(m),
+            ctypes.c_int(n),
+            ctypes.c_int(df12.K),
+            ctypes.c_int(df12.exp_base),
             ctypes.c_void_p(stream),
         )
         return out.reshape(*x.shape[:-1], n)

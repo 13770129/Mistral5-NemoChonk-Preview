@@ -136,6 +136,67 @@ __global__ void sm86_df12_dequant_kernel(
   }
 }
 
+// Contiguous-window fast path: the top-15 exponents form a run
+// [base_exp, base_exp+15), so nibble->exponent is a single add and no
+// shared LUT or in-loop escape search is needed. Escape columns are
+// patched after the main loop.
+__global__ void sm86_df12_dequant_kernel_contig(
+    const uint8_t* sm_u8, const uint8_t* exp_nib,
+    const uint8_t* exp_lut, const int32_t* esc_row_ptr,
+    const uint16_t* esc_col_idx, const uint8_t* esc_exp_u8,
+    uint16_t* out_bf16, int N, int K, int base_exp) {
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (row >= N) {
+    return;
+  }
+  const int lane = threadIdx.x & 31;
+
+  const int esc_lo = esc_row_ptr[row];
+  const int esc_hi = esc_row_ptr[row + 1];
+
+  const uint8_t* sm_row = sm_u8 + (int64_t)row * K;
+  const uint8_t* exp_row = exp_nib + (int64_t)row * (K >> 1);
+  uint16_t* out_row = out_bf16 + (int64_t)row * K;
+
+  for (int c = lane * 16; c < K; c += 512) {
+    const uint4 sm4 = __ldg(reinterpret_cast<const uint4*>(sm_row + c));
+    const uint2 nib2 =
+        __ldg(reinterpret_cast<const uint2*>(exp_row + (c >> 1)));
+
+    uint16_t v16[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t sm_b = reinterpret_cast<const uint8_t*>(&sm4)[i];
+      const uint32_t nib_word = (i < 8) ? nib2.x : nib2.y;
+      const uint8_t nib_byte =
+          static_cast<uint8_t>(nib_word >> (8 * ((i >> 1) & 3)));
+      const uint8_t nib = (i & 1)
+                               ? static_cast<uint8_t>(nib_byte >> 4)
+                               : static_cast<uint8_t>(nib_byte & 0xF);
+      const uint8_t exp8 = static_cast<uint8_t>(base_exp + nib);
+      v16[i] = (nib == 15) ? 0 : df12_to_bf16_bits(sm_b, exp8);
+    }
+
+    uint4* out4 = reinterpret_cast<uint4*>(out_row + c);
+    out4[0] = make_uint4(
+        (uint32_t)v16[0] | ((uint32_t)v16[1] << 16),
+        (uint32_t)v16[2] | ((uint32_t)v16[3] << 16),
+        (uint32_t)v16[4] | ((uint32_t)v16[5] << 16),
+        (uint32_t)v16[6] | ((uint32_t)v16[7] << 16));
+    out4[1] = make_uint4(
+        (uint32_t)v16[8] | ((uint32_t)v16[9] << 16),
+        (uint32_t)v16[10] | ((uint32_t)v16[11] << 16),
+        (uint32_t)v16[12] | ((uint32_t)v16[13] << 16),
+        (uint32_t)v16[14] | ((uint32_t)v16[15] << 16));
+  }
+  __syncwarp();
+
+  for (int e = esc_lo + lane; e < esc_hi; e += 32) {
+    const int col = esc_col_idx[e];
+    out_row[col] = df12_to_bf16_bits(sm_row[col], esc_exp_u8[e]);
+  }
+}
+
 // GEMV: out[m, row] = sum_c x[m, c] * W[row, c], m in [0, M), with W in
 // DF12 format. One warp per output row; BM output rows are processed per
 // block row. Escape lookups are skipped unless a chunk contains a nibble
@@ -228,6 +289,103 @@ __global__ void sm86_df12_gemv_kernel(
   }
 }
 
+// Contiguous-window fast path for GEMV: same geometry and accumulation
+// order as the LUT kernel, but exponent decoding is a single add; escape
+// columns are applied after the main K loop and before the warp
+// reduction so each lane's escaped columns feed its partial sum.
+template <int BM>
+__global__ void sm86_df12_gemv_kernel_contig(
+    const __nv_bfloat16* x_bf16, const uint8_t* sm_u8,
+    const uint8_t* exp_nib, const uint8_t* exp_lut,
+    const int32_t* esc_row_ptr, const uint16_t* esc_col_idx,
+    const uint8_t* esc_exp_u8, __nv_bfloat16* out_bf16, int M, int N,
+    int K, int base_exp) {
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (row >= N) {
+    return;
+  }
+  const int lane = threadIdx.x & 31;
+
+  const int esc_lo = esc_row_ptr[row];
+  const int esc_hi = esc_row_ptr[row + 1];
+
+  float acc[BM] = {0.0f};
+
+  const uint8_t* sm_row = sm_u8 + (int64_t)row * K;
+  const uint8_t* exp_row = exp_nib + (int64_t)row * (K >> 1);
+
+  for (int c = lane * 16; c < K; c += 512) {
+    const uint4 sm4 = __ldg(reinterpret_cast<const uint4*>(sm_row + c));
+    const uint2 nib2 =
+        __ldg(reinterpret_cast<const uint2*>(exp_row + (c >> 1)));
+
+    uint16_t wb[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t sm_b = reinterpret_cast<const uint8_t*>(&sm4)[i];
+      const uint32_t nib_word = (i < 8) ? nib2.x : nib2.y;
+      const uint8_t nib_byte =
+          static_cast<uint8_t>(nib_word >> (8 * ((i >> 1) & 3)));
+      const uint8_t nib = (i & 1)
+                               ? static_cast<uint8_t>(nib_byte >> 4)
+                               : static_cast<uint8_t>(nib_byte & 0xF);
+      const uint8_t exp8 = static_cast<uint8_t>(base_exp + nib);
+      wb[i] = (nib == 15) ? 0 : df12_to_bf16_bits(sm_b, exp8);
+    }
+
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
+        const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+        const uint4 ay =
+            __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+        const uint16_t* ax16 = reinterpret_cast<const uint16_t*>(&ax);
+        const uint16_t* ay16 = reinterpret_cast<const uint16_t*>(&ay);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          acc[m] += __uint_as_float((uint32_t)wb[i] << 16) *
+                    __uint_as_float((uint32_t)ax16[i] << 16);
+          acc[m] += __uint_as_float((uint32_t)wb[8 + i] << 16) *
+                    __uint_as_float((uint32_t)ay16[i] << 16);
+        }
+      }
+    }
+  }
+
+  for (int e = esc_lo + lane; e < esc_hi; e += 32) {
+    const int col = esc_col_idx[e];
+    const float w = df12_to_f32(__ldg(sm_row + col), esc_exp_u8[e]);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+        acc[m] += w * __uint_as_float(
+                          (uint32_t)(*reinterpret_cast<
+                              const uint16_t*>(xp))
+                          << 16);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < BM; ++m) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
+    }
+  }
+
+  if (lane == 0) {
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        out_bf16[(int64_t)m * N + row] = __float2bfloat16(acc[m]);
+      }
+    }
+  }
+}
+
 template <int BM>
 static int launch_gemv_tile(cudaStream_t st, int grid,
                             const __nv_bfloat16* x, const uint8_t* sm,
@@ -235,9 +393,16 @@ static int launch_gemv_tile(cudaStream_t st, int grid,
                             const int32_t* esc_ptr,
                             const uint16_t* esc_col,
                             const uint8_t* esc_exp,
-                            __nv_bfloat16* out, int M, int N, int K) {
-  sm86_df12_gemv_kernel<BM><<<grid, 128, 0, st>>>(
-      x, sm, nib, lut, esc_ptr, esc_col, esc_exp, out, M, N, K);
+                            __nv_bfloat16* out, int M, int N, int K,
+                            int exp_base) {
+  if (exp_base >= 0) {
+    sm86_df12_gemv_kernel_contig<BM><<<grid, 128, 0, st>>>(
+        x, sm, nib, lut, esc_ptr, esc_col, esc_exp, out, M, N, K,
+        exp_base);
+  } else {
+    sm86_df12_gemv_kernel<BM><<<grid, 128, 0, st>>>(
+        x, sm, nib, lut, esc_ptr, esc_col, esc_exp, out, M, N, K);
+  }
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
@@ -246,20 +411,33 @@ static int launch_gemv_tile(cudaStream_t st, int grid,
 extern "C" int sm86_df12_dequant(
     const void* sm_u8, const void* exp_nib, const void* exp_lut,
     const void* esc_row_ptr, const void* esc_col_idx,
-    const void* esc_exp_u8, void* out_bf16, int N, int K, void* stream) {
+    const void* esc_exp_u8, void* out_bf16, int N, int K, int exp_base,
+    void* stream) {
   if (!sm_u8 || !exp_nib || !exp_lut || !esc_row_ptr || !esc_col_idx ||
-      !esc_exp_u8 || !out_bf16 || N <= 0 || K <= 0 || (K & 15) != 0) {
+      !esc_exp_u8 || !out_bf16 || N <= 0 || K <= 0 || (K & 15) != 0 ||
+      exp_base < -1 || exp_base > 241) {
     return -1;
   }
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
-  sm86_df12_dequant_kernel<<<(N + 3) / 4, 128, 0, st>>>(
-      static_cast<const uint8_t*>(sm_u8),
-      static_cast<const uint8_t*>(exp_nib),
-      static_cast<const uint8_t*>(exp_lut),
-      static_cast<const int32_t*>(esc_row_ptr),
-      static_cast<const uint16_t*>(esc_col_idx),
-      static_cast<const uint8_t*>(esc_exp_u8),
-      static_cast<uint16_t*>(out_bf16), N, K);
+  if (exp_base >= 0) {
+    sm86_df12_dequant_kernel_contig<<<(N + 3) / 4, 128, 0, st>>>(
+        static_cast<const uint8_t*>(sm_u8),
+        static_cast<const uint8_t*>(exp_nib),
+        static_cast<const uint8_t*>(exp_lut),
+        static_cast<const int32_t*>(esc_row_ptr),
+        static_cast<const uint16_t*>(esc_col_idx),
+        static_cast<const uint8_t*>(esc_exp_u8),
+        static_cast<uint16_t*>(out_bf16), N, K, exp_base);
+  } else {
+    sm86_df12_dequant_kernel<<<(N + 3) / 4, 128, 0, st>>>(
+        static_cast<const uint8_t*>(sm_u8),
+        static_cast<const uint8_t*>(exp_nib),
+        static_cast<const uint8_t*>(exp_lut),
+        static_cast<const int32_t*>(esc_row_ptr),
+        static_cast<const uint16_t*>(esc_col_idx),
+        static_cast<const uint8_t*>(esc_exp_u8),
+        static_cast<uint16_t*>(out_bf16), N, K);
+  }
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
@@ -271,10 +449,10 @@ extern "C" int sm86_df12_gemv(
     const void* x_bf16, const void* sm_u8, const void* exp_nib,
     const void* exp_lut, const void* esc_row_ptr, const void* esc_col_idx,
     const void* esc_exp_u8, void* out_bf16, int M, int N, int K,
-    void* stream) {
+    int exp_base, void* stream) {
   if (!x_bf16 || !sm_u8 || !exp_nib || !exp_lut || !esc_row_ptr ||
       !esc_col_idx || !esc_exp_u8 || !out_bf16 || M <= 0 || N <= 0 ||
-      K <= 0 || (K & 15) != 0) {
+      K <= 0 || (K & 15) != 0 || exp_base < -1 || exp_base > 241) {
     return -1;
   }
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
@@ -306,16 +484,20 @@ extern "C" int sm86_df12_gemv(
     int rc;
     if (BM == 1) {
       rc = launch_gemv_tile<1>(st, grid, xt, sm, nib, lut, esc_ptr,
-                                esc_col, esc_exp, ot, tile, N, K);
+                                esc_col, esc_exp, ot, tile, N, K,
+                                exp_base);
     } else if (BM == 2) {
       rc = launch_gemv_tile<2>(st, grid, xt, sm, nib, lut, esc_ptr,
-                                esc_col, esc_exp, ot, tile, N, K);
+                                esc_col, esc_exp, ot, tile, N, K,
+                                exp_base);
     } else if (BM == 4) {
       rc = launch_gemv_tile<4>(st, grid, xt, sm, nib, lut, esc_ptr,
-                                esc_col, esc_exp, ot, tile, N, K);
+                                esc_col, esc_exp, ot, tile, N, K,
+                                exp_base);
     } else {
       rc = launch_gemv_tile<8>(st, grid, xt, sm, nib, lut, esc_ptr,
-                                esc_col, esc_exp, ot, tile, N, K);
+                                esc_col, esc_exp, ot, tile, N, K,
+                                exp_base);
     }
     if (rc != 0) {
       return rc;
