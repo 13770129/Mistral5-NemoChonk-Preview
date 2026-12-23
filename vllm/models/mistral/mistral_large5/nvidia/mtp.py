@@ -14,6 +14,7 @@ from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     RowParallelLinear,
@@ -50,7 +51,6 @@ from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -136,9 +136,7 @@ class _CappedParallelLMHead(nn.Module):
             base.quant_method,
             (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
         ):
-            raise ValueError(
-                "VLLM_MTP_DRAFT_VOCAB_CAP needs an unquantized lm_head"
-            )
+            raise ValueError("VLLM_MTP_DRAFT_VOCAB_CAP needs an unquantized lm_head")
         self.base = base
         self.cap = cap
 
@@ -587,3 +585,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
         # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
         return loaded | {"model.embed_tokens.weight", "lm_head.weight"}
+
+    def process_weights_after_loading(self) -> None:
+        from vllm.models.mistral.mistral_large5.nvidia.mtp_static_hot import (
+            maybe_attach_mtp_route_counter,
+            maybe_compact_mtp_hot_experts,
+        )
+
+        maybe_attach_mtp_route_counter(self)
+        maybe_compact_mtp_hot_experts(self)
