@@ -535,6 +535,13 @@ class HummingExpertCache:
         if self._vmm_pool is None:
             return self.active_slots
         free_b, total_b = torch.cuda.mem_get_info(self.device)
+        elastic_reserve_gib = float(
+            os.getenv("VLLM_HUMMING_ELASTIC_RESERVE_GIB", "0") or "0"
+        )
+        if elastic_reserve_gib > 0:
+            reserve_bytes = min(
+                reserve_bytes, int(elastic_reserve_gib * 1024**3)
+            )
         if max_vram_target_bytes > 0:
             budget = max(
                 0, max_vram_target_bytes - (total_b - free_b) - reserve_bytes
