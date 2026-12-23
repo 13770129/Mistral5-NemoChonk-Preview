@@ -4,9 +4,11 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
@@ -33,6 +35,22 @@ static inline float round_to_bf16_f32(float x) {
     float f;
     std::memcpy(&f, &bits, 4);
     return f;
+}
+
+static int parse_spin_ms_env(const char* name) {
+    const char* s = std::getenv(name);
+    if (s == nullptr) return 0;
+    char* end = nullptr;
+    long v = std::strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v <= 0) return 0;
+    if (v > 60000) v = 60000;
+    return static_cast<int>(v);
+}
+
+static inline int64_t monotonic_ns() {
+    return static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 constexpr int MAX_CCX = 16;
@@ -413,6 +431,8 @@ struct CpuMoePoolState {
     CpuMoeMailbox* mb = nullptr;
     std::vector<CpuMoeLayerDesc> layers;
     int num_threads = 12;
+    int spin_ms = 0;
+    std::atomic<int64_t> last_doorbell_ns{0};
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> cur_epoch{0};
     int cur_n_miss = 0;
@@ -510,9 +530,41 @@ struct CpuMoePoolState {
         pin_thread(tid);
         alignas(64) float x_loc[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
         int idle_spins = 0;
+        // Post-work holdout: spin while the master's doorbell timestamp is
+        // recent (clock checked every 64 pauses); no clock calls when off.
+        bool spinning = false;
+        int spin_pauses = 0;
+        const int64_t spin_ns = int64_t(spin_ms) * 1000000;
         while (!stop.load(std::memory_order_relaxed)) {
             if (try_claim_task(tid, x_loc)) {
                 idle_spins = 0;
+                spinning = true;
+                spin_pauses = 0;
+                continue;
+            }
+            if (spin_ms > 0) {
+                if (spinning) {
+                    if (++spin_pauses < 64) {
+                        _mm_pause();
+                        continue;
+                    }
+                    spin_pauses = 0;
+                    const int64_t ts =
+                        last_doorbell_ns.load(std::memory_order_relaxed);
+                    if (ts != 0 && monotonic_ns() - ts < spin_ns) {
+                        _mm_pause();
+                        continue;
+                    }
+                    spinning = false;
+                }
+                const int64_t ts =
+                    last_doorbell_ns.load(std::memory_order_relaxed);
+                if (ts != 0 && monotonic_ns() - ts < spin_ns) {
+                    spinning = true;
+                    spin_pauses = 0;
+                    continue;
+                }
+                usleep(50);
                 continue;
             }
             if (++idle_spins < 200000) {
@@ -528,9 +580,39 @@ struct CpuMoePoolState {
         alignas(64) float x_loc[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
         uint32_t last_seq = 0;
         int idle_spins = 0;
+        // Post-doorbell holdout: spin while the doorbell timestamp is recent
+        // (clock checked every 64 pauses); no clock calls when off.
+        bool spinning = false;
+        int spin_pauses = 0;
+        const int64_t spin_ns = int64_t(spin_ms) * 1000000;
         while (!stop.load(std::memory_order_relaxed)) {
             uint32_t seq = __atomic_load_n(&mb->doorbell, __ATOMIC_ACQUIRE);
             if (seq == last_seq) {
+                if (spin_ms > 0) {
+                    if (spinning) {
+                        if (++spin_pauses < 64) {
+                            _mm_pause();
+                            continue;
+                        }
+                        spin_pauses = 0;
+                        const int64_t ts =
+                            last_doorbell_ns.load(std::memory_order_relaxed);
+                        if (ts != 0 && monotonic_ns() - ts < spin_ns) {
+                            _mm_pause();
+                            continue;
+                        }
+                        spinning = false;
+                    }
+                    const int64_t ts =
+                        last_doorbell_ns.load(std::memory_order_relaxed);
+                    if (ts != 0 && monotonic_ns() - ts < spin_ns) {
+                        spinning = true;
+                        spin_pauses = 0;
+                        continue;
+                    }
+                    usleep(50);
+                    continue;
+                }
                 if (++idle_spins < 400000) {
                     _mm_pause();
                 } else {
@@ -540,13 +622,18 @@ struct CpuMoePoolState {
             }
             idle_spins = 0;
             last_seq = seq;
+            if (spin_ms > 0) {
+                last_doorbell_ns.store(monotonic_ns(),
+                                       std::memory_order_relaxed);
+                spinning = true;
+                spin_pauses = 0;
+            }
 
             const int M = mb->M;
             const CpuMoeLayerDesc& L = layers[mb->layer_idx];
             const int K1 = L.K1;
             const int N1 = L.N1;
             const int total_x = M * K1;
-            for (int i = 0; i < total_x; ++i) x_f32[i] = bf16_to_f32(mb->x_bf16[i]);
 
             cur_n_miss = mb->n_miss_experts;
             if (cur_n_miss <= 0) {
@@ -555,6 +642,7 @@ struct CpuMoePoolState {
                 __atomic_store_n(&mb->done, seq, __ATOMIC_RELEASE);
                 continue;
             }
+            for (int i = 0; i < total_x; ++i) x_f32[i] = bf16_to_f32(mb->x_bf16[i]);
 
             // Adaptive chunking: keep per-expert parallelism inside the home
             // CCX when many experts are in flight; fan out across all CCXs
@@ -648,6 +736,10 @@ void cpu_moe_pool_start(CpuMoeMailbox* mb, const CpuMoeLayerDesc* layers, int nu
     g_pool->mb = mb;
     g_pool->layers.assign(layers, layers + num_layers);
     g_pool->num_threads = num_threads > 0 ? num_threads : 12;
+
+    // Optional post-work holdout (ms) for the CPU MoE threads;
+    // 0/unset keeps the exact legacy idle behavior.
+    g_pool->spin_ms = parse_spin_ms_env("VLLM_HUMMING_CPU_SPIN_MS");
 
     // Physical-core / L3-CCX discovery via sysfs; fall back to linear
     // 0..num_threads-1 with a single CCX when sysfs is unavailable.

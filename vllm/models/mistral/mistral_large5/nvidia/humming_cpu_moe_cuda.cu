@@ -5,7 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <chrono>
 #include <thread>
+#include <sched.h>
 #include <unistd.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -13,6 +15,16 @@
 #include "humming_cpu_moe_shared.h"
 
 namespace {
+
+static int parse_spin_ms_env(const char* name) {
+    const char* s = std::getenv(name);
+    if (s == nullptr) return 0;
+    char* end = nullptr;
+    long v = std::strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v <= 0) return 0;
+    if (v > 60000) v = 60000;
+    return static_cast<int>(v);
+}
 
 // System-scope release store / acquire load with L1/L2 cache bypass for the
 // zero-copy CpuMoeMailbox handed off to the host (PCIe, no native system atomics).
@@ -643,6 +655,29 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
     cudaStream_t cuda_stream = (cudaStream_t)stream;
     g_vault_thread = std::thread([vmb, vault_dev, cuda_stream]() {
         cudaSetDevice(vault_dev);
+
+        // Optional pinning of the watcher thread to a logical CPU id.
+        const char* cpu_env = std::getenv("VLLM_HUMMING_VAULT_CPU");
+        if (cpu_env != nullptr) {
+            char* end = nullptr;
+            long cpu = std::strtol(cpu_env, &end, 10);
+            if (end != cpu_env && *end == '\0' &&
+                cpu >= 0 && cpu < CPU_SETSIZE) {
+                cpu_set_t cpuset;
+                CPU_ZERO(&cpuset);
+                CPU_SET(static_cast<int>(cpu), &cpuset);
+                sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+            }
+        }
+
+        // Optional post-doorbell holdout (ms): spin (pause) after the
+        // last doorbell until spin_ms elapses, then usleep(50) and
+        // re-poll.
+        const int spin_ms = parse_spin_ms_env("VLLM_HUMMING_VAULT_SPIN_MS");
+        std::chrono::steady_clock::time_point last_active{};
+        bool spinning = false;
+        int spin_pauses = 0;
+
         const char* dbg = std::getenv("VLLM_HUMMING_VAULT_DEBUG");
         bool debug = dbg && dbg[0] != 0 && dbg[0] != '0';
         int dbg_cnt = 0;
@@ -654,6 +689,11 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
             if (cur != last) {
                 last = cur;
                 spin = 0;
+                if (spin_ms > 0) {
+                    last_active = std::chrono::steady_clock::now();
+                    spinning = true;
+                    spin_pauses = 0;
+                }
                 const int m = vmb->M;
                 if (debug && dbg_cnt < 8) {
                     fprintf(stderr,
@@ -686,6 +726,27 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                                      __ATOMIC_RELEASE);
                 }
             } else {
+                if (spin_ms > 0) {
+                    if (spinning) {
+                        if (++spin_pauses < 64) {
+    #if defined(__x86_64__)
+                            _mm_pause();
+    #endif
+                            continue;
+                        }
+                        spin_pauses = 0;
+                        if (std::chrono::steady_clock::now() - last_active <
+                            std::chrono::milliseconds(spin_ms)) {
+    #if defined(__x86_64__)
+                            _mm_pause();
+    #endif
+                            continue;
+                        }
+                        spinning = false;
+                    }
+                    usleep(50);
+                    continue;
+                }
                 if (++spin >= 80000) {
                     usleep(50);
                 }
