@@ -4,6 +4,7 @@
 
 import copy
 import gc
+import math
 import os
 from bisect import bisect_right
 from collections.abc import Generator
@@ -264,6 +265,15 @@ class ExtensibleKVCache:
         self._elastic_block_mapped[:initial_blocks] = b"\x01" * initial_blocks
         transient = max(self.reserved_headroom_bytes, self.torch_reserve_growth_bytes)
         self._elastic_headroom_bytes = transient + (256 << 20)
+        cap_env = os.getenv("VLLM_ELASTIC_HEADROOM_GIB", "").strip()
+        try:
+            cap_gib = float(cap_env) if cap_env else 0.0
+        except ValueError:
+            cap_gib = 0.0
+        if math.isfinite(cap_gib) and cap_gib > 0:
+            self._elastic_headroom_bytes = min(
+                self._elastic_headroom_bytes, int(cap_gib * 1024**3)
+            )
         self._elastic_expert_cache = expert_cache
 
     def ensure_blocks_mapped(self, new_block_ids: tuple[list[int], ...]) -> None:
@@ -293,15 +303,15 @@ class ExtensibleKVCache:
         }
         if needed_g:
             needed_bytes = len(needed_g) * granule
-            free_b, total_b = torch.cuda.mem_get_info(self.buffer.device)
+            free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
             target_b = getattr(self._elastic_expert_cache, "_vram_target_b", 0)
             avail_b = (
                 max(0, target_b - (total_b - free_b)) if target_b > 0 else free_b
             )
             deficit = (needed_bytes + self._elastic_headroom_bytes) - avail_b
             if deficit > 0 and self._elastic_expert_cache is not None:
-                torch.cuda.empty_cache()
-                free_b, total_b = torch.cuda.mem_get_info(self.buffer.device)
+                torch.accelerator.empty_cache()
+                free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
                 avail_b = (
                     max(0, target_b - (total_b - free_b))
                     if target_b > 0
