@@ -21,7 +21,7 @@ from .humming_cpu_moe import _load_or_build_lib
 
 logger = init_logger(__name__)
 
-_VAULT_RESERVE_GIB = 1.2
+_VAULT_RESERVE_GIB = float(os.getenv("VLLM_HUMMING_VAULT_RESERVE_GIB", "1.2"))
 
 
 def _bind_vault_lib(lib: ctypes.CDLL) -> None:
