@@ -310,7 +310,7 @@ class HummingRemoteVault:
 
     def _capture_graphs(self, template_fe: torch.Tensor) -> None:
         self._graphs = {}
-        if template_fe is None:
+        if template_fe is None or self.vault_n_slots <= 0:
             return
 
         import dataclasses

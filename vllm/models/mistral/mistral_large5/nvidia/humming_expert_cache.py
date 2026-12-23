@@ -185,7 +185,7 @@ class HummingExpertCache:
                 reserve_slots = self.n_slots
             else:
                 try:
-                    reserve_slots = max(0, int(after_gpu0))
+                    reserve_slots = min(self.n_slots, max(0, int(after_gpu0)))
                 except ValueError:
                     reserve_slots = 0
             if reserve_slots > 0:
@@ -284,6 +284,7 @@ class HummingExpertCache:
     def can_vault_prefill(self, num_tokens: int) -> bool:
         return (
             self._remote_vault is not None
+            and self._remote_vault.vault_n_slots > 0
             and self._vault_prefill_enabled
             and num_tokens >= 64
             and not torch.cuda.is_current_stream_capturing()
