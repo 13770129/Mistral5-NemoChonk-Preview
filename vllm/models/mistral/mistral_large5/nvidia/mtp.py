@@ -533,6 +533,9 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             sc = self.logits_processor.soft_cap
             if sc is not None:
                 logits = sc * torch.tanh(logits / sc)
+            head_dtype = self.logits_processor.head_dtype
+            if head_dtype is not None and logits.dtype != head_dtype:
+                logits = logits.to(head_dtype)
             return logits
 
         if self.draft_vocab_cap:

@@ -7,6 +7,7 @@ import time
 import torch
 import torch.nn as nn
 
+from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.async_utils import new_d2h_stream, stream
 from vllm.v1.worker.gpu.spec_decode.draft_bridge import apply_draft_bridge
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
@@ -121,6 +122,13 @@ class MTPSpeculator(TargetDependentARSpeculator):
             and hasattr(draft_model.model, "compact_topk_indices")
         )
         return draft_model
+
+    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+        # Capped-vocab drafts need -inf cached fill so off-cap tokens have q=0.
+        if getattr(self.model, "draft_vocab_cap", 0):
+            dtype, _ = super().draft_logits_spec(vllm_config)
+            return dtype, float("-inf")
+        return super().draft_logits_spec(vllm_config)
 
     def on_prefill_begin(self, num_reqs: int) -> None:
         self._is_step0_prefill = True
