@@ -200,6 +200,7 @@ class RejectionSampler:
             and self.watermark_key is None
             and self.synthetic_conditional_rates is None
             and self.fly_window_size == 0
+            and not self.use_block_verification
         )
 
     def _get_logprobs_tensors(

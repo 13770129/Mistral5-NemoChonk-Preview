@@ -10,6 +10,7 @@ from vllm.triton_utils import tl, triton
 def _draft_bridge_kernel(
     draft_tokens_ptr,
     use_suffix_ptr,
+    bridged_ptr,
     idx_mapping_ptr,
     total_len_ptr,
     token_ids_ptr,
@@ -22,6 +23,8 @@ def _draft_bridge_kernel(
     # override scheduled, and skip requests whose history is too short to
     # contain (d0, d1) followed by num_steps - 2 bridge tokens.
     req_idx = tl.program_id(0)
+    if bridged_ptr is not None:
+        tl.store(bridged_ptr + req_idx, 0)
     if use_suffix_ptr is not None and tl.load(use_suffix_ptr + req_idx) != 0:
         return
     req = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -60,6 +63,8 @@ def _draft_bridge_kernel(
                     draft_tokens_ptr.dtype.element_ty
                 ),
             )
+        if bridged_ptr is not None:
+            tl.store(bridged_ptr + req_idx, 1)
 
 
 def _device_tensor(t: torch.Tensor):
@@ -76,6 +81,7 @@ def apply_draft_bridge(
     idx_mapping: torch.Tensor,
     num_reqs: int,
     num_steps: int,
+    overridden: torch.Tensor | None = None,
 ) -> None:
     """Fill the trailing draft tokens of each request with the token sequence
     following that request's newest occurrence of its first two draft tokens.
@@ -98,10 +104,13 @@ def apply_draft_bridge(
     idx_mapping = idx_mapping.contiguous()
     if use_suffix is not None:
         use_suffix = use_suffix.to(torch.int32).contiguous()
+    if overridden is not None:
+        overridden = overridden.to(torch.int32).contiguous()
 
     _draft_bridge_kernel[(num_reqs,)](
         draft_tokens,
         use_suffix,
+        overridden,
         idx_mapping,
         seq_lens,
         token_ids,

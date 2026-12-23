@@ -216,10 +216,10 @@ class DraftModelSpeculator(BaseSpeculator):
         self.use_local_argmax_reduction = (
             self.speculative_config.use_local_argmax_reduction
         )
-        self.use_exact_ze = os.getenv("VLLM_EXACT_ZE", "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
+        self.use_exact_ze = (
+            os.getenv("VLLM_EXACT_ZE", "0").strip().lower()
+            in ("1", "true", "yes")
+            and self.speculative_config.rejection_sample_method != "block"
         )
         self.use_draft_min_p = os.getenv(
             'VLLM_MTP_DRAFT_MIN_P', '1'
@@ -374,6 +374,10 @@ class DraftModelSpeculator(BaseSpeculator):
         DraftLogitsCache.row_mapping."""
         return False
 
+    def supports_onehot_draft_logits(self) -> bool:
+        """Whether drafts mark delta-q rows via DraftLogitsCache.onehot."""
+        return False
+
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
@@ -399,6 +403,13 @@ class DraftModelSpeculator(BaseSpeculator):
                 and self.supports_batch_sharded_draft_logits()
             ),
         )
+        if self.supports_onehot_draft_logits():
+            self.draft_logits.onehot = torch.zeros(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                dtype=torch.int32,
+                device=self.device,
+            )
 
     def set_eplb_state(self, eplb_state: EplbState) -> None:
         """Inject EPLB state after construction."""

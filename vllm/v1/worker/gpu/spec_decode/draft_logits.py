@@ -135,6 +135,10 @@ class DraftLogitsCache:
         self.values = torch.full(
             (num_rows, num_steps, vocab_size), fill, dtype=dtype, device=device
         )
+        # [max_num_reqs, num_steps] int32 mask: 1 means this cached draft step
+        # is a deterministic delta distribution at the drafted token, so
+        # rejection kernels must ignore its values row.
+        self.onehot: torch.Tensor | None = None
 
     def assign(self, idx_mapping: torch.Tensor, idx_mapping_np: np.ndarray) -> None:
         """Give a sharded cache's rows out by batch position. Call after

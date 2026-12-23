@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.async_utils import new_d2h_stream, stream
 from vllm.v1.worker.gpu.spec_decode.draft_bridge import apply_draft_bridge
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
@@ -15,6 +16,38 @@ from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
+
+
+@triton.jit(do_not_specialize=["n_mtp"])
+def _mark_onehot_draft_rows_kernel(
+    onehot_ptr,
+    onehot_stride,
+    idx_mapping_ptr,
+    use_suffix_ptr,
+    bridged_ptr,
+    n_mtp,
+    NUM_STEPS: tl.constexpr,
+):
+    """Mark deterministic delta-q rows on the draft logits cache.
+
+    A row is delta for all steps when the suffix proposer owns it, for steps
+    >= 2 when the bridge overwrote the tail, and for steps >= n_mtp when the
+    MTP tail holds a fixed token.
+    """
+    req_idx = tl.program_id(0)
+    req_state = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    is_suffix = False
+    if use_suffix_ptr is not None:
+        is_suffix = tl.load(use_suffix_ptr + req_idx) != 0
+    is_bridged = False
+    if bridged_ptr is not None:
+        is_bridged = tl.load(bridged_ptr + req_idx) != 0
+    row = req_state * onehot_stride
+    for k in tl.static_range(NUM_STEPS):
+        flag = is_suffix | (k >= n_mtp)
+        if k >= 2:
+            flag = flag | is_bridged
+        tl.store(onehot_ptr + row + k, flag.to(tl.int32))
 
 
 class MTPSpeculator(TargetDependentARSpeculator):
@@ -83,15 +116,20 @@ class MTPSpeculator(TargetDependentARSpeculator):
         else:
             self._d2h_stream = None
         self.suffix_speculator = None
+        self._bridge_mask = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
         if os.environ.get("VLLM_MTP_SUFFIX_HYBRID") == "1":
             assert req_states is not None
-            assert not getattr(self, "use_draft_logits", False)
             self.suffix_speculator = SuffixSpeculator(
                 vllm_config, device, req_states
             )
             self.suffix_match_threshold = int(
                 os.environ.get("VLLM_MTP_SUFFIX_MIN_MATCH", "4")
             )
+
+    def supports_onehot_draft_logits(self) -> bool:
+        return True
 
     def load_draft_model(
         self,
@@ -348,37 +386,67 @@ class MTPSpeculator(TargetDependentARSpeculator):
             # so target embed_tokens never hits an OOB gather; rejection sampling
             # remains 100% strictly lossless.
             draft_tokens[:num_reqs, n_mtp:n] = 0
-        if suffix is not None and not dummy_run and not is_profile:
-            if n > 0:
-                use_suffix = (
-                    suffix.match_lens[:num_reqs]
-                    >= self.suffix_match_threshold
-                )
-                draft_tokens[:num_reqs, :n] = torch.where(
-                    use_suffix.unsqueeze(1),
-                    suffix.drafts[:num_reqs, :n].clamp(min=0),
-                    draft_tokens[:num_reqs, :n],
-                )
+        use_suffix = None
+        bridged = None
+        if suffix is not None and not dummy_run and not is_profile and n > 0:
+            use_suffix = (
+                suffix.match_lens[:num_reqs]
+                >= self.suffix_match_threshold
+            )
+            draft_tokens[:num_reqs, :n] = torch.where(
+                use_suffix.unsqueeze(1),
+                suffix.drafts[:num_reqs, :n].clamp(min=0),
+                draft_tokens[:num_reqs, :n],
+            )
+            if (
+                n_mtp < n
+                and getattr(self, "enable_adaptive_verification", False)
+                and hasattr(self, "draft_token_confidence_probs")
+            ):
+                self.draft_token_confidence_probs[:num_reqs, n_mtp:n][
+                    ~use_suffix
+                ] = 0.0
+            if (
+                self._draft_bridge_enabled
+                and self._req_states is not None
+                and n >= 3
+            ):
+                overridden = None
                 if (
-                    n_mtp < n
-                    and getattr(self, "enable_adaptive_verification", False)
-                    and hasattr(self, "draft_token_confidence_probs")
+                    self.draft_logits is not None
+                    and self.draft_logits.onehot is not None
+                    and not self.use_exact_ze
                 ):
-                    self.draft_token_confidence_probs[:num_reqs, n_mtp:n][
-                        ~use_suffix
-                    ] = 0.0
-                if (
-                    self._draft_bridge_enabled
-                    and self._req_states is not None
-                    and n >= 3
-                    and (self.draft_logits is None or self.use_exact_ze)
-                ):
-                    apply_draft_bridge(
-                        draft_tokens,
-                        use_suffix,
-                        self._req_states,
-                        input_batch.idx_mapping[:num_reqs],
-                        num_reqs,
-                        n,
-                    )
+                    overridden = self._bridge_mask[:num_reqs]
+                apply_draft_bridge(
+                    draft_tokens,
+                    use_suffix,
+                    self._req_states,
+                    input_batch.idx_mapping[:num_reqs],
+                    num_reqs,
+                    n,
+                    overridden,
+                )
+                if overridden is not None:
+                    bridged = overridden
+        # Mark deterministic delta draft rows for rejection sampling.
+        if (
+            self.draft_logits is not None
+            and self.draft_logits.onehot is not None
+            and not self.use_exact_ze
+            and not dummy_run
+            and not is_profile
+            and num_reqs > 0
+        ):
+            if use_suffix is not None:
+                use_suffix = use_suffix.to(torch.int32)
+            _mark_onehot_draft_rows_kernel[(num_reqs,)](
+                self.draft_logits.onehot,
+                self.draft_logits.onehot.stride(0),
+                input_batch.idx_mapping[:num_reqs],
+                use_suffix,
+                bridged,
+                n_mtp,
+                NUM_STEPS=self.num_speculative_steps,
+            )
         return draft_tokens

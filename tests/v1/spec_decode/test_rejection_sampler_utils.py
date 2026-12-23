@@ -40,7 +40,9 @@ DEVICE = torch.device(current_platform.device_type)
 
 
 def _draft_logits(
-    values: torch.Tensor | None, row_mapping: torch.Tensor | None = None
+    values: torch.Tensor | None,
+    row_mapping: torch.Tensor | None = None,
+    onehot: torch.Tensor | None = None,
 ) -> DraftLogitsCache | None:
     """Wrap the draft logits tensor a test builds in a DraftLogitsCache."""
     if values is None:
@@ -50,6 +52,7 @@ def _draft_logits(
     )
     draft_logits.values = values
     draft_logits.row_mapping = row_mapping
+    draft_logits.onehot = onehot
     return draft_logits
 
 
@@ -57,10 +60,13 @@ def _rejection_sample(
     *,
     draft_logits: torch.Tensor | None,
     draft_logits_row_mapping: torch.Tensor | None = None,
+    onehot: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return rejection_sample(
-        draft_logits_cache=_draft_logits(draft_logits, draft_logits_row_mapping),
+        draft_logits_cache=_draft_logits(
+            draft_logits, draft_logits_row_mapping, onehot=onehot
+        ),
         **kwargs,
     )
 
@@ -1339,6 +1345,7 @@ def test_verify_rejects_unproposed_drafts():
     rejection_sampler.num_speculative_steps = K
     rejection_sampler.synthetic_conditional_rates = None
     rejection_sampler.use_block_verification = True
+    rejection_sampler.use_exact_ze = False
     rejection_sampler.fly_window_size = 0
     rejection_sampler.fly_entropy_threshold = 0.3
     rejection_sampler.fly_entropy_top_k = 3
@@ -2026,3 +2033,80 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("temperature", [0.6, 1.0])
+def test_onehot_draft_rows_match_target_distribution(
+    use_block_verification: bool, temperature: float
+):
+    """A delta-q row must verify as the one-hot token even when the cached
+    logits tensor is narrower than the delta token id."""
+    torch.manual_seed(7)
+    device = DEVICE
+    K = 3
+    num_trials = 10 * VOCAB_SIZE
+    target_logits_1d = torch.randn(VOCAB_SIZE, device=device, dtype=torch.float32)
+    if temperature > 0:
+        target_logits_1d /= temperature
+    draft_logits_1d = torch.randn(VOCAB_SIZE, device=device, dtype=torch.float32)
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        K,
+        temperature,
+        num_trials,
+    )
+    narrow_vocab = 128
+    delta_tok = 4000
+    narrow_logits = torch.randn(K, narrow_vocab, device=device, dtype=torch.float32)
+    inputs["draft_logits"] = (
+        narrow_logits.unsqueeze(0).expand(num_trials, -1, -1).contiguous()
+    )
+    draft_probs = torch.softmax(narrow_logits / temperature, dim=-1)
+    draft_tokens = torch.distributions.Categorical(probs=draft_probs).sample(
+        (num_trials,)
+    )
+    draft_tokens[:, 1] = delta_tok
+    inputs["draft_sampled"] = inputs["draft_sampled"].clone()
+    inputs["draft_sampled"].view(num_trials, K + 1)[:, 1:] = draft_tokens
+    onehot = torch.zeros(num_trials, K, dtype=torch.int32, device=device)
+    onehot[:, 1] = 1
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        onehot=onehot,
+        num_speculative_steps=K,
+        use_block_verification=use_block_verification,
+    )
+    target_probs = torch.softmax(target_logits_1d, dim=0)
+    for pos in range(K + 1):
+        mask = num_sampled >= pos + 1
+        _assert_distribution_match(
+            sampled[mask, pos],
+            target_probs,
+            device,
+            label=f"position {pos}",
+        )
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_onehot_draft_rows_greedy(use_block_verification: bool):
+    torch.manual_seed(11)
+    device = DEVICE
+    K = 3
+    num_trials = 64
+    target_logits_1d = torch.randn(VOCAB_SIZE, device=device, dtype=torch.float32)
+    draft_logits_1d = torch.randn(VOCAB_SIZE, device=device, dtype=torch.float32)
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d, draft_logits_1d, K, 0.0, num_trials
+    )
+    onehot = torch.ones(num_trials, K, dtype=torch.int32, device=device)
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        onehot=onehot,
+        num_speculative_steps=K,
+        use_block_verification=use_block_verification,
+    )
+    steps = torch.arange(K + 1, device=device).unsqueeze(0)
+    valid = steps < num_sampled.unsqueeze(1)
+    assert (sampled[valid] == target_logits_1d.argmax()).all()
