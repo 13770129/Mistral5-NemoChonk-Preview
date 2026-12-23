@@ -416,6 +416,15 @@ class MambaHybridModelState(DefaultModelState):
                 computed = input_batch.num_computed_tokens_np
                 lag = (
                     self.num_speculative_tokens
+                    * max(
+                        getattr(
+                            self.vllm_config.scheduler_config,
+                            "async_scheduling_depth",
+                            2,
+                        )
+                        - 1,
+                        1,
+                    )
                     if self.num_speculative_tokens > 0
                     and self.vllm_config.scheduler_config.async_scheduling
                     else 0
