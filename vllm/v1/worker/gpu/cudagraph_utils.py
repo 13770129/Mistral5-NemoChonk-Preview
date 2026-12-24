@@ -322,15 +322,31 @@ class CudaGraphManager:
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
+                batch_num_reqs = min(num_tokens, self.max_num_reqs)
                 token_keyed_descs.append(
                     BatchExecutionDescriptor(
                         cg_mode=decode_mode,
                         num_tokens=num_tokens,
-                        num_reqs=min(num_tokens, self.max_num_reqs),
+                        num_reqs=batch_num_reqs,
                         max_query_len=self.decode_query_len,
                         num_active_loras=num_active_loras,
                     )
                 )
+                if (
+                    num_tokens <= self.decode_query_len
+                    and batch_num_reqs != 1
+                ):
+                    # Single-request varlen decode graph: avoids padding a
+                    # one-request batch up to the batch-size-B graph.
+                    token_keyed_descs.append(
+                        BatchExecutionDescriptor(
+                            cg_mode=decode_mode,
+                            num_tokens=num_tokens,
+                            num_reqs=1,
+                            max_query_len=self.decode_query_len,
+                            num_active_loras=num_active_loras,
+                        )
+                    )
         elif capture_decode:
             # Attention backends size CUDA graph buffers and pick graph-compatible
             # paths by the recorded max (e.g. FA3 max_num_splits, FlashInfer's
@@ -418,7 +434,9 @@ class CudaGraphManager:
                 ]
                 current_range_start = 0
                 for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
-                    matching = list(group)
+                    matching = sorted(
+                        group, key=lambda d: (d.num_reqs is None, d.num_reqs or 0)
+                    )
                     for i in range(current_range_start, num_tokens + 1):
                         key = (i, num_active_loras)
                         self._candidates.setdefault(key, []).extend(matching)

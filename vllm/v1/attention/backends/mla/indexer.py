@@ -947,7 +947,8 @@ def _supports_flattened_device_query_lens() -> bool:
     return (
         current_platform.is_cuda()
         and (
-            current_platform.is_device_capability_family(90)
+            current_platform.is_device_capability_family(80)
+            or current_platform.is_device_capability_family(90)
             or current_platform.is_device_capability_family(120)
         )
         and has_deep_gemm()

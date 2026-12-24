@@ -816,6 +816,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_admitted_drafts_to_host=self.batch_sharder is not None,
         )
 
+        if self.adaptive_verification is not None and self.sampler is not None:
+            self.adaptive_verification.sampling_states = (
+                self.sampler.sampling_states
+            )
+
         self.block_tables = BlockTables(
             block_sizes=[g.block_size for g in kv_cache_groups],
             max_num_reqs=self.max_num_reqs,
@@ -967,6 +972,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
+        is_padding: bool | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -1045,6 +1051,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 dummy_run=True,
                 skip_attn_for_dummy_run=skip_attn,
                 is_profile=is_profile,
+                is_padding=is_padding,
                 context_len=context_len,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
@@ -1313,7 +1320,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for batch in self.adaptive_verification.batches_to_profile(
                 self.cudagraph_manager.captured_token_counts()
             ):
-                self._dummy_run(**batch, skip_eplb=True)
+                self._dummy_run(**batch, skip_eplb=True, is_padding=False)
         self.adaptive_verification.set_initial_cost_curves(timings)
 
     def _remove_request(self, req_id: str) -> bool:
@@ -1947,6 +1954,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        is_padding: bool | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
@@ -2097,7 +2105,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
-                is_padding=not is_profile,
+                is_padding=not is_profile if is_padding is None else is_padding,
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.

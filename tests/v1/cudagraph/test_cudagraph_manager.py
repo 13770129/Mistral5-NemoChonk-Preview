@@ -881,14 +881,42 @@ def test_varlen_decode_graphs_take_the_decode_cap_as_a_token_budget(monkeypatch)
             varlen_decode=True,
         )
         return sorted(
-            d.num_tokens
-            for d in manager._capture_descs[CUDAGraphMode.FULL]
-            if d.max_query_len is not None
+            {
+                d.num_tokens
+                for d in manager._capture_descs[CUDAGraphMode.FULL]
+                if d.max_query_len is not None
+            }
         )
 
-    assert varlen_tokens([8, 64]) == varlen_tokens([24]) == [1, 2, 4, 8, 10, 12, 14, 16]
+    assert (
+        varlen_tokens([8, 64])
+        == varlen_tokens([24])
+        == [1, 2, 3, 4, 8, 10, 12, 14, 16]
+    )
     # The decode token budget bounds them like uniform decode graphs.
-    assert varlen_tokens([24], max_decode_tokens=10) == [1, 2, 4, 8, 10]
+    assert varlen_tokens([24], max_decode_tokens=10) == [
+        1, 2, 3, 4, 8, 10
+    ]
+
+    # Dispatch priority: single-request batches pick the num_reqs=1
+    # varlen graph; multi-request batches fall through to the batch-size
+    # graph.
+    manager = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=_create_decode_vllm_config(
+            [8, 64],
+            num_speculative_tokens=3,
+            decode_sizes=[1, 2, 4],
+        ),
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens={4: 8},
+        varlen_decode=True,
+    )
+    manager._graphs_captured = True
+    desc_single = manager.dispatch(1, 4, None, 0, max_query_len=4)
+    assert (desc_single.num_reqs, desc_single.num_tokens) == (1, 4)
+    desc_batch = manager.dispatch(2, 4, None, 0, max_query_len=4)
+    assert desc_batch.num_reqs > 1 and desc_batch.num_tokens == 4
 
 
 def test_decode_graphs_stay_within_the_recorded_max(monkeypatch):

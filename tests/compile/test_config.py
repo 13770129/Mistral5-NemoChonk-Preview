@@ -681,7 +681,7 @@ def test_platform_adaptive_capture_grid(capture_platform_config):
         },
         adaptive=True,
     )
-    assert config.get_varlen_decode_cudagraph_token_sizes(3) == [1, 7, 11]
+    assert config.get_varlen_decode_cudagraph_token_sizes(3) == [1, 2, 3, 7, 11]
     assert 7 in config.compilation_config.cudagraph_capture_sizes
 
 

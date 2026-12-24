@@ -39,6 +39,19 @@ def make_manager(
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
     manager._max_total_logits = 1 << 30
     manager.num_bonus_tokens = 1
+    manager._ema_enabled = False
+    manager._ema_cost = {}
+    manager._ema_switch_ms = 0.0
+    manager._ema_last_width = -1
+    manager._ema_prev_width = -1
+    manager._ema_last_ts = None
+    manager._warmup_steps = 0
+    manager._num_budget_steps = 0
+    manager._explore_interval = 16
+    manager._switch_penalty = 0.8
+    manager._switch_decay = 0.9
+    manager._trimmed_streak = 0
+    manager.sampling_states = None
     return manager
 
 
@@ -357,24 +370,29 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
             num_target_tokens=batch["num_tokens"],
             num_reqs=batch["num_tokens"] // 8,
             # Only the captured sizes replay a graph; the tail sizes run eager.
-            full_cudagraph=batch["num_tokens"] <= 1024,
+            full_cudagraph=batch["num_tokens"] <= 8,
         )
         for batch in manager.batches_to_profile([8, 1024])
     ]
     manager.set_initial_cost_curves(timings)
 
-    # Tail beyond the last capture size: 1.5x then doubling to the max.
+    # Tail beyond the last capture size: 1.5x then doubling to the max,
+    # capped at max_verify_tokens = min(max_num_batched_tokens,
+    # max_num_reqs * (num_speculative_steps + num_bonus_tokens)) = 512.
     assert curves["verify"] == [
         (8, 8.0),
-        (1024, 1024.0),
-        (1536, 1536.0),
-        (2048, 2048.0),
-        (4096, 4096.0),
+        (12, 12.0),
+        (16, 16.0),
+        (32, 32.0),
+        (64, 64.0),
+        (128, 128.0),
+        (256, 256.0),
+        (512, 512.0),
     ]
     # Eager batches must not contribute to the draft curve: keyed by request
     # count they would land inside the captured range and, once made monotonic,
     # smear that eager cost across every larger request count.
-    assert curves["draft"] == [(1, 1.0), (128, 1.0)]
+    assert curves["draft"] == [(1, 1.0)]
 
 
 def test_compact_batch_preserves_totals_and_bounds():
@@ -533,3 +551,63 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def test_greedy_zero_temperature_keeps_full_draft_budget():
+    """All-greedy batches keep the full scheduled draft budget."""
+    manager = make_manager(
+        np.array([[0.1, 0.1]], dtype=np.float32),
+        np.array([1.0, 1.0, 100.0]),
+    )
+    manager.sampling_states = SimpleNamespace(
+        temperature=SimpleNamespace(np=np.array([0.0]))
+    )
+    num_tokens = manager.get_num_tokens(
+        np.array([3]), np.array([2]), np.array([0])
+    )
+    assert num_tokens == 3
+    assert manager._batch_budget[2] == 2
+
+
+def test_anti_starvation_probes_max_explore_budget():
+    """Trimmed runs periodically probe the positive-confidence max width."""
+    manager = make_manager(
+        np.array([[1.0, 1.0, 1.0]], dtype=np.float32),
+        np.array([1.0, 1.0, 0.5, 3.0, 100.0]),
+    )
+    scheduled = np.array([4])
+    drafts = np.array([3])
+    chosen = []
+    for _ in range(manager._explore_interval + 1):
+        manager.get_num_tokens(scheduled, drafts, np.array([0]))
+        chosen.append(manager._batch_budget[2])
+    assert chosen[:-1] == [1] * manager._explore_interval
+    assert chosen[-1] == 3
+
+
+def test_anti_starvation_never_probes_zero_confidence_tail():
+    """Zero-confidence filler slots cap the probe budget below max draft."""
+    manager = make_manager(
+        np.array([[1.0, 1.0, 0.0]], dtype=np.float32),
+        np.array([1.0, 1.0, 0.5, 3.0, 100.0]),
+    )
+    scheduled = np.array([4])
+    drafts = np.array([3])
+    chosen = []
+    for _ in range(manager._explore_interval + 1):
+        manager.get_num_tokens(scheduled, drafts, np.array([0]))
+        chosen.append(manager._batch_budget[2])
+    assert max(chosen) == 2
+    assert chosen[-1] == 2
+
+
+def test_batches_to_profile_empty_capture_sizes():
+    """Empty capture sizes yield an empty profile iterator without crashing."""
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.req_states = SimpleNamespace(
+        max_num_batched_tokens=4096, max_num_reqs=64
+    )
+    manager.num_speculative_steps = 3
+    manager.num_bonus_tokens = 1
+    manager._cudagraph_limit = 0
+    assert list(manager.batches_to_profile([])) == []

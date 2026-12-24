@@ -399,13 +399,24 @@ class MTPSpeculator(TargetDependentARSpeculator):
                 draft_tokens[:num_reqs, :n],
             )
             if (
-                n_mtp < n
-                and getattr(self, "enable_adaptive_verification", False)
+                getattr(self, "enable_adaptive_verification", False)
                 and hasattr(self, "draft_token_confidence_probs")
+                and hasattr(suffix, "draft_token_confidence_probs")
             ):
-                self.draft_token_confidence_probs[:num_reqs, n_mtp:n][
-                    ~use_suffix
-                ] = 0.0
+                # Elementwise, sync-free merge: matched suffix rows take their
+                # learned per-slot confidences; other rows keep their own.
+                # The MTP tail is zeroed for non-suffix rows below.
+                conf = self.draft_token_confidence_probs[:num_reqs, :n]
+                suffix_conf = suffix.draft_token_confidence_probs[
+                    :num_reqs, :n
+                ].to(conf.dtype)
+                conf.copy_(torch.where(use_suffix.unsqueeze(1), suffix_conf, conf))
+                if n_mtp < n:
+                    self.draft_token_confidence_probs[:num_reqs, n_mtp:n].mul_(
+                        use_suffix.unsqueeze(1).to(
+                            self.draft_token_confidence_probs.dtype
+                        )
+                    )
             if (
                 self._draft_bridge_enabled
                 and self._req_states is not None

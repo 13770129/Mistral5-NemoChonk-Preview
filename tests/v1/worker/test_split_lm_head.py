@@ -149,6 +149,63 @@ def test_build_grammar_logit_mask_cpu():
         FakeGrammarOutput(["rx"], bitmask), ib, 4, vocab_size) is None
 
 
+def test_adaptive_build_grammar_logit_mask_cpu():
+    """Adaptive grammar masks use only the bitmask extent, not the stale
+    host cu_num_logits_np upper bound."""
+
+    class FakeGrammarOutput:
+
+        def __init__(self, ids, bitmask):
+            self.structured_output_request_ids = ids
+            self.grammar_bitmask = bitmask
+
+    class FakeInputBatch:
+
+        def __init__(self, req_ids, cu):
+            self.req_ids = req_ids
+            self.cu_num_logits_np = cu
+
+    vocab_size = 64
+    words = (vocab_size + 31) // 32
+    mask_stride = 6
+    bitmask = np.arange(mask_stride * words, dtype=np.int32).reshape(
+        mask_stride, words
+    )
+
+    # Single request: stale cu upper bound (6) exceeds m=3 and is
+    # ignored; rows [0, m) come from the first m bitmask rows.
+    go = FakeGrammarOutput(["r1"], bitmask)
+    ib = FakeInputBatch(["r1"], np.array([0, 6]))
+    out = build_grammar_logit_mask(go, ib, 3, vocab_size, adaptive=True)
+    assert out.dtype == np.int32
+    assert out.shape == (3, words)
+    assert np.array_equal(out, bitmask[:3])
+
+    # Multi-request adaptive falls back to None: full lossless path.
+    ib_multi = FakeInputBatch(["r0", "r1"], np.array([0, 3, 6]))
+    assert (
+        build_grammar_logit_mask(go, ib_multi, 3, vocab_size, adaptive=True)
+        is None
+    )
+
+    # Reviewer-specified safeguards: m > mask_stride, multiple ids, and a
+    # mismatched request id all fall back to None.
+    assert (
+        build_grammar_logit_mask(go, ib, 7, vocab_size, adaptive=True)
+        is None
+    )
+    go_multi_ids = FakeGrammarOutput(["r1", "r2"], bitmask)
+    assert (
+        build_grammar_logit_mask(go_multi_ids, ib, 3, vocab_size, adaptive=True)
+        is None
+    )
+    go_bad_id = FakeGrammarOutput(["rx"], bitmask)
+    assert (
+        build_grammar_logit_mask(go_bad_id, ib, 3, vocab_size, adaptive=True)
+        is None
+    )
+
+
 @pytest.mark.parametrize("use_fp64", [False, True])
 @pytest.mark.parametrize("has_min_p", [False, True])
 def test_split_df12_exact_ze_argmax_grammar_mask(use_fp64, has_min_p):

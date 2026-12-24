@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -399,6 +401,10 @@ class OnlineAcceptanceEstimator:
         self.num_speculative_steps = num_speculative_steps
         self.device = device
         self._steps_since_refit = 0
+        self._refit_interval = int(
+            os.environ.get("VLLM_ADAPTIVE_REFIT_INTERVAL",
+                           str(self.REFIT_INTERVAL))
+        )
         self._refits = 0
         self._accumulate_block_r = max(256, triton.next_power_of_2(max_num_reqs))
 
@@ -485,7 +491,7 @@ class OnlineAcceptanceEstimator:
         )
 
         self._steps_since_refit += 1
-        if self._steps_since_refit < self.REFIT_INTERVAL:
+        if self._steps_since_refit < self._refit_interval:
             return
         self._steps_since_refit = 0
 

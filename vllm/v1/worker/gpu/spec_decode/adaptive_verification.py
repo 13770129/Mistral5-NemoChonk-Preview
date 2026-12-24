@@ -253,13 +253,27 @@ class AdaptiveVerificationManager:
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
-        ema_flag = os.environ.get("VLLM_ADAPTIVE_EMA", "1")
+        ema_flag = os.environ.get("VLLM_ADAPTIVE_EMA", "0")
         self._ema_enabled = ema_flag.strip().lower() not in ("0", "false", "no")
         self._ema_cost: dict[int, float] = {}
         self._ema_switch_ms: float = 0.0
         self._ema_last_width: int = -1
         self._ema_prev_width: int = -1
         self._ema_last_ts: float | None = None
+        self._warmup_steps = int(
+            os.environ.get("VLLM_ADAPTIVE_WARMUP_STEPS", "0")
+        )
+        self._num_budget_steps = 0
+        self._explore_interval = int(
+            os.environ.get("VLLM_ADAPTIVE_EXPLORE_INTERVAL", "16")
+        )
+        self._switch_penalty = float(
+            os.environ.get("VLLM_ADAPTIVE_SWITCH_PENALTY", "0.8")
+        )
+        self._switch_decay = float(
+            os.environ.get("VLLM_ADAPTIVE_SWITCH_DECAY", "0.9")
+        )
+        self._trimmed_streak = 0
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -327,15 +341,26 @@ class AdaptiveVerificationManager:
         Run these inside StepTimingCollector.collect(), then hand the block's
         timings to set_initial_cost_curves."""
         max_num_tokens = self.req_states.max_num_batched_tokens
+        # Largest batch adaptive verification can ever request; anything
+        # beyond it would profile eager prefill-like shapes we never run.
+        max_verify_tokens = min(
+            max_num_tokens,
+            self.req_states.max_num_reqs
+            * (self.num_speculative_steps + self.num_bonus_tokens),
+        )
+        if capture_sizes:
+            capture_sizes = [
+                s for s in capture_sizes if s <= max_verify_tokens
+            ] or [capture_sizes[0]]
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
         # Also profile beyond the capture limit: real steps run there
         # (piecewise/eager) and linear extrapolation badly underestimates
         # them. These runs double as JIT warmup for the piecewise shapes.
         tail_sizes: set[int] = set()
-        if size:
-            tail_sizes.add(min(size + size // 2, max_num_tokens))
-            while size < max_num_tokens:
-                size = min(size * 2, max_num_tokens)
+        if 0 < size < max_verify_tokens:
+            tail_sizes.add(min(size + size // 2, max_verify_tokens))
+            while size < max_verify_tokens:
+                size = min(size * 2, max_verify_tokens)
                 tail_sizes.add(size)
             tail_sizes -= set(capture_sizes)
         for num_tokens in capture_sizes + sorted(tail_sizes):
@@ -439,6 +464,19 @@ class AdaptiveVerificationManager:
             int(scheduled_drafts.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
+        # Greedy (T=0) batches keep the full scheduled draft budget:
+        # adaptive trimming changes the verify width and can flip near-ties
+        # on long greedy generations vs. the fixed M=4 baseline.
+        states = getattr(self, "sampling_states", None)
+        temperatures = None if states is None else states.temperature.np[slots]
+        if temperatures is not None and bool(np.any(temperatures == 0.0)):
+            self._trimmed_streak = 0
+            self._num_budget_steps += 1
+            self._ema_last_ts = None
+            self._batch_budget = (
+                scheduled_drafts, num_non_draft_tokens, max_draft_budget
+            )
+            return num_non_draft_tokens_total + max_draft_budget
         if (
             self._ema_enabled
             and num_non_draft_tokens_total == num_reqs
@@ -450,6 +488,7 @@ class AdaptiveVerificationManager:
             else:
                 dt_ms = (now - self._ema_last_ts) * 1000.0
             self._ema_last_ts = now
+            self._ema_switch_ms *= self._switch_decay
             if (
                 dt_ms is not None
                 and 0.5 < dt_ms < 2000.0
@@ -468,6 +507,10 @@ class AdaptiveVerificationManager:
                         + 0.08 * max(0.0, dt_ms - self._ema_cost[w])
                     )
         scores = scores[:max_draft_budget]
+        # Never probe zero-confidence tail slots (e.g. suffix hybrid past n_mtp).
+        max_explore_budget = min(
+            max_draft_budget, int(np.count_nonzero(scores > 0.0))
+        )
         draft_cost_ms, verify_cost_ms = self.cost_tables
         num_sampling_requests = np.count_nonzero(
             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
@@ -489,15 +532,53 @@ class AdaptiveVerificationManager:
             and num_non_draft_tokens_total == num_reqs
             and num_reqs == 1
         ):
+            self._ema_switch_ms = min(self._ema_switch_ms, 4.0)
             costs = list(costs)
             for k in range(len(costs)):
                 if k in self._ema_cost:
                     costs[k] = self._ema_cost[k]
                 if self._ema_last_width >= 0 and k != self._ema_last_width:
-                    costs[k] += 0.8 * self._ema_switch_ms
-        draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
+                    costs[k] += self._switch_penalty * self._ema_switch_ms
+        if (
+            self._num_budget_steps == self._warmup_steps
+            and self._warmup_steps > 0
+        ):
+            # Warmup forced the full budget, so the EMA only saw one width;
+            # drop the stale cold-start state so post-warmup EMA refits.
+            self._ema_cost.clear()
+            self._ema_switch_ms = 0.0
+            self._ema_last_width = -1
+            self._ema_prev_width = -1
+            self._ema_last_ts = None
+        if self._num_budget_steps < self._warmup_steps:
+            # Cold-start warmup: keep the full scheduled budget until the
+            # acceptance/cost estimates refit, avoiding over-trimming.
+            draft_budget = max_draft_budget
+        else:
+            selected_budget = int(
+                np.argmax(num_tokens_to_estimated_accepted_tokens / costs)
+            )
+            if selected_budget >= max_draft_budget:
+                self._trimmed_streak = 0
+                draft_budget = selected_budget
+            elif selected_budget >= max_explore_budget:
+                draft_budget = selected_budget
+            elif (
+                self._explore_interval > 0
+                and self._trimmed_streak >= self._explore_interval
+            ):
+                # Anti-starvation: periodically probe the max width so its
+                # cost is refreshed and perpos[2] is observed again.
+                draft_budget = max_explore_budget
+                self._trimmed_streak = 0
+            else:
+                draft_budget = selected_budget
+                self._trimmed_streak += 1
+        self._num_budget_steps += 1
         # Rank-local confidences must not select different TP execution sizes.
-        draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
+        tp_group = get_tp_group()
+        if getattr(tp_group, "world_size", 1) > 1:
+            draft_budget = tp_group.broadcast_object(draft_budget, src=0)
         if (
             self._ema_enabled
             and num_non_draft_tokens_total == num_reqs
@@ -610,7 +691,9 @@ class AdaptiveVerificationManager:
                     self._draft_survival,
                 )
                 # Equal totals alone do not ensure identical request boundaries.
-                get_tp_group().broadcast(capacities, src=0)
+                tp_group = get_tp_group()
+                if getattr(tp_group, "world_size", 1) > 1:
+                    tp_group.broadcast(capacities, src=0)
 
         num_non_draft_tokens_gpu = self._num_non_draft_tokens[:num_reqs]
         async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)

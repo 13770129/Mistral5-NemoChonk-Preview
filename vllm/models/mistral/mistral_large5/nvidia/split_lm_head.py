@@ -253,7 +253,9 @@ def _apply_half_mask_kernel(
     )
 
 
-def build_grammar_logit_mask(grammar_output, input_batch, m: int, vocab_size: int):
+def build_grammar_logit_mask(
+    grammar_output, input_batch, m: int, vocab_size: int, adaptive: bool = False
+):
     """Build per-logits-row int32 grammar bitmask rows (1=allowed) on CPU."""
     ids = grammar_output.structured_output_request_ids
     words = (vocab_size + 31) // 32
@@ -272,6 +274,13 @@ def build_grammar_logit_mask(grammar_output, input_batch, m: int, vocab_size: in
     if cu.shape[0] < len(input_batch.req_ids) + 1:
         return None
     rows = np.full((m, words), -1, dtype=np.int32)
+    if adaptive:
+        if len(input_batch.req_ids) != 1 or len(ids) != 1:
+            return None
+        if ids[0] != input_batch.req_ids[0] or m > mask_stride:
+            return None
+        rows[:m] = bitmask[:m]
+        return rows
     for gi, rid in enumerate(ids):
         bi = req_to_batch.get(rid)
         if bi is None:

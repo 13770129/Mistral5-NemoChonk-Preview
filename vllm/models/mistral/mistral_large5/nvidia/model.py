@@ -1363,8 +1363,6 @@ class MistralLarge5ForCausalLM(
             or rejection_sampler.fly_window_size != 0
         ):
             return None
-        if getattr(rejection_sampler, "enable_adaptive_verification", False):
-            return None
         if (
             sampler is None
             or sampler.compute_nans
@@ -1431,6 +1429,9 @@ class MistralLarge5ForCausalLM(
                     input_batch,
                     m,
                     2 * self._split_lm_head.half,
+                    adaptive=getattr(
+                        rejection_sampler, "enable_adaptive_verification", False
+                    ),
                 )
                 if grammar_mask is None:
                     return None

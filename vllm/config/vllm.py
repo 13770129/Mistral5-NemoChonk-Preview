@@ -894,11 +894,12 @@ class VllmConfig:
             self.compilation_config.max_decode_cudagraph_capture_tokens
             or max_requests * decode_query_len,
         )
+        grid = current_platform.get_varlen_decode_cudagraph_capture_grid(
+            max_tokens, self.performance_mode == "interactivity"
+        )
+        dense = list(range(1, min(decode_query_len, max_tokens) + 1))
         return validate_cudagraph_capture_grid(
-            current_platform.get_varlen_decode_cudagraph_capture_grid(
-                max_tokens, self.performance_mode == "interactivity"
-            ),
-            max_tokens,
+            sorted(set(grid) | set(dense)), max_tokens
         )
 
     @property
