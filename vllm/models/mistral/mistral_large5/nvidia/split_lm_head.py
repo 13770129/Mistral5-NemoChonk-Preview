@@ -317,7 +317,7 @@ class SplitDF12LMHead:
         self.dev0 = torch.device(device0)
         self.dev1 = torch.device(device1)
         self.use_fp64 = use_fp64_gumbel
-        self.max_rows = min(max_rows, 16)
+        self.max_rows = max(1, min(int(max_rows), 64))
         self.max_num_reqs = max(int(max_num_reqs), 1)
         self.stream1 = torch.cuda.Stream(device=self.dev1)
         self._copier = _CrossCopy()
@@ -339,6 +339,10 @@ class SplitDF12LMHead:
         self._logits1 = torch.empty(
             (self.max_rows, self.half), dtype=torch.bfloat16,
             device=self.dev1)
+        # Candidate-path buffers are allocated lazily on first top_k_tokens.
+        self._k_cap = 0
+        self._cand_prev_read_ev = None
+        self._cand_done_ev = None
         self._local_max0 = torch.empty(
             (self.max_rows, self._padded_blocks), dtype=self._val_dtype,
             device=self.dev0)
@@ -549,6 +553,170 @@ class SplitDF12LMHead:
         torch.cuda.set_stream(cur0)
         return torch.cat([lo_out, hi0], dim=-1).reshape(
             *hidden_states.shape[:-1], 2 * self.half)
+
+    def _top_k_split_chunk(
+        self, x2d: torch.Tensor, k: int, n: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Split-head top-k for n <= max_rows rows (shared per-chunk core)."""
+        from vllm.model_executor.layers.logits_processor import _topk
+
+        cur0 = torch.cuda.current_stream(self.dev0)
+        if self._cand_done_ev is not None:
+            cur0.wait_event(self._cand_done_ev)
+        ev_in = torch.cuda.Event()
+        ev_out = torch.cuda.Event()
+
+        self._cand_hidden_host[:n].copy_(x2d[:n], non_blocking=True)
+        ev_in.record(cur0)
+
+        with torch.accelerator.device_index(self.dev1.index), torch.cuda.stream(
+            self.stream1
+        ):
+            if self._cand_prev_read_ev is not None:
+                self.stream1.wait_event(self._cand_prev_read_ev)
+            self.stream1.wait_event(ev_in)
+            self._cand_hidden1[:n].copy_(
+                self._cand_hidden_host[:n], non_blocking=True
+            )
+            self._gemv_out(
+                self._cand_hidden1[:n], self.hi, self._cand_logits1[:n]
+            )
+            hi_vals, hi_ids = _topk(self._cand_logits1[:n], k)
+            self._cand_hi_vals_host[:n, :k].copy_(hi_vals, non_blocking=True)
+            self._cand_hi_ids_host[:n, :k].copy_(
+                hi_ids.to(torch.int64), non_blocking=True
+            )
+            ev_out.record(self.stream1)
+            self._cand_done_ev = ev_out
+        torch.cuda.set_stream(cur0)
+
+        self._gemv_out(x2d[:n], self.lo, self._cand_logits0[:n])
+        lo_vals, lo_ids = _topk(self._cand_logits0[:n], k)
+
+        cur0.wait_event(ev_out)
+        self._cand_hi_vals0[:n, :k].copy_(
+            self._cand_hi_vals_host[:n, :k], non_blocking=True
+        )
+        self._cand_hi_ids0[:n, :k].copy_(
+            self._cand_hi_ids_host[:n, :k], non_blocking=True
+        )
+        self._cand_prev_read_ev = torch.cuda.Event()
+        self._cand_prev_read_ev.record(cur0)
+
+        vals = torch.cat(
+            [lo_vals.float(), self._cand_hi_vals0[:n, :k].float()], dim=-1
+        )
+        # flashinfer radix top-k returns INT32 indices; the hi staging
+        # buffers are int64, so widen lo_ids before cat.
+        ids = torch.cat(
+            [
+                lo_ids.to(torch.int64),
+                self._cand_hi_ids0[:n, :k] + self.half,
+            ],
+            dim=-1,
+        )
+        sel_vals, sel = torch.topk(
+            vals, k, dim=-1, largest=True, sorted=True
+        )
+        ids = ids.gather(-1, sel)
+        return ids.contiguous(), sel_vals.contiguous()
+
+    def _ensure_cand_buffers(self, k: int) -> None:
+        """Lazily grow the split-head top-k candidate staging buffers."""
+        if k <= self._k_cap:
+            return
+        if self._k_cap > 0:
+            # Wait for in-flight async copies that still reference the current
+            # staging tensors before replacing them with larger ones.
+            cur0 = torch.cuda.current_stream(self.dev0)
+            if self._cand_done_ev is not None:
+                cur0.wait_event(self._cand_done_ev)
+            if self._cand_prev_read_ev is not None:
+                self.stream1.wait_event(self._cand_prev_read_ev)
+            cur0.synchronize()
+            self.stream1.synchronize()
+        cap = max(64, 1 << (k - 1).bit_length())
+        self._cand_hidden_host = torch.empty(
+            (self.max_rows, self.K), dtype=torch.bfloat16,
+            pin_memory=True)
+        self._cand_hidden1 = torch.empty(
+            (self.max_rows, self.K), dtype=torch.bfloat16,
+            device=self.dev1)
+        self._cand_logits0 = torch.empty(
+            (self.max_rows, self.half), dtype=torch.bfloat16,
+            device=self.dev0)
+        self._cand_logits1 = torch.empty(
+            (self.max_rows, self.half), dtype=torch.bfloat16,
+            device=self.dev1)
+        self._cand_hi_vals_host = torch.empty(
+            (self.max_rows, cap), dtype=torch.bfloat16,
+            pin_memory=True)
+        self._cand_hi_ids_host = torch.empty(
+            (self.max_rows, cap), dtype=torch.int64,
+            pin_memory=True)
+        self._cand_hi_vals0 = torch.empty(
+            (self.max_rows, cap), dtype=torch.bfloat16,
+            device=self.dev0)
+        self._cand_hi_ids0 = torch.empty(
+            (self.max_rows, cap), dtype=torch.int64,
+            device=self.dev0)
+        self._k_cap = cap
+
+    def top_k_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        k: int,
+        scale: float = 1.0,
+        soft_cap: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Concurrent half-vocab top-k over the split DF12 head.
+
+        The hi half runs on GPU1 while the lo half computes on GPU0, and
+        the two k-best lists are merged on GPU0. Selection is on unscaled
+        bf16 logits, matching LogitsProcessor.get_top_k_tokens.
+        Rows beyond max_rows are chunked through the same pipeline; merging
+        per-chunk top-ks (k each) is lossless for the final top-k.
+        """
+        if k <= 0:
+            raise ValueError(f"k must be positive, got {k}")
+        if scale <= 0.0 and scale != 1.0:
+            raise ValueError(
+                "The split-head top-k reduction is not supported for "
+                "non-positive logit scaling factors."
+            )
+        x2d = hidden_states.reshape(-1, self.K)
+        if x2d.dtype != torch.bfloat16:
+            x2d = x2d.to(torch.bfloat16)
+        x2d = x2d.contiguous()
+        m = x2d.shape[0]
+        if m == 0:
+            shape = (*hidden_states.shape[:-1], k)
+            return (
+                torch.empty(shape, dtype=torch.int64, device=self.dev0),
+                torch.empty(shape, dtype=torch.float32, device=self.dev0),
+            )
+        self._ensure_cand_buffers(k)
+        if m <= self.max_rows:
+            ids, values = self._top_k_split_chunk(x2d, k, m)
+        else:
+            chunk_ids = []
+            chunk_vals = []
+            for start in range(0, m, self.max_rows):
+                n = min(self.max_rows, m - start)
+                c_ids, c_vals = self._top_k_split_chunk(
+                    x2d[start:start + n], k, n
+                )
+                chunk_ids.append(c_ids)
+                chunk_vals.append(c_vals)
+            # Chunks partition rows, so each per-chunk result is final
+            # for its rows; merge vertically.
+            ids = torch.cat(chunk_ids, dim=0)
+            values = torch.cat(chunk_vals, dim=0)
+        if scale != 1.0:
+            values = values * scale
+        if soft_cap is not None:
+            values = torch.tanh(values / soft_cap) * soft_cap
+        return ids.contiguous(), values.contiguous()
 
     def exact_ze_argmax(
         self,

@@ -8,6 +8,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -19,6 +20,8 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     draft_logits_row,
 )
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -316,6 +319,20 @@ class DFlash2Speculator(DFlashSpeculator):
             )
         else:
             self.suffix_speculator = None
+
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        if (
+            getattr(getattr(self.model, "lm_head", None), "_df12_split", None)
+            is not None
+        ):
+            logger.info_once(
+                "split DF12 lm_head active; running the draft query eagerly "
+                "(the cross-device candidate head cannot be captured in the "
+                "GPU0 draft graph)."
+            )
+            super().init_cudagraph_manager(CUDAGraphMode.NONE)
+        else:
+            super().init_cudagraph_manager(cudagraph_mode)
 
     def on_requests_finished(self, finished_req_ids):
         if self.suffix_speculator is not None:

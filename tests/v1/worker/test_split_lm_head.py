@@ -280,3 +280,74 @@ def test_split_df12_exact_ze_argmax_grammar_mask(use_fp64, has_min_p):
     assert torch.equal(got_val, best_val)
     # Sparse rows guarantee a winner from the allowed set.
     assert bool((got_tok[1:] % 512 == 0).all())
+
+def _full_topk_ref(x, full, k):
+    """Unscaled full-vocab df12 top-k (draft selection reference)."""
+    return torch.topk(df12_linear(x, full).float(), k, dim=-1)
+
+
+def test_top_k_tokens_matches_full_topk():
+    """Split-head top-k ids/values equal the full-vocab df12 top-k."""
+    w, full, lo, hi = _build_head(5)
+    head = SplitDF12LMHead(lo, hi, DEV0, DEV1, False, 16, 4)
+    torch.manual_seed(6)
+    k = 32
+    for m in (1, 16):
+        x = torch.randn(
+            m, w.shape[1], dtype=torch.bfloat16, device=DEV0
+        ) * 0.1
+        ref_vals, _ = _full_topk_ref(x, full, k)
+        got_ids, got_vals = head.top_k_tokens(x, k)
+        assert got_ids.dtype == torch.int64
+        assert torch.equal(got_vals, ref_vals)
+        logits = df12_linear(x, full)
+        for r in range(m):
+            assert got_ids[r].unique().numel() == k
+            assert torch.equal(
+                logits[r][got_ids[r]].float(), got_vals[r]
+            )
+
+
+def test_top_k_tokens_chunked_matches_full_topk():
+    """Rows beyond max_rows chunk losslessly through the same pipeline."""
+    w, full, lo, hi = _build_head(9)
+    head = SplitDF12LMHead(lo, hi, DEV0, DEV1, False, 4, 4)
+    torch.manual_seed(10)
+    k = 32
+    m = 6
+    x = torch.randn(m, w.shape[1], dtype=torch.bfloat16, device=DEV0) * 0.1
+    ref_vals, _ = _full_topk_ref(x, full, k)
+    got_ids, got_vals = head.top_k_tokens(x, k)
+    assert got_ids.dtype == torch.int64
+    assert torch.equal(got_vals, ref_vals)
+    logits = df12_linear(x, full)
+    for r in range(m):
+        assert got_ids[r].unique().numel() == k
+        assert torch.equal(
+            logits[r][got_ids[r]].float(), got_vals[r]
+        )
+
+
+def test_top_k_tokens_scale_soft_cap():
+    """Scale and soft-cap apply like LogitsProcessor; ids stay unscaled."""
+    w, full, lo, hi = _build_head(13)
+    head = SplitDF12LMHead(lo, hi, DEV0, DEV1, False, 16, 4)
+    torch.manual_seed(14)
+    k = 32
+    m = 8
+    scale, soft_cap = 2.5, 30.0
+    x = torch.randn(m, w.shape[1], dtype=torch.bfloat16, device=DEV0) * 0.1
+    ref_vals, _ = _full_topk_ref(x, full, k)
+    exp_vals = torch.tanh(ref_vals * scale / soft_cap) * soft_cap
+    got_ids, got_vals = head.top_k_tokens(
+        x, k, scale=scale, soft_cap=soft_cap
+    )
+    assert torch.equal(got_vals, exp_vals)
+    logits = df12_linear(x, full)
+    for r in range(m):
+        assert got_ids[r].unique().numel() == k
+        exp = (
+            torch.tanh(logits[r][got_ids[r]].float() * scale / soft_cap)
+            * soft_cap
+        )
+        assert torch.equal(exp, got_vals[r])

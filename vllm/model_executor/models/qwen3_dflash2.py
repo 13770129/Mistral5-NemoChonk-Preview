@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from typing import Iterable
+from collections.abc import Iterable
 
 import torch
 import torch.nn.functional as F
@@ -11,9 +11,11 @@ from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -24,6 +26,8 @@ from .qwen3_dflash import (
     DFlashQwen3Model,
 )
 from .utils import maybe_prefix
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -720,6 +724,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         draft_config = self.config.dflash_config
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
         # Candidates index the selector codebooks, which have the draft's
@@ -730,12 +735,168 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             soft_cap=softcap if softcap > 0 else None,
         )
 
+    def process_weights_after_loading(self) -> None:
+        # DFlash2 never calls the draft's compute_logits: compute_candidates is
+        # the sole lm_head consumer, so no compute_logits interception is needed.
+        super().process_weights_after_loading()
+        # With a shared target lm_head (has_own_lm_head=False), the target's own
+        # weight processing already equipped that head with _df12_split/
+        # _df12_weight; compute_candidates reads them off the shared head.
+        if not getattr(self.config, "has_own_lm_head", False):
+            return
+        if (
+            os.environ.get("VLLM_DFLOAT11_LM_HEAD") == "1"
+            and isinstance(self.lm_head, ParallelLMHead)
+            and self.lm_head.tp_size == 1
+            and self.lm_head.weight.dtype == torch.bfloat16
+            and self.lm_head.weight.shape[1] % 16 == 0
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                compress_bf16_to_df12,
+            )
+
+            w = self.lm_head.weight.data
+            vocab = w.shape[0]
+            orig_mb = w.numel() * 2 / (1024 * 1024)
+            split_env = os.environ.get(
+                "VLLM_SPLIT_VOCAB_LM_HEAD", ""
+            ).strip().lower()
+            if (
+                split_env in ("1", "true", "yes")
+                and torch.accelerator.device_count() >= 2
+                and w.shape[0] % 2 == 0
+                and (w.shape[0] // 2) % 8192 == 0
+            ):
+                from vllm.models.mistral.mistral_large5.nvidia.split_lm_head import (
+                    SplitDF12LMHead,
+                    split_df12_weight,
+                )
+
+                half = w.shape[0] // 2
+                max_rows = int(
+                    os.environ.get(
+                        "VLLM_SPLIT_VOCAB_LM_HEAD_MAX_ROWS", "16"
+                    )
+                )
+                lo, hi = split_df12_weight(w, torch.device("cuda", 1))
+                split = SplitDF12LMHead(
+                    lo,
+                    hi,
+                    w.device,
+                    torch.device("cuda", 1),
+                    False,
+                    max_rows,
+                    self._max_num_reqs,
+                )
+                self.lm_head._df12_weight = lo
+                self.lm_head._df12_split = split
+                self._draft_split_lm_head = split
+                self.lm_head.weight = nn.Parameter(
+                    torch.empty((0, w.shape[1]), dtype=w.dtype,
+                               device=w.device),
+                    requires_grad=False,
+                )
+                del w
+                torch.accelerator.empty_cache()
+                logger.info(
+                    "VLLM_SPLIT_VOCAB_LM_HEAD=1: bit-exact DF12 draft lm_head "
+                    "vocab %d split [0..%d) lo %.1f MiB GPU0 + "
+                    "[%d..%d) hi %.1f MiB GPU1 (saved %.1f MiB GPU0)",
+                    2 * half,
+                    half,
+                    lo.nbytes / (1024 * 1024),
+                    half,
+                    2 * half,
+                    hi.nbytes / (1024 * 1024),
+                    orig_mb - lo.nbytes / (1024 * 1024),
+                )
+            else:
+                df12_w = compress_bf16_to_df12(w)
+                self.lm_head._df12_weight = df12_w
+                self.lm_head.weight = nn.Parameter(
+                    torch.empty((0, w.shape[1]), dtype=w.dtype,
+                               device=w.device),
+                    requires_grad=False,
+                )
+                del w
+                torch.accelerator.empty_cache()
+                logger.info(
+                    "VLLM_DFLOAT11_LM_HEAD=1: bit-exact DF12 draft lm_head "
+                    "vocab %d %.1f MiB -> %.1f MiB (saved %.1f MiB)",
+                    vocab,
+                    orig_mb,
+                    df12_w.nbytes / (1024 * 1024),
+                    orig_mb - df12_w.nbytes / (1024 * 1024),
+                )
+
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
-        )
+        from vllm.model_executor.layers.logits_processor import _topk
+
+        k = self.model.candidate_selector.top_k
+        lp = self.candidate_logits_processor
+        x = hidden_states.reshape(-1, hidden_states.shape[-1])
+        split = getattr(self.lm_head, "_df12_split", None)
+        # The split DF12 head always computes bf16 logits (mirroring the
+        # target-side SplitDF12LMHead.forward_full, which bypasses head_dtype);
+        # candidate selection runs on those bf16 logits, with scale/soft_cap
+        # applied to the selected values afterwards.
+        if (
+            split is not None
+            and lp.vocab_size == 2 * split.half
+            and not lp.logits_as_input
+        ):
+            if x.dtype != torch.bfloat16:
+                x = x.to(torch.bfloat16)
+            return split.top_k_tokens(
+                x, k, scale=lp.scale, soft_cap=lp.soft_cap
+            )
+        logits = None
+        df12_w = getattr(self.lm_head, "_df12_weight", None)
+        if split is None and df12_w is not None and not lp.logits_as_input:
+            if x.dtype != torch.bfloat16:
+                x = x.to(torch.bfloat16)
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                df12_linear,
+            )
+
+            logits = df12_linear(x, df12_w)
+            if lp.vocab_size == logits.shape[-1]:
+                values, ids = _topk(logits, k)
+                values = values.float()
+                if lp.scale != 1.0:
+                    values = values * lp.scale
+                if lp.soft_cap is not None:
+                    values = torch.tanh(values / lp.soft_cap) * lp.soft_cap
+                return ids.to(torch.int64), values
+        w = getattr(self.lm_head, "weight", None)
+        if (
+            split is not None
+            or df12_w is not None
+            or (isinstance(w, torch.Tensor) and w.shape[0] == 0)
+        ):
+            diag = (
+                f"split_none={split is None} df12_w_none={df12_w is None} "
+                f"vocab_size={lp.vocab_size} "
+                f"half={split.half if split is not None else None} "
+                f"head_dtype={lp.head_dtype} hidden_dtype={hidden_states.dtype} "
+                f"logits_as_input={lp.logits_as_input} "
+                f"hidden_shape={tuple(hidden_states.shape)} "
+                f"logits_vocab={logits.shape[-1] if logits is not None else None} "
+                f"weight_vocab={w.shape[0] if isinstance(w, torch.Tensor) else None}"
+            )
+            logger.warning_once("candidate fast path miss: %s", diag)
+            raise RuntimeError(
+                "DF12 draft fast path did not engage though the draft head is "
+                "equipped with DF12 weights. "
+                "VLLM_DFLOAT11_LM_HEAD="
+                f"{os.environ.get('VLLM_DFLOAT11_LM_HEAD')!r}, "
+                "VLLM_SPLIT_VOCAB_LM_HEAD="
+                f"{os.environ.get('VLLM_SPLIT_VOCAB_LM_HEAD')!r}. "
+                f"{diag}"
+            )
+        return lp.get_top_k_tokens(self.lm_head, hidden_states, k)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         loaded = super().load_weights(weights)

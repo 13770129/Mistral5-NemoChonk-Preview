@@ -1061,6 +1061,7 @@ class Platform:
                 attn_page_size_1_token = backend_cls.customize_spec(
                     mla_spec
                 ).page_size_bytes
+                target_attn_page_size_1_token = attn_page_size_1_token
         elif (
             cache_config.cache_dtype.startswith("turboquant_")
             or cache_config.cache_dtype == "ultraquant_4bit"
@@ -1106,6 +1107,7 @@ class Platform:
                 attn_page_size_1_token = lcm(tq_page, skip_page)
             else:
                 attn_page_size_1_token = tq_page
+            target_attn_page_size_1_token = attn_page_size_1_token
         else:
             attn_spec = AttentionSpec(
                 block_size=1,
@@ -1119,6 +1121,9 @@ class Platform:
                 attn_page_size_1_token = backend_cls.customize_spec(
                     attn_spec
                 ).page_size_bytes
+                # The draft page must not inflate the target's packed block-size
+                # derivation; the draft gets its own group sizing in the planner.
+                target_attn_page_size_1_token = attn_page_size_1_token
                 # A drafter whose attention layers hold more KV per token than the
                 # target's (e.g. an EAGLE head with more KV heads) sets the common
                 # page; size the block for it too (lcm, as for the skip layers
@@ -1207,9 +1212,11 @@ class Platform:
         # the row themselves; no page is padded then.
         packed_block_size = None
         if hasattr(model_cls, "get_packed_hybrid_block_size"):
+            # Size the packed block from the target's page only; the draft page
+            # must not widen the target's block.
             packed_block_size = model_cls.get_packed_hybrid_block_size(
                 vllm_config,
-                attn_page_size_1_token,
+                target_attn_page_size_1_token,
                 mamba_page_size,
                 lcm(backend_block_alignment, checkpoint_alignment),
             )

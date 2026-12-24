@@ -268,7 +268,11 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
-            config_format="auto" if target.config_format == "mistral" and spec.model != target.model else target.config_format,
+            config_format=(
+                "auto"
+                if target.config_format == "mistral" and spec.model != target.model
+                else target.config_format
+            ),
         )
 
         config_cls = _resolve_checkpoint_config_class(spec, cls)
@@ -401,6 +405,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "eagle3": _builtin("eagle.config", "Eagle3SpeculatorConfig"),
     "mtp": _builtin("mtp.config", "MTPSpeculatorConfig"),
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
+    "dflash2": _builtin("dflash2.config", "DFlash2SpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
     "single_forward": _builtin(
@@ -541,7 +546,11 @@ def _resolve_checkpoint_config_class(
     """
     declared_cls = _get_draft_declared_config_class(spec_config)
     if spec_config.method is not None:
-        if declared_cls is not None and declared_cls.base_method != spec_config.method:
+        if (
+            declared_cls is not None
+            and not issubclass(declared_cls, configured_cls)
+            and declared_cls.base_method != spec_config.method
+        ):
             draft = spec_config.draft_model_config
             declared = declared_cls.base_method
             requested = spec_config.custom_method or spec_config.method
