@@ -342,6 +342,12 @@ class HummingRemoteVault:
 
         w13_tc = _heuristics(w13_cfg)
         w2_tc = _heuristics(w2_cfg)
+        if os.getenv("VLLM_HUMMING_VAULT_STREAM_K",
+                      "0").strip().lower() not in ("1", "true", "yes"):
+            w13_tc = [[lo, hi, {**cfg, "use_stream_k": False}]
+                      for lo, hi, cfg in w13_tc]
+            w2_tc = [[lo, hi, {**cfg, "use_stream_k": False}]
+                      for lo, hi, cfg in w2_tc]
         w13_tc_str = json.dumps(w13_tc)
         w2_tc_str = json.dumps(w2_tc)
 

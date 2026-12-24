@@ -26,7 +26,7 @@ static int parse_spin_ms_env(const char* name) {
     return static_cast<int>(v);
 }
 
-// System-scope release store / acquire load with L1/L2 cache bypass for the
+// System-scope release store and ld.global.cv cache-bypass loads for the
 // zero-copy CpuMoeMailbox handed off to the host (PCIe, no native system atomics).
 __device__ __forceinline__ void store_release_sys_u32(volatile uint32_t* ptr,
                                                       uint32_t val) {
@@ -39,21 +39,19 @@ __device__ __forceinline__ void store_release_sys_u32(volatile uint32_t* ptr,
 #endif
 }
 
-__device__ __forceinline__ uint32_t load_acquire_sys_u32(
-    const volatile uint32_t* ptr) {
-#if __CUDA_ARCH__ >= 700
-    uint32_t val;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val)
-                 : "l"(ptr) : "memory");
-    return val;
-#else
-    return *ptr;
-#endif
-}
-
 __device__ __forceinline__ float load_cv_f32(const float* ptr) {
     float val;
     asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(val) : "l"(ptr));
+    return val;
+}
+
+__device__ __forceinline__ uint32_t load_cv_u32(
+    const volatile uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.global.cv.u32 %0, [%1];"
+                 : "=r"(val)
+                 : "l"(const_cast<const uint32_t*>(ptr))
+                 : "memory");
     return val;
 }
 
@@ -376,14 +374,14 @@ __global__ void hybrid_join_kernel(
         s_expected = expected;
         s_vault_expected = vault_expected;
         if (expected != 0) {
-            while (load_acquire_sys_u32(&mb->done) != expected) {
+            while (load_cv_u32(&mb->done) != expected) {
                 #if __CUDA_ARCH__ >= 700
                 __nanosleep(200);
                 #endif
             }
         }
         if (vault_expected != 0) {
-            while (load_acquire_sys_u32(&vmb->done) != vault_expected) {
+            while (load_cv_u32(&vmb->done) != vault_expected) {
                 #if __CUDA_ARCH__ >= 700
                 __nanosleep(200);
                 #endif
@@ -495,7 +493,7 @@ __global__ void vault_pack_and_signal_kernel(
     __syncthreads();
     __threadfence_system();
     if (threadIdx.x == 0) {
-        const uint32_t cur = load_acquire_sys_u32(&vmb->doorbell);
+        const uint32_t cur = load_cv_u32(&vmb->doorbell);
         store_release_sys_u32(&vmb->done, cur);
     }
 }
