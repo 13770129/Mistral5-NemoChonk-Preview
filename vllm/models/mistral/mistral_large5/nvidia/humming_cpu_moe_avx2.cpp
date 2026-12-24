@@ -733,10 +733,15 @@ struct CpuMoePoolState {
             // when a few experts need every core.
             const int total_nt = N1 / 64;
             int chunks;
-            if (cur_n_miss <= 6) {
-                chunks = std::min(total_nt, std::max(1, num_threads / cur_n_miss));
-            } else if (cur_n_miss <= 8) {
-                chunks = 3;
+            if (cur_n_miss <= 10) {
+                int g = num_threads;
+                int n = cur_n_miss;
+                while (n != 0) {
+                    const int t = g % n;
+                    g = n;
+                    n = t;
+                }
+                chunks = std::min(total_nt, std::max(1, num_threads / g));
             } else if (cur_n_miss <= 24) {
                 chunks = 2;
             } else {
