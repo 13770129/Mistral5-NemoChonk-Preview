@@ -182,6 +182,89 @@ static void humming_mxfp4_fused_chunk(
         }
 
         // Phase B: w2 on K-tiles [(nt_beg+nl0)*4, (nt_beg+nl0+nb)*4)
+        // step 2 across all output tiles of K1. For M >= 2 a dense
+        // branchless pass is bit-exact (zero activation times finite weight
+        // adds signed zero and leaves the FP32 accumulator unchanged) and
+        // faster than the quad zero-skip. M == 1 keeps the zero-skip path.
+        if constexpr (M >= 2) {
+            const int kt0 = (nt_beg + nl0) * 4;
+            const int kt1 = (nt_beg + nl0 + nb) * 4;
+            for (int kt = kt0; kt < kt1; kt += 2) {
+                const int k_grp = kt >> 1;
+                const uint8_t* sc_row = S2 + size_t(k_grp) * K1;
+                const int32_t* w_row0 = W2 + size_t(kt) * (2 * K1);
+                const int32_t* w_row1 = W2 + size_t(kt + 1) * (2 * K1);
+                const int lk_base = (kt - kt0) * 16;
+
+                for (int nt2 = 0; nt2 < out_tiles; ++nt2) {
+                    const uint8_t* sc_tile = sc_row + nt2 * 64;
+                    const int32_t* w0_tile = w_row0 + nt2 * 128;
+                    const int32_t* w1_tile = w_row1 + nt2 * 128;
+
+                    for (int r = 0; r < 8; ++r) {
+                        __m128i sb = _mm_loadl_epi64(
+                            (const __m128i*)(sc_tile + r * 8));
+                        __m256 vsc = _mm256_mul_ps(
+                            half,
+                            _mm256_castsi256_ps(_mm256_slli_epi32(
+                                _mm256_cvtepu8_epi32(sb), 23)));
+                        __m256 gacc[M];
+                        for (int m = 0; m < M; ++m) {
+                            gacc[m] = _mm256_setzero_ps();
+                        }
+                        const int32_t* wp[2] = {
+                            w0_tile + r * 16, w1_tile + r * 16};
+                        for (int sub = 0; sub < 2; ++sub) {
+                            for (int kp = 0; kp < 4; ++kp) {
+                                __m128i pk = _mm_loadu_si128(
+                                    (const __m128i*)(wp[sub] + kp * 4));
+                                __m128i vl = _mm_shuffle_epi8(
+                                    lut, _mm_and_si128(pk, mask));
+                                __m128i vh = _mm_shuffle_epi8(
+                                    lut, _mm_and_si128(
+                                        _mm_srli_epi16(pk, 4), mask));
+                                __m256 w0 = _mm256_cvtepi32_ps(
+                                    _mm256_cvtepi8_epi32(
+                                        _mm_shuffle_epi8(vl, shuf_k0)));
+                                __m256 w1 = _mm256_cvtepi32_ps(
+                                    _mm256_cvtepi8_epi32(
+                                        _mm_shuffle_epi8(vl, shuf_k1)));
+                                __m256 w2 = _mm256_cvtepi32_ps(
+                                    _mm256_cvtepi8_epi32(
+                                        _mm_shuffle_epi8(vh, shuf_k0)));
+                                __m256 w3 = _mm256_cvtepi32_ps(
+                                    _mm256_cvtepi8_epi32(
+                                        _mm_shuffle_epi8(vh, shuf_k1)));
+                                const int lk = lk_base + sub * 16 + kp * 2;
+                                for (int m = 0; m < M; ++m) {
+                                    const float* xm =
+                                        h_blk + m * (nb * 64) + lk;
+                                    __m256 a = gacc[m];
+                                    a = _mm256_fmadd_ps(
+                                        w0, _mm256_broadcast_ss(xm + 0), a);
+                                    a = _mm256_fmadd_ps(
+                                        w1, _mm256_broadcast_ss(xm + 1), a);
+                                    a = _mm256_fmadd_ps(
+                                        w2, _mm256_broadcast_ss(xm + 8), a);
+                                    a = _mm256_fmadd_ps(
+                                        w3, _mm256_broadcast_ss(xm + 9), a);
+                                    gacc[m] = a;
+                                }
+                            }
+                        }
+                        for (int m = 0; m < M; ++m) {
+                            float* ar = acc_w2 +
+                                (size_t(nt2) * 64 + r * 8) * M + m * 8;
+                            _mm256_store_ps(
+                                ar,
+                                _mm256_fmadd_ps(
+                                    gacc[m], vsc, _mm256_load_ps(ar)));
+                        }
+                    }
+                }
+            }
+        } else {
+        // Phase B: w2 on K-tiles [(nt_beg+nl0)*4, (nt_beg+nl0+nb)*4)
         // step 2 across all output tiles of K1. k_grp = kt >> 1 indexes
         // S2 + k_grp * K1. Activations are read from h_blk at local offset
         // (kt - (nt_beg+nl0)*4)*16 + kp*2 (+8 vh) and are identical for every
@@ -284,6 +367,7 @@ static void humming_mxfp4_fused_chunk(
                     }
                 }
             }
+        }
         }
     }
 
