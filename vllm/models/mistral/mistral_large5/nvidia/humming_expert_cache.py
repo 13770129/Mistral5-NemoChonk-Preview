@@ -241,6 +241,31 @@ class HummingExpertCache:
                 ).strip()
                 or None,
             )
+        self._defer_promo_join = (
+            os.getenv("VLLM_HUMMING_DEFER_PROMO_JOIN", "0").strip().lower()
+            in ("1", "true", "yes")
+            and self._cpu_moe is not None
+            and self._async_promo_enabled
+            and self._cpu_moe.max_promote > 0
+            and self._oracle is None
+        )
+        if self._defer_promo_join:
+            n_l = self.num_layers
+            self._promo_fetch_slots = torch.empty(
+                (n_l, self.num_experts), dtype=torch.int32, device=device
+            )
+            self._promo_fetch_experts = torch.empty(
+                (n_l, self.num_experts), dtype=torch.int32, device=device
+            )
+            self._promo_fetch_count = torch.zeros(
+                (n_l, 1), dtype=torch.int32, device=device
+            )
+            self._promo_ev_start_layers = [
+                torch.cuda.Event() for _ in range(n_l)
+            ]
+            self._promo_ev_done_layers = [
+                torch.cuda.Event() for _ in range(n_l)
+            ]
         self._promo_stream = torch.cuda.Stream(device=device, priority=-1)
         self._promo_ev_start = torch.cuda.Event()
         self._promo_ev_done = torch.cuda.Event()
@@ -273,6 +298,25 @@ class HummingExpertCache:
                            device=device)
                 for _ in range(self.num_layers)
             ]
+
+    def _defer_promo_now(self) -> bool:
+        if not self._defer_promo_join:
+            return False
+        if not torch.cuda.is_current_stream_capturing():
+            return False
+        from vllm.compilation.breakable_cudagraph import (
+            BreakableCUDAGraphCapture,
+        )
+        if BreakableCUDAGraphCapture.is_active():
+            return False
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import get_forward_context
+
+        try:
+            mode = get_forward_context().cudagraph_runtime_mode
+        except Exception:
+            return False
+        return mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
 
     def _sync_pending_prefetch(self) -> None:
         if self._prefetch_pending_layer >= 0:
@@ -420,6 +464,13 @@ class HummingExpertCache:
                 "vault_dev_seq": self._remote_vault.vault_dev_seq,
                 "vmb_dev0": self._remote_vault.vmb_dev0,
             }
+        fetch_slots = self.fetch_slots
+        fetch_experts = self.fetch_experts
+        fetch_count = self.fetch_count
+        if self._defer_promo_join:
+            fetch_slots = self._promo_fetch_slots[layer_idx]
+            fetch_experts = self._promo_fetch_experts[layer_idx]
+            fetch_count = self._promo_fetch_count[layer_idx]
         hit_topk_ids = self._cpu_moe.dispatch(
             layer_idx=layer_idx,
             hidden_states=hidden_states,
@@ -434,26 +485,32 @@ class HummingExpertCache:
             owner=self.owner,
             miss_count=self.miss_count,
             ghost_step=self.ghost_step,
-            fetch_slots=self.fetch_slots,
-            fetch_experts=self.fetch_experts,
-            fetch_count=self.fetch_count,
+            fetch_slots=fetch_slots,
+            fetch_experts=fetch_experts,
+            fetch_count=fetch_count,
             active_n_slots_dev=self.active_n_slots_dev,
             route_counts=self.route_counts,
             **vault_kwargs,
         )
         if self._async_promo_enabled and self._cpu_moe.max_promote > 0:
-            self._promo_ev_start.record(torch.cuda.current_stream(self.device))
+            if self._defer_promo_join:
+                ev_start = self._promo_ev_start_layers[layer_idx]
+                ev_done = self._promo_ev_done_layers[layer_idx]
+            else:
+                ev_start = self._promo_ev_start
+                ev_done = self._promo_ev_done
+            ev_start.record(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(self._promo_stream):
-                self._promo_stream.wait_event(self._promo_ev_start)
+                self._promo_stream.wait_event(ev_start)
                 _fetch_experts_kernel[(self.async_fetch_grid,)](
                     self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
                     self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
                     self.host_s13_u8[layer_idx], self.pool_s13_u8, self.s13_elems_u8,
                     self.host_s2_u8[layer_idx], self.pool_s2_u8, self.s2_elems_u8,
-                    self.fetch_slots, self.fetch_experts, self.fetch_count,
+                    fetch_slots, fetch_experts, fetch_count,
                     BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
                 )
-                self._promo_ev_done.record(self._promo_stream)
+                ev_done.record(self._promo_stream)
         if self._oracle is not None and layer_idx + 1 < self.num_layers:
             v_slots = (
                 self._remote_vault.vault_slot_of_dev0
@@ -521,7 +578,12 @@ class HummingExpertCache:
                 BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
             )
         self._cpu_moe.join(output, num_tokens, **vault_kwargs)
-        if (
+        if self._defer_promo_join:
+            if layer_idx == self.num_layers - 1 or not self._defer_promo_now():
+                torch.cuda.current_stream(self.device).wait_event(
+                    self._promo_ev_done_layers[layer_idx]
+                )
+        elif (
             self._cpu_moe.max_promote > 0 and self._async_promo_enabled
         ) or (self._oracle is not None and layer_idx + 1 < self.num_layers):
             torch.cuda.current_stream(self.device).wait_event(
