@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 
+import numpy as np
 import torch
 
 from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
@@ -224,6 +225,69 @@ def _max_rows_kernel(a_ptr, b_ptr, out_ptr):
     )
 
 
+@triton.jit
+def _apply_half_mask_kernel(
+    logits_ptr,
+    logits_stride,
+    mask_ptr,
+    mask_stride,
+    half_size,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Mask one half-vocabulary logits buffer in place with int32 bitmask rows."""
+    row = tl.program_id(0)
+    block = tl.program_id(1)
+    word_off = block * (BLOCK_SIZE // 32) + tl.arange(0, BLOCK_SIZE // 32)
+    packed = tl.load(
+        mask_ptr + row * mask_stride + word_off,
+        mask=word_off < mask_stride,
+        other=0,
+    )
+    bits = ((packed[:, None] >> tl.arange(0, 32)[None, :]) & 1) == 0
+    bits = bits.reshape(BLOCK_SIZE)
+    tok = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    tl.store(
+        logits_ptr + row * logits_stride + tok,
+        -float("inf"),
+        mask=bits & (tok < half_size),
+    )
+
+
+def build_grammar_logit_mask(grammar_output, input_batch, m: int, vocab_size: int):
+    """Build per-logits-row int32 grammar bitmask rows (1=allowed) on CPU."""
+    ids = grammar_output.structured_output_request_ids
+    words = (vocab_size + 31) // 32
+    if not ids:
+        return np.full((m, words), -1, dtype=np.int32)
+    bitmask = np.asarray(grammar_output.grammar_bitmask, dtype=np.int32)
+    if (
+        bitmask.ndim != 2
+        or bitmask.shape[1] != words
+        or bitmask.shape[0] % len(ids) != 0
+    ):
+        return None
+    mask_stride = bitmask.shape[0] // len(ids)
+    req_to_batch = {rid: i for i, rid in enumerate(input_batch.req_ids)}
+    cu = np.asarray(input_batch.cu_num_logits_np)
+    if cu.shape[0] < len(input_batch.req_ids) + 1:
+        return None
+    rows = np.full((m, words), -1, dtype=np.int32)
+    for gi, rid in enumerate(ids):
+        bi = req_to_batch.get(rid)
+        if bi is None:
+            return None
+        start = int(cu[bi])
+        nlog = int(cu[bi + 1]) - start
+        if nlog < 0 or nlog > mask_stride:
+            return None
+        for pos in range(nlog):
+            row = start + pos
+            if row < 0 or row >= m:
+                return None
+            rows[row] = bitmask[gi * mask_stride + pos]
+    return rows
+
+
 class SplitDF12LMHead:
     """Bit-exact DF12 lm_head split across two GPUs (vocab split)."""
 
@@ -349,6 +413,39 @@ class SplitDF12LMHead:
         self._out_host = torch.empty(
             self._out_bytes, dtype=torch.uint8, pin_memory=True)
 
+        # Grammar bitmask buffers (half-vocab words per row).
+        self._mask_words_lo = self.half // 32
+        self._mask_words_total = (2 * self.half + 31) // 32
+        self._mask_words_hi = self._mask_words_total - self._mask_words_lo
+        self._mask_ok = (
+            self.half % 32 == 0
+            and self._mask_words_lo > 0
+            and self._mask_words_hi > 0
+        )
+        if self._mask_ok:
+            self._mask_host0 = [
+                torch.full(
+                    (self.max_rows, self._mask_words_lo), -1,
+                    dtype=torch.int32, pin_memory=True)
+                for _ in range(4)
+            ]
+            self._mask_host1 = [
+                torch.full(
+                    (self.max_rows, self._mask_words_hi), -1,
+                    dtype=torch.int32, pin_memory=True)
+                for _ in range(4)
+            ]
+            self._mask_ev0 = [torch.cuda.Event() for _ in range(4)]
+            self._mask_ev1 = [torch.cuda.Event() for _ in range(4)]
+            self._mask_slot_used = [False] * 4
+            self._mask_slot = 0
+            self._mask0 = torch.empty(
+                (self.max_rows, self._mask_words_lo),
+                dtype=torch.int32, device=self.dev0)
+            self._mask1 = torch.empty(
+                (self.max_rows, self._mask_words_hi),
+                dtype=torch.int32, device=self.dev1)
+
     def _input_views(self, buf: torch.Tensor):
         mreq = max(self.max_num_reqs, self.max_rows)
         temp = buf[
@@ -454,6 +551,7 @@ class SplitDF12LMHead:
         min_p: torch.Tensor | None,
         has_min_p: bool,
         use_fp64: bool,
+        grammar_mask: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gumbel-max argmax over the full vocab across two GPUs.
 
@@ -494,7 +592,38 @@ class SplitDF12LMHead:
         )
         ev_input.record(cur0)
 
+        mask_slot = -1
+        if grammar_mask is not None:
+            if (
+                not self._mask_ok
+                or grammar_mask.shape
+                != (m, self._mask_words_total)
+            ):
+                raise ValueError("grammar_mask shape unsupported")
+            mask_slot = self._mask_slot
+            self._mask_slot = (mask_slot + 1) % 4
+            if self._mask_slot_used[mask_slot]:
+                self._mask_ev0[mask_slot].synchronize()
+                self._mask_ev1[mask_slot].synchronize()
+            self._mask_slot_used[mask_slot] = True
+            self._mask_host0[mask_slot][:m].numpy()[:] = grammar_mask[
+                :, : self._mask_words_lo
+            ]
+            self._mask_host1[mask_slot][:m].numpy()[:] = grammar_mask[
+                :, self._mask_words_lo:
+            ]
+            self._mask0[:m].copy_(
+                self._mask_host0[mask_slot][:m], non_blocking=True
+            )
+            self._mask_ev0[mask_slot].record(cur0)
+
         self._gemv_out(x2d, self.lo, self._logits0[:m])
+        if grammar_mask is not None:
+            _apply_half_mask_kernel[(m, self._num_blocks)](
+                self._logits0[:m], self._logits0.stride(0),
+                self._mask0[:m], self._mask_words_lo,
+                self.half, BLOCK_SIZE=_BLOCK_SIZE,
+            )
         if has_min_p:
             _row_max_partial_kernel[(m, self._num_blocks)](
                 self._logits0[:m], self._logits0.stride(0),
@@ -519,7 +648,18 @@ class SplitDF12LMHead:
             temp1, seeds1, minp1, exp1, pos1, hidden1 = self._input_views(
                 self._in_gpu1
             )
+            if grammar_mask is not None:
+                self._mask1[:m].copy_(
+                    self._mask_host1[mask_slot][:m], non_blocking=True
+                )
+                self._mask_ev1[mask_slot].record(self.stream1)
             self._gemv_out(hidden1[:m], self.hi, self._logits1[:m])
+            if grammar_mask is not None:
+                _apply_half_mask_kernel[(m, self._num_blocks)](
+                    self._logits1[:m], self._logits1.stride(0),
+                    self._mask1[:m], self._mask_words_hi,
+                    self.half, BLOCK_SIZE=_BLOCK_SIZE,
+                )
             outv1_val, outv1_idx, outv1_rm = self._output_views(
                 self._out_gpu1
             )

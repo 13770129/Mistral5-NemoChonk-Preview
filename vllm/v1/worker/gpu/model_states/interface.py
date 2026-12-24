@@ -280,6 +280,7 @@ class ModelState(ABC):
         sampler: Any,
         rejection_sampler: Any,
         speculator: Any,
+        grammar_output: Any = None,
     ) -> Any:
         """Optional model-specific split-lm-head sampling; None means skip."""
         model = self.model
@@ -290,7 +291,14 @@ class ModelState(ABC):
             )
         if hook is None:
             return None
-        return hook(hidden_states, input_batch, sampler, rejection_sampler, speculator)
+        return hook(
+            hidden_states,
+            input_batch,
+            sampler,
+            rejection_sampler,
+            speculator,
+            grammar_output=grammar_output,
+        )
 
     def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
         """Run a model-specific sampler profiling pass.

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bit-exact parity tests for the split-vocab DF12 lm_head."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -12,6 +13,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
 from vllm.models.mistral.mistral_large5.nvidia.split_lm_head import (
     SplitDF12LMHead,
     _combine_split_best_kernel,
+    build_grammar_logit_mask,
     split_df12_weight,
 )
 from vllm.platforms import current_platform
@@ -97,3 +99,127 @@ def test_split_df12_exact_ze_argmax_is_bit_exact(use_fp64: bool, max_rows: int):
         )
         assert torch.equal(got_tok, best_tok)
         assert torch.equal(got_val, best_val)
+
+
+def test_build_grammar_logit_mask_cpu():
+    """CPU bitmask row mapping parity with structured_outputs_worker."""
+
+    class FakeGrammarOutput:
+
+        def __init__(self, ids, bitmask):
+            self.structured_output_request_ids = ids
+            self.grammar_bitmask = bitmask
+
+    class FakeInputBatch:
+
+        def __init__(self, req_ids, cu):
+            self.req_ids = req_ids
+            self.cu_num_logits_np = cu
+
+    vocab_size = 64
+    words = (vocab_size + 31) // 32
+    bitmask = np.array([[1, 0], [0, 1]], dtype=np.int32)
+    go = FakeGrammarOutput(["r1"], bitmask)
+    ib = FakeInputBatch(["r0", "r1"], np.array([0, 2, 4]))
+    out = build_grammar_logit_mask(go, ib, 4, vocab_size)
+    assert out.dtype == np.int32
+    assert out.shape == (4, words)
+    assert np.array_equal(out[0], [-1, -1])
+    assert np.array_equal(out[1], [-1, -1])
+    assert np.array_equal(out[2], bitmask[0])
+    assert np.array_equal(out[3], bitmask[1])
+
+    # nlog < mask_stride: only the mapped row takes bitmask[0]; the
+    # remaining r1 rows stay unmasked (-1).
+    ib_short = FakeInputBatch(["r0", "r1"], np.array([0, 1, 2]))
+    out_short = build_grammar_logit_mask(go, ib_short, 4, vocab_size)
+    assert np.array_equal(out_short[0], [-1, -1])
+    assert np.array_equal(out_short[1], bitmask[0])
+    assert np.array_equal(out_short[2], [-1, -1])
+    assert np.array_equal(out_short[3], [-1, -1])
+
+    # Unsupported inputs fall back to None.
+    assert build_grammar_logit_mask(
+        FakeGrammarOutput(["r1"], np.zeros((2, 3), dtype=np.int32)),
+        ib, 4, vocab_size) is None
+    assert build_grammar_logit_mask(
+        FakeGrammarOutput(["r1"], np.zeros((2, 3, 1), dtype=np.int32)),
+        ib, 4, vocab_size) is None
+    assert build_grammar_logit_mask(
+        FakeGrammarOutput(["rx"], bitmask), ib, 4, vocab_size) is None
+
+
+@pytest.mark.parametrize("use_fp64", [False, True])
+@pytest.mark.parametrize("has_min_p", [False, True])
+def test_split_df12_exact_ze_argmax_grammar_mask(use_fp64, has_min_p):
+    w, full, lo, hi = _build_head(7)
+    head = SplitDF12LMHead(lo, hi, DEV0, DEV1, use_fp64, 8, 4)
+    n, k = w.shape
+    half = head.half
+    assert half == 16384 and half % 32 == 0
+    words = head._mask_words_total
+    assert words == (2 * half + 31) // 32
+
+    m = 4
+    torch.manual_seed(11)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device=DEV0) * 0.1
+    exp_idx = (torch.arange(m, dtype=torch.int32, device=DEV0) % 4).contiguous()
+    temp = torch.tensor([0.0, 0.6, 1.0, 0.8],
+                        dtype=torch.float32, device=DEV0)
+    seeds = torch.tensor([11, 22, 33, 44],
+                         dtype=torch.int64, device=DEV0)
+    pos = torch.arange(m, dtype=torch.int32, device=DEV0) + 5
+    minp = torch.tensor([0.0, 0.005, 0.0, 0.02],
+                        dtype=torch.float32, device=DEV0)
+
+    # Row 0 is all-allowed (-1); rows 1.. allow only every 512th token.
+    allowed = np.zeros((m, n), dtype=bool)
+    allowed[0, :] = True
+    allowed[1:, ::512] = True
+    b8 = np.packbits(allowed, bitorder="little").reshape(m, words, 4)
+    b32 = b8.astype(np.uint32)
+    mask = (
+        b32[:, :, 0]
+        | (b32[:, :, 1] << 8)
+        | (b32[:, :, 2] << 16)
+        | (b32[:, :, 3] << 24)
+    ).astype(np.int32)
+
+    min_p_t = minp if has_min_p else None
+    got_tok, got_val = head.exact_ze_argmax(
+        x, exp_idx, temp, seeds, pos, min_p_t, has_min_p, use_fp64,
+        grammar_mask=mask,
+    )
+
+    # Reference: masked full-vocab df12 logits.
+    logits = df12_linear(x, full)
+    allowed_t = torch.from_numpy(allowed).to(DEV0)
+    masked = logits.masked_fill(~allowed_t, float("-inf"))
+    val_dtype = torch.float64 if use_fp64 else torch.float32
+    local_max = torch.empty((m, n // 8192), dtype=val_dtype, device=DEV0)
+    local_arg = torch.empty((m, n // 8192), dtype=torch.int64, device=DEV0)
+    row_max = masked.max(dim=-1).values.to(torch.float32) if has_min_p else None
+    _exact_ze_target_argmax_kernel[(m, n // 8192)](
+        local_arg, local_arg.stride(0),
+        local_max, local_max.stride(0),
+        masked, masked.stride(0),
+        exp_idx, temp, seeds, pos,
+        min_p_t, row_max, n, vocab_offset=0,
+        BLOCK_SIZE=8192, USE_FP64=use_fp64,
+        APPLY_TEMPERATURE=True, HAS_MIN_P=has_min_p,
+    )
+    padded = triton.next_power_of_2(n // 8192)
+    best_val = torch.empty(m, dtype=val_dtype, device=DEV0)
+    best_tok = torch.empty(m, dtype=torch.int64, device=DEV0)
+    hi_val = torch.full((m,), float("-inf"), dtype=val_dtype, device=DEV0)
+    hi_idx = torch.zeros(m, dtype=torch.int32, device=DEV0)
+    _combine_split_best_kernel[(m,)](
+        local_max, local_max.stride(0),
+        local_arg, local_arg.stride(0),
+        hi_val, hi_idx, best_val, best_tok,
+        n // 8192, PADDED_BLOCKS=padded,
+    )
+    assert torch.equal(got_tok, best_tok)
+    assert torch.equal(got_val, best_val)
+    # Sparse rows guarantee a winner from the allowed set.
+    assert bool((got_tok[1:] % 512 == 0).all())

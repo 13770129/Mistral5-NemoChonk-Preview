@@ -1821,8 +1821,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             if (
-                grammar_output is None
-                and self.masked_token_ids is None
+                self.masked_token_ids is None
                 and self.batch_sharder is None
             ):
                 split_output = self.model_state.try_split_lm_head_sample(
@@ -1831,6 +1830,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.sampler,
                     self.rejection_sampler,
                     self.speculator,
+                    grammar_output=grammar_output,
                 )
                 if split_output is not None:
                     return (

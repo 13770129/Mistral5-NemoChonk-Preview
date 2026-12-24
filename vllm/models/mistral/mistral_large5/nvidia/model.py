@@ -1344,6 +1344,7 @@ class MistralLarge5ForCausalLM(
         sampler,
         rejection_sampler,
         speculator,
+        grammar_output=None,
     ):
         if (
             self._split_lm_head is None
@@ -1417,6 +1418,22 @@ class MistralLarge5ForCausalLM(
             m,
             self._split_lm_head.max_rows,
         )
+        grammar_mask = None
+        if grammar_output is not None:
+            if not self._split_lm_head._mask_ok:
+                return None
+            if grammar_output.structured_output_request_ids:
+                from vllm.models.mistral.mistral_large5.nvidia.split_lm_head import (
+                    build_grammar_logit_mask,
+                )
+                grammar_mask = build_grammar_logit_mask(
+                    grammar_output,
+                    input_batch,
+                    m,
+                    2 * self._split_lm_head.half,
+                )
+                if grammar_mask is None:
+                    return None
         best_tok, best_val = self._split_lm_head.exact_ze_argmax(
             hidden_states,
             input_batch.expanded_idx_mapping,
@@ -1426,6 +1443,7 @@ class MistralLarge5ForCausalLM(
             min_p,
             has_min_p,
             sampler.use_fp64_gumbel,
+            grammar_mask=grammar_mask,
         )
         sampled = draft_sampled.new_empty(
             input_batch.num_reqs,
