@@ -77,6 +77,26 @@ __device__ __forceinline__ uint16_t load_cv_u16(const uint16_t* ptr) {
 #endif
 }
 
+__device__ __forceinline__ void copy_bf16_vec(
+    uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int n) {
+    const int tid = threadIdx.x;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(dst) |
+           reinterpret_cast<uintptr_t>(src)) & 15u) == 0);
+    if (aligned && (n & 7) == 0) {
+        const int vec = n >> 3;
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        for (int i = tid; i < vec; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (int i = tid; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 // Single-CTA (256 threads) CUDA-graph-capturable hybrid dispatch kernel:
 // Classifies topk_ids against slot_of, masks misses to -1 in hit_topk_ids,
 // boosts Freq-LRU scores on hits, packs missed routes + BF16 activations into
@@ -209,9 +229,7 @@ __global__ void hybrid_dispatch_kernel(
     const int n_vault = s_n_vault;
     if (n_miss > 0) {
         // Vectorized copy of x_bf16[0..M*K-1] into pinned mapped mailbox
-        for (int i = tid; i < total_x; i += blockDim.x) {
-            mb->x_bf16[i] = x_bf16[i];
-        }
+        copy_bf16_vec(mb->x_bf16, x_bf16, total_x);
         __syncthreads();
         if (tid == 0) {
             uint32_t seq = dev_seq[0] + 1;
@@ -316,9 +334,7 @@ __global__ void hybrid_dispatch_kernel(
     // zero-copy mailbox and system-coherent doorbell.
     if (vault_enabled) {
         if (n_vault > 0) {
-            for (int i = tid; i < total_x; i += blockDim.x) {
-                vmb->x_bf16[i] = x_bf16[i];
-            }
+            copy_bf16_vec(vmb->x_bf16, x_bf16, total_x);
             __syncthreads();
             if (tid == 0) {
                 vmb->layer_idx = layer_idx;
@@ -458,8 +474,23 @@ __global__ void vault_pack_and_signal_kernel(
     int M, int K
 ) {
     const int total = M * K;
-    for (int i = threadIdx.x; i < total; i += blockDim.x) {
-        vmb->y_bf16[i] = (tok_counts[i / K] > 0) ? src_y[i] : 0;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->y_bf16) |
+           reinterpret_cast<uintptr_t>(src_y)) & 15u) == 0);
+    if (aligned && (K & 7) == 0) {
+        const int vec_per_row = K >> 3;
+        const int total_vec = M * vec_per_row;
+        uint4* dst4 = reinterpret_cast<uint4*>(vmb->y_bf16);
+        const uint4* src4 = reinterpret_cast<const uint4*>(src_y);
+        for (int i = threadIdx.x; i < total_vec; i += blockDim.x) {
+            const int m = i / vec_per_row;
+            dst4[i] = (tok_counts[m] > 0) ? src4[i]
+                                          : make_uint4(0, 0, 0, 0);
+        }
+    } else {
+        for (int i = threadIdx.x; i < total; i += blockDim.x) {
+            vmb->y_bf16[i] = (tok_counts[i / K] > 0) ? src_y[i] : 0;
+        }
     }
     __syncthreads();
     __threadfence_system();

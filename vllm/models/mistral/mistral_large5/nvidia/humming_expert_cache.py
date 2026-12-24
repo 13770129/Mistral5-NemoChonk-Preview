@@ -150,7 +150,13 @@ class HummingExpertCache:
         self.fetch_count = torch.zeros((1,), dtype=torch.int32, device=device)
         self.stats = torch.zeros((3,), dtype=torch.int64, device=device)
         self.fetch_grid = min(64, torch.cuda.get_device_properties(device).multi_processor_count)
-        self.async_fetch_grid = min(16, self.fetch_grid)
+        try:
+            async_grid = int(os.getenv("VLLM_HUMMING_ASYNC_FETCH_GRID", "16"))
+        except ValueError:
+            async_grid = 16
+        if async_grid < 1:
+            async_grid = 1
+        self.async_fetch_grid = min(async_grid, self.fetch_grid)
         self._cpu_moe = None
         if os.getenv('VLLM_HUMMING_CPU_HYBRID', '0').strip().lower() in ('1', 'true', 'yes'):
             # Infer N1, K1 from Humming SM86 repacked shapes: w13 is [E, K1/16, 2*N1] int32
