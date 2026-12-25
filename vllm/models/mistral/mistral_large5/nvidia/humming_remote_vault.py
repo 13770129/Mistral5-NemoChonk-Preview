@@ -156,7 +156,7 @@ class HummingRemoteVault:
             and can_use_df_scale(s13, s2))
         self.bytes_per_expert = (
             int(w13[0].nbytes) + int(w2[0].nbytes)
-            + 32768 + 65536
+            + 32768 + 32768
         ) if self._df_scale else sum(
             int(t[0].nbytes) for t in layers_data[0])
 
@@ -244,7 +244,7 @@ class HummingRemoteVault:
                 (self.n_slots, 32768), dtype=torch.uint8,
                 device=self.vault_device)
             self.pool_s2 = torch.empty(
-                (self.n_slots, 65536), dtype=torch.uint8,
+                (self.n_slots, 32768), dtype=torch.uint8,
                 device=self.vault_device)
         else:
             self.pool_s13 = torch.empty(

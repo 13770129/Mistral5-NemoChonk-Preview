@@ -8,6 +8,8 @@ import pytest
 import torch
 
 from vllm.models.mistral.mistral_large5.nvidia.humming_df_scale import (
+    _W2_COL_IDX_OFFSET,
+    _W2_INLINE_OFFSET,
     can_use_df_scale,
     enable_humming_df_scale,
     is_df_scale_enabled,
@@ -33,13 +35,13 @@ def test_df2_w13_roundtrip():
 def test_df4_w2_roundtrip_no_escape():
     torch.manual_seed(1)
     e = 16
-    scale = torch.randint(0, 40, (e, 128, 768), dtype=torch.uint8,
+    # DF2: per-column span <= 3 everywhere -> no escapes at all.
+    scale = torch.randint(0, 4, (e, 128, 768), dtype=torch.uint8,
                           device=DEV)
-    # Force row spans <= 15 so no expert escapes.
-    scale = (scale % 16).to(torch.uint8)
     slot = pack_df4_w2_scale(scale)
-    assert slot.shape == (e, 65536)
-    rec = unpack_slot(slot, 4, 768, 128)
+    assert slot.shape == (e, 32768)
+    assert (slot[:, 0] & 3).sum().item() == 0
+    rec = unpack_slot(slot, 2, 768, 128)
     assert torch.equal(rec, scale)
 
 
@@ -48,17 +50,83 @@ def test_df4_w2_roundtrip_with_escape():
     e = 16
     scale = torch.randint(0, 4, (e, 128, 768), dtype=torch.uint8,
                           device=DEV)
-    # Force two experts to have a large-span row -> escape.
+    # Force two experts to have 768 escaped columns (span > 3 in every
+    # column) -> full-expert raw_ptr fallback (bit0).
     scale[3, 0, :] = torch.linspace(0, 200, 768,
                                      dtype=torch.uint8, device=DEV)
     scale[7, 5, :] = torch.linspace(0, 200, 768,
                                      dtype=torch.uint8, device=DEV)
     slot = pack_df4_w2_scale(scale)
+    assert slot.shape == (e, 32768)
     assert int(slot[3, 0]) == 1
     assert int(slot[7, 0]) == 1
     assert int(slot[0, 0]) == 0
-    rec = unpack_slot(slot, 4, 768, 128)
+    rec = unpack_slot(slot, 2, 768, 128)
     assert torch.equal(rec, scale)
+
+
+def test_df4_w2_roundtrip_inline_escape():
+    torch.manual_seed(4)
+    e = 8
+    scale = torch.randint(0, 4, (e, 128, 768), dtype=torch.uint8,
+                          device=DEV)
+    # 5 scattered columns with span > 3 (each in its own 16-col group)
+    # -> inline escape table (bit1), well below the 51-col threshold.
+    for col in (0, 13, 100, 511, 767):
+        scale[0, 0, col] = 250
+    slot = pack_df4_w2_scale(scale)
+    assert slot.shape == (e, 32768)
+    assert int(slot[0, 0]) == 2
+    rec = unpack_slot(slot, 2, 768, 128)
+    assert torch.equal(rec, scale)
+
+
+def test_df4_w2_roundtrip_full_escape():
+    torch.manual_seed(5)
+    e = 4
+    scale = torch.randint(0, 4, (e, 128, 768), dtype=torch.uint8,
+                          device=DEV)
+    # 52 escaped columns > 51-col inline threshold -> full-expert raw_ptr.
+    scale[1, 0, :52] = 200
+    slot = pack_df4_w2_scale(scale)
+    assert slot.shape == (e, 32768)
+    assert int(slot[1, 0]) == 1
+    rec = unpack_slot(slot, 2, 768, 128)
+    assert torch.equal(rec, scale)
+
+
+def test_df4_w2_swar_parity():
+    torch.manual_seed(6)
+    e = 8
+    scale = torch.randint(0, 4, (e, 128, 768), dtype=torch.uint8,
+                          device=DEV)
+    scale[0, :, 14] = 220
+    slot = pack_df4_w2_scale(scale)
+    # Python mirror of the CUDA SWAR decode: 4B load per 16-col group,
+    # 2-bit lanes in the same order as the device kernel.
+    n, c = 768, 128
+    rec = base = None
+    base = slot[:, 16:16 + n].to(torch.int16)
+    codes = slot[:, 16 + n:16 + n + c * (n // 4)].reshape(
+        e, c, n // 4).to(torch.int16)
+    nib = ((codes[..., None] >> (2 * torch.arange(
+        4, device=DEV))) & 3)
+    rec = nib.reshape(e, c, n // 16, 4, 4).transpose(
+        -1, -2).reshape(e, c, n)
+    out = (rec + base[:, None, :]).to(torch.uint8)
+    col_idx = slot[:, _W2_COL_IDX_OFFSET:
+                   _W2_COL_IDX_OFFSET + n]
+    inline0 = _W2_INLINE_OFFSET
+    for ei in range(e):
+        if int(slot[ei, 0]) & 2:
+            idx = col_idx[ei]
+            for col in (idx != 255).nonzero(
+                    as_tuple=False).flatten().tolist():
+                o = int(idx[col])
+                out[ei, :, col] = slot[
+                    ei, inline0 + o * c:inline0 + (o + 1) * c]
+    assert torch.equal(out, scale)
+    assert torch.equal(out, unpack_slot(slot, 2, 768, 128))
 
 
 def test_df2_pack_asserts_shape():
@@ -104,20 +172,22 @@ def test_df2_w13_roundtrip_nonzero_base():
 def test_df4_w2_roundtrip_no_escape_nonzero_base():
     torch.manual_seed(1)
     e = 16
-    # Bases span 0..240, deltas 0..15, so values stay <= 255.
-    base = torch.randint(0, 241, (e, 1, 1), dtype=torch.uint8,
+    # Bases span 0..252, deltas 0..3 → values stay <= 255 with
+    # per-column spans <= 3, so no escapes occur.
+    base = torch.randint(0, 253, (e, 1, 1), dtype=torch.uint8,
                          device=DEV)
-    delta = (torch.randint(0, 40, (e, 128, 768),
-                           dtype=torch.uint8, device=DEV) % 16)
+    delta = torch.randint(0, 4, (e, 128, 768), dtype=torch.uint8,
+                          device=DEV)
     scale = (base + delta).to(torch.uint8)
-    # Expert 0: non-zero base 240 with deltas 0..15 across channels,
-    # spanning 240..255 but never escaping DF4's 4-bit delta range.
+    # Expert 0: non-zero base 252 with deltas 0..3 across channels,
+    # touching the 255 boundary while staying within the 2-bit span.
     scale[0, :, :] = (
-        240 + (torch.arange(128, device=DEV)[:, None] % 16)
+        252 + (torch.arange(128, device=DEV)[:, None] % 4)
     ).to(torch.uint8)
     slot = pack_df4_w2_scale(scale)
-    assert (slot[:, 0] & 1).sum().item() == 0
-    rec = unpack_slot(slot, 4, 768, 128)
+    assert slot.shape == (e, 32768)
+    assert (slot[:, 0] & 3).sum().item() == 0
+    rec = unpack_slot(slot, 2, 768, 128)
     assert torch.equal(rec, scale)
 
 
@@ -128,11 +198,11 @@ def test_empty_batch_packing():
     assert slot2.dtype == torch.uint8
     slot4 = pack_df4_w2_scale(
         torch.zeros(0, 128, 768, dtype=torch.uint8, device=DEV))
-    assert slot4.shape == (0, 65536)
+    assert slot4.shape == (0, 32768)
     assert slot4.dtype == torch.uint8
     # Caller-provided empty output slots are also accepted.
     out2 = torch.zeros(0, 32768, dtype=torch.uint8, device=DEV)
-    out4 = torch.zeros(0, 65536, dtype=torch.uint8, device=DEV)
+    out4 = torch.zeros(0, 32768, dtype=torch.uint8, device=DEV)
     assert pack_df2_w13_scale(
         torch.zeros(0, 24, 4096, dtype=torch.uint8, device=DEV),
         out_slot=out2) is out2
@@ -169,3 +239,45 @@ def test_can_use_df_scale_shapes_and_types():
     assert not can_use_df_scale(None, ok2)
     assert not can_use_df_scale(ok13, None)
     assert not can_use_df_scale("not-a-tensor", ok2)
+
+
+def test_df4_w2_realdata_geometry_inline_escape():
+    # Mirrors real Layer-12 w2 scale geometry ((128, 768), values ~120):
+    # sparse per-row outliers must trigger inline escapes (flag 2) and the
+    # slot must reconstruct the original tensor exactly (0.0 diff).
+    torch.manual_seed(19)
+    e = 1
+    scale = 120 + torch.randint(0, 4, (e, 128, 768),
+                                dtype=torch.uint8, device=DEV)
+    for r, c in ((0, 10), (1, 100), (64, 400), (127, 767), (0, 11)):
+        scale[0, r, c] = 254 if c == 767 else 250
+    slot = pack_df4_w2_scale(scale)
+    assert slot.shape == (e, 32768)
+    assert int(slot[0, 0]) == 2  # inline-escape mode (not full-escape)
+    col_idx = slot[0, _W2_COL_IDX_OFFSET:_W2_COL_IDX_OFFSET + 768]
+    escaped_cols = (col_idx != 255).nonzero(as_tuple=False).flatten().tolist()
+    assert sorted(escaped_cols) == [10, 11, 100, 400, 767]
+    rec = unpack_slot(slot, 2, 768, 128)
+    assert torch.equal(rec, scale)
+
+
+def test_df4_w2_real_geometry_escaped_columns_ge_16():
+    # Regression for loader BUG2: escaped columns >= 16 must map through
+    # n0 + lane (not n0&15 + lane). Uses the real Layer-12 geometry
+    # (128,768) with escapes across multiple 16-column groups.
+    torch.manual_seed(23)
+    e = 1
+    scale = 120 + torch.randint(0, 4, (e, 128, 768),
+                                dtype=torch.uint8, device=DEV)
+    forced_cols = [0, 15, 16, 17, 31, 32, 63, 64, 255, 256, 511, 512, 767]
+    for c in forced_cols:
+        scale[0, 0, c] = 250
+        scale[0, 1, c] = 180
+    slot = pack_df4_w2_scale(scale)
+    assert slot.shape == (e, 32768)
+    assert int(slot[0, 0]) == 2
+    col_idx = slot[0, _W2_COL_IDX_OFFSET:_W2_COL_IDX_OFFSET + 768]
+    escaped_cols = (col_idx != 255).nonzero(as_tuple=False).flatten().tolist()
+    assert escaped_cols == forced_cols
+    rec = unpack_slot(slot, 2, 768, 128)
+    assert torch.equal(rec, scale)

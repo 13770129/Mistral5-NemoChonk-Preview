@@ -24,9 +24,14 @@ _W1_C = 24
 _W1_SLOT_BYTES = 32768
 _W2_N = 768
 _W2_C = 128
-_W2_SLOT_BYTES = 65536
+_W2_SLOT_BYTES = 32768
 _HEADER_BYTES = 16
 _W2_RAW_BYTES = _W2_N * _W2_C  # 96 KiB per escaped expert
+_W2_FULL_ESC_MAX_COLS = 51  # inline escape capacity (col-idx + 51x128 B)
+_W2_MASK_OFFSET = (_HEADER_BYTES + _W2_N
+                    + _W2_C * (_W2_N // 4))  # 25360: 48x uint16 masks
+_W2_COL_IDX_OFFSET = _W2_MASK_OFFSET + 96  # 25456: 768-byte col-idx
+_W2_INLINE_OFFSET = _W2_COL_IDX_OFFSET + _W2_N  # 26224: inline values
 
 _enabled = False
 _escaped_raw_keepalive: list[torch.Tensor] = []
@@ -215,15 +220,14 @@ def pack_df4_w2_scale(scale: torch.Tensor,
                       out_slot: torch.Tensor | None = None,
                       ptr_device: torch.device | None = None
                       ) -> torch.Tensor:
-    """Pack (E, 128, 768) uint8 into DF4 slots (E, 65536).
+    """Pack (E, 128, 768) uint8 into lossless DF2 slots (E, 32768).
 
-    Slot layout: header(16) + base[768] + 4-bit code bytes generated 16
-    channels per slot row: code bytes 0..3 hold (low, high) nibbles of
-    channels (0..3, 4..7); bytes 4..7 hold (8..11, 12..15). Escaped
-    experts (any row span >15) store their raw 96 KiB block in a
-    dedicated per-GPU tensor whose absolute device pointer is written to
-    slot[8:16] (header flags bit0=1); the pointer stays valid across VMM
-    slot moves and host-to-GPU0 fetch.
+    Slot layout: header(16) + base[768] + 24,576 B DF2 bitplane codes
+    (identical 4B-load + 6-instruction SWAR decode as w1) + 48x uint16
+    per-16-col escape masks + 768-byte column-idx table + inline escaped
+    column values (up to 51 columns x 128 B). Header bit0 = full-expert
+    raw_ptr escape (raw 96 KiB block on the same GPU, pointer at
+    slot[8:16]); header bit1 = inline column escapes present.
     """
     assert scale.ndim == 3 and tuple(scale.shape[1:]) == (
         _W2_C, _W2_N), scale.shape
@@ -240,23 +244,49 @@ def pack_df4_w2_scale(scale: torch.Tensor,
         return out_slot
     span = (scale_u8.max(dim=1).values
             - scale_u8.min(dim=1).values)  # (E, N)
-    esc_experts = (
-        span > 15).any(dim=1).nonzero(as_tuple=False).flatten().tolist()
+    esc_mask = span > 3  # (E, N)
+    esc_counts = esc_mask.sum(dim=1).tolist()
     base = scale_u8.min(dim=1).values  # (E, N)
     delta = scale_u8 - base[:, None, :]  # (E, C, N)
-    g16 = delta.reshape(e, _W2_C, _W2_N // 16, 16)
-    b03 = g16[..., 0:4] | (g16[..., 4:8] << 4)
-    b47 = g16[..., 8:12] | (g16[..., 12:16] << 4)
-    codes = torch.cat([b03, b47], dim=-1).reshape(e, -1)
+    g4 = (delta.reshape(
+        e, _W2_C, _W2_N // 16, 4, 4)) & 3
+    codes = (g4[..., 0, :] | g4[..., 1, :] << 2
+             | g4[..., 2, :] << 4
+             | g4[..., 3, :] << 6).reshape(e, -1)
     off = _HEADER_BYTES + _W2_N
     out_slot[:, _HEADER_BYTES:off] = base
     out_slot[:, off:off + codes.shape[1]] = codes
-    for ei in esc_experts:
-        raw_gpu = scale_u8[ei].contiguous().to(
-            device=ptr_device, dtype=torch.uint8)
-        _escaped_raw_keepalive.append(raw_gpu)
-        out_slot[ei, 0] = 1
-        out_slot[ei, 8:16].view(torch.int64).fill_(raw_gpu.data_ptr())
+    for ei in range(e):
+        n_esc = esc_counts[ei]
+        if n_esc == 0:
+            continue
+        if n_esc > _W2_FULL_ESC_MAX_COLS:
+            raw_gpu = scale_u8[ei].contiguous().to(
+                device=ptr_device, dtype=torch.uint8)
+            _escaped_raw_keepalive.append(raw_gpu)
+            out_slot[ei, 0] = 1
+            out_slot[ei, 8:16].view(torch.int64).fill_(raw_gpu.data_ptr())
+            continue
+        out_slot[ei, 0] = 2
+        esc_cols = esc_mask[ei].nonzero(as_tuple=False).flatten()
+        mask16 = torch.zeros(_W2_N // 16, dtype=torch.int32,
+                             device=scale.device)
+        mask16.index_put_((esc_cols // 16,),
+                          (1 << (esc_cols % 16)).to(torch.int32),
+                          accumulate=True)
+        out_slot[ei, _W2_MASK_OFFSET:
+                 _W2_MASK_OFFSET + 96] = (
+            mask16.to(torch.uint16).view(torch.uint8))
+        col_idx = torch.full(
+            (_W2_N,), 255, dtype=torch.uint8, device=scale.device)
+        col_idx[esc_cols] = torch.arange(
+            n_esc, dtype=torch.uint8, device=scale.device)
+        out_slot[ei, _W2_COL_IDX_OFFSET:
+                 _W2_COL_IDX_OFFSET + _W2_N] = col_idx
+        inline_vals = scale_u8[ei, :, esc_cols].t().contiguous()
+        out_slot[ei, _W2_INLINE_OFFSET:
+                 _W2_INLINE_OFFSET + int(n_esc) * _W2_C] = (
+            inline_vals.reshape(-1))
     return out_slot
 
 
@@ -284,20 +314,34 @@ def unpack_slot(slot: torch.Tensor, bits: int, n: int, c: int
             cc[..., 4:8] & 15,
             cc[..., 4:8] >> 4,
         ], dim=-1).reshape(e, c, n)
-    if bits == 4:
-        esc_flags = slot[:, 0] & 1
-        esc = esc_flags.bool()
-        if esc.any():
-            for ei in esc.nonzero(as_tuple=False).flatten().tolist():
-                ptr = int(slot[ei, 8:16].view(torch.int64))
-                raw = next((t for t in _escaped_raw_keepalive
-                            if t.data_ptr() == ptr), None)
-                if raw is None:
-                    raise RuntimeError(
-                        "escaped DF4 slot references missing raw block")
-                rec[ei] = raw
-            base = base.clone()
-            base[esc] = 0
+    flags = slot[:, 0]
+    full_esc = (flags & 1).bool()
+    inline_esc = (flags & 2).bool()
+    if full_esc.any():
+        for ei in full_esc.nonzero(as_tuple=False).flatten().tolist():
+            ptr = int(slot[ei, 8:16].view(torch.int64))
+            raw = next((t for t in _escaped_raw_keepalive
+                        if t.data_ptr() == ptr), None)
+            if raw is None:
+                raise RuntimeError(
+                    "escaped w2 slot references missing raw block")
+            rec[ei] = raw
+        base = base.clone()
+        base[full_esc] = 0
+    if inline_esc.any() and n == _W2_N and c == _W2_C:
+        col_idx = slot[:, _W2_COL_IDX_OFFSET:
+                       _W2_COL_IDX_OFFSET + n]
+        inline0 = _W2_INLINE_OFFSET
+        base = base.clone()
+        for ei in inline_esc.nonzero(as_tuple=False).flatten().tolist():
+            idx = col_idx[ei]
+            cols = (idx != 255).nonzero(
+                as_tuple=False).flatten()
+            for col in cols.tolist():
+                ord_ = int(idx[col])
+                rec[ei, :, col] = slot[
+                    ei, inline0 + ord_ * c:inline0 + (ord_ + 1) * c]
+            base[ei, cols] = 0
     return (rec + base[:, None, :]).to(torch.uint8)
 
 

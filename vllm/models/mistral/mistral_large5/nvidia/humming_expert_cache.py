@@ -77,7 +77,7 @@ class HummingExpertCache:
             # DF-packed scale slots: w1 (24,4096) -> 32768 B, w2
             # (128,768) -> 65536 B. Raw scales remain untouched for CPU MoE.
             self.df_s13_slot_bytes = 32768
-            self.df_s2_slot_bytes = 65536
+            self.df_s2_slot_bytes = 32768
             self._df_host_s13_u8 = []
             self._df_host_s2_u8 = []
             for _w13, _w2, _s13, _s2 in layers_data:
@@ -863,7 +863,7 @@ def maybe_init_humming_expert_cache(
         bytes_per_expert = (
             int(layers_data[0][0][0].nbytes)
             + int(layers_data[0][1][0].nbytes)
-            + 32768 + 65536
+            + 32768 + 32768
         )
     else:
         bytes_per_expert = sum(int(t[0].nbytes) for t in layers_data[0])

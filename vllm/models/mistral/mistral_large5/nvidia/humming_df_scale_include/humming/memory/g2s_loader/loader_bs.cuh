@@ -47,8 +47,8 @@ private:
 
 #ifdef HUMMING_DF_SCALE
   // DF scale overlay: engages only for NemoChonk e8m0 scale streams.
-  //   w1: N=4096, K=768  -> DF2, 2-bit deltas
-  //   w2: N=768,  K=4096 -> DF4, 4-bit deltas
+  //   w1: N=4096, K=768  -> DF2, 2-bit deltas, branchless
+  //   w2: N=768,  K=4096 -> lossless DF2 + inline column escapes
   static constexpr bool kDfScale =
       !kUseTma && !kUseMxScale && kIsGroup &&
       !kUseWarpSpec && kGroupSize == 32 &&
@@ -58,18 +58,30 @@ private:
   static constexpr bool kDfIsW1 = ProblemShape::N == 4096;
   static constexpr uint32_t kDfN = ProblemShape::N;
   static constexpr uint32_t kDfHeaderBytes = 16;
-  // Compact VRAM slots: w1 (N=4096) = 16 + 4096 + 24*1024 = 32768 B;
-  // w2 (N=768) = 16 + 768 + 128*384 = 49936 B, padded to 65536 B so
-  // both slot sizes stay power-of-two aligned (lcm(2MiB, 32KiB) =
-  // lcm(2MiB, 64KiB) = 2MiB for Elastic VMM slab alignment).
-  static constexpr uint32_t kDfSlotBytes =
-      kDfIsW1 ? 32768 : 65536;
+  // Compact VRAM slots: w1 and w2 both fit exactly 32 KiB per expert.
+  //  w1: header(16) + base[4096] + 24,576 B DF2 codes
+  //  w2: header(16) + base[768] + 24,576 B DF2 codes
+  //        + 48x uint16 group masks + col-idx[768] + inline values
+  static constexpr uint32_t kDfC = kDfIsW1 ? 24 : 128;
+  static constexpr uint32_t kDfCodeBytes = kDfC * (kDfN >> 2);
+  static constexpr uint32_t kDfMaskOffset =
+      kDfHeaderBytes + kDfN + kDfCodeBytes;
+  static constexpr uint32_t kDfColIdxOffset =
+      kDfMaskOffset + (kDfN >> 4) * 2;
+  static constexpr uint32_t kDfInlineOffset =
+      kDfColIdxOffset + kDfN;
+  static constexpr uint32_t kDfSlotBytes = 32768;
   static constexpr uint32_t kDfSlotInt4 = kDfSlotBytes / 16;
 #else
   static constexpr bool kDfScale = false;
   static constexpr bool kDfIsW1 = false;
   static constexpr uint32_t kDfN = 0;
   static constexpr uint32_t kDfHeaderBytes = 0;
+  static constexpr uint32_t kDfC = 0;
+  static constexpr uint32_t kDfCodeBytes = 0;
+  static constexpr uint32_t kDfMaskOffset = 0;
+  static constexpr uint32_t kDfColIdxOffset = 0;
+  static constexpr uint32_t kDfInlineOffset = 0;
   static constexpr uint32_t kDfSlotBytes = 0;
   static constexpr uint32_t kDfSlotInt4 = 0;
 #endif
@@ -273,34 +285,100 @@ public:
         const uint8_t *raw_ptr = *reinterpret_cast<
             const uint8_t * const *>(df_slot_ptr + 8);
         const bool esc = (flags & 1u) != 0;
-        for (uint32_t idx = thread_id; idx < kNumInt4s;
-             idx += kNumLoadThreads) {
-          const uint32_t r = idx / kSmemStride;
-          const uint32_t c = idx % kSmemStride;
-          const uint32_t k_row = df_k_row + r;
-          const uint32_t n0 = (col_offset + c) * 16;
-          if (esc) {
+        const bool has_inline = (flags & 2u) != 0;
+        if (esc) {
+          // Full-expert raw copy (no DF2 decode at all).
+          for (uint32_t idx = thread_id; idx < kNumInt4s;
+               idx += kNumLoadThreads) {
+            const uint32_t r = idx / kSmemStride;
+            const uint32_t c = idx % kSmemStride;
+            const uint32_t k_row = df_k_row + r;
+            const uint32_t n0 = (col_offset + c) * 16;
             const uint8_t *src = raw_ptr + (size_t)k_row * kDfN + n0;
             const uint4 raw = *reinterpret_cast<const uint4 *>(src);
             smem_ptr[idx] = make_int4((int)raw.x, (int)raw.y,
-                                      (int)raw.z, (int)raw.w);
-          } else {
+                                        (int)raw.z, (int)raw.w);
+          }
+        } else if (!has_inline) {
+          // Pure DF2 SWAR fast path (zero-escape experts).
+          for (uint32_t idx = thread_id; idx < kNumInt4s;
+               idx += kNumLoadThreads) {
+            const uint32_t r = idx / kSmemStride;
+            const uint32_t c = idx % kSmemStride;
+            const uint32_t k_row = df_k_row + r;
+            const uint32_t n0 = (col_offset + c) * 16;
             const uint4 b16 = __ldg(
-                reinterpret_cast<const uint4 *>(base_u8 + n0));
-            // DF4 bitplane-SWAR: code bytes 0..3 low/high nibbles cover
-            // channels 0..3 / 4..7; bytes 4..7 cover 8..11 / 12..15.
-            const uint2 c8 = __ldg(
-                reinterpret_cast<const uint2 *>(
-                    codes + (size_t)k_row * (kDfN >> 1)
-                    + (n0 >> 1)));
-            const uint32_t d0 = c8.x & 0x0F0F0F0Fu;
-            const uint32_t d1 = (c8.x >> 4) & 0x0F0F0F0Fu;
-            const uint32_t d2 = c8.y & 0x0F0F0F0Fu;
-            const uint32_t d3 = (c8.y >> 4) & 0x0F0F0F0Fu;
+                  reinterpret_cast<const uint4 *>(base_u8 + n0));
+            const uint32_t c4 = *reinterpret_cast<
+                  const uint32_t *>(codes
+                  + (size_t)k_row * (kDfN >> 2) + (n0 >> 2));
+            const uint32_t d0 = c4 & 0x03030303u;
+            const uint32_t d1 = (c4 >> 2) & 0x03030303u;
+            const uint32_t d2 = (c4 >> 4) & 0x03030303u;
+            const uint32_t d3 = (c4 >> 6) & 0x03030303u;
             smem_ptr[idx] = make_int4((int)__vadd4(b16.x, d0),
-                                      (int)__vadd4(b16.y, d1),
-                                      (int)__vadd4(b16.z, d2),
-                                      (int)__vadd4(b16.w, d3));
+                                        (int)__vadd4(b16.y, d1),
+                                        (int)__vadd4(b16.z, d2),
+                                        (int)__vadd4(b16.w, d3));
+          }
+        } else {
+          // DF2 + inline column-escape patching (bit1 set).
+          const uint8_t *col_idx = df_slot_ptr + kDfColIdxOffset;
+          const uint8_t *inline_vals =
+              df_slot_ptr + kDfInlineOffset;
+          for (uint32_t idx = thread_id; idx < kNumInt4s;
+               idx += kNumLoadThreads) {
+            const uint32_t r = idx / kSmemStride;
+            const uint32_t c = idx % kSmemStride;
+            const uint32_t k_row = df_k_row + r;
+            const uint32_t n0 = (col_offset + c) * 16;
+            const uint4 b16 = __ldg(
+                  reinterpret_cast<const uint4 *>(base_u8 + n0));
+            const uint32_t c4 = *reinterpret_cast<
+                  const uint32_t *>(codes
+                  + (size_t)k_row * (kDfN >> 2) + (n0 >> 2));
+            const uint32_t d0 = c4 & 0x03030303u;
+            const uint32_t d1 = (c4 >> 2) & 0x03030303u;
+            const uint32_t d2 = (c4 >> 4) & 0x03030303u;
+            const uint32_t d3 = (c4 >> 6) & 0x03030303u;
+            int4 out = make_int4((int)__vadd4(b16.x, d0),
+                                   (int)__vadd4(b16.y, d1),
+                                   (int)__vadd4(b16.z, d2),
+                                   (int)__vadd4(b16.w, d3));
+            const uint16_t mask = *reinterpret_cast<
+                  const uint16_t *>(df_slot_ptr
+                  + kDfMaskOffset + ((n0 >> 4) << 1));
+            if (mask) {
+              uint16_t m = mask;
+              while (m) {
+                const uint32_t lane = __ffs(m) - 1;
+                const uint32_t col = n0 + lane;
+                const uint32_t ord = col_idx[col];
+                const uint8_t val = inline_vals[
+                      (size_t)ord * kDfC + k_row];
+                const uint32_t shift = (lane & 3u) << 3;
+                const uint32_t comp = lane >> 2;
+                if (comp == 0) {
+                  const uint32_t o = uint32_t(out.x);
+                  out.x = int((o & ~(0xFFu << shift))
+                                | ((uint32_t)val << shift));
+                } else if (comp == 1) {
+                  const uint32_t o = uint32_t(out.y);
+                  out.y = int((o & ~(0xFFu << shift))
+                                | ((uint32_t)val << shift));
+                } else if (comp == 2) {
+                  const uint32_t o = uint32_t(out.z);
+                  out.z = int((o & ~(0xFFu << shift))
+                                | ((uint32_t)val << shift));
+                } else {
+                  const uint32_t o = uint32_t(out.w);
+                  out.w = int((o & ~(0xFFu << shift))
+                                | ((uint32_t)val << shift));
+                }
+              m &= m - 1;
+              }
+            }
+            smem_ptr[idx] = out;
           }
         }
       }
