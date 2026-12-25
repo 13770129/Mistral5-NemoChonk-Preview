@@ -18,6 +18,12 @@ import torch
 from vllm.logger import init_logger
 
 from .humming_cpu_moe import _load_or_build_lib
+from .humming_df_scale import (
+    can_use_df_scale,
+    is_df_scale_enabled,
+    pack_df2_w13_scale,
+    pack_df4_w2_scale,
+)
 
 logger = init_logger(__name__)
 
@@ -145,7 +151,14 @@ class HummingRemoteVault:
 
         # Per-expert footprint for budget planning.
         w13, w2, s13, s2 = layers_data[0]
-        self.bytes_per_expert = sum(int(t[0].nbytes) for t in layers_data[0])
+        self._df_scale = (
+            is_df_scale_enabled()
+            and can_use_df_scale(s13, s2))
+        self.bytes_per_expert = (
+            int(w13[0].nbytes) + int(w2[0].nbytes)
+            + 32768 + 65536
+        ) if self._df_scale else sum(
+            int(t[0].nbytes) for t in layers_data[0])
 
         # Collect experts not resident on GPU0 (gpu0_slot_of_cpu < 0).
         flat_slots = gpu0_slot_of_cpu.reshape(-1).cpu()
@@ -226,12 +239,20 @@ class HummingRemoteVault:
         self.pool_w2 = torch.empty(
             (self.n_slots, *w2.shape[1:]), dtype=w2.dtype,
             device=self.vault_device)
-        self.pool_s13 = torch.empty(
-            (self.n_slots, *s13.shape[1:]), dtype=s13.dtype,
-            device=self.vault_device)
-        self.pool_s2 = torch.empty(
-            (self.n_slots, *s2.shape[1:]), dtype=s2.dtype,
-            device=self.vault_device)
+        if self._df_scale:
+            self.pool_s13 = torch.empty(
+                (self.n_slots, 32768), dtype=torch.uint8,
+                device=self.vault_device)
+            self.pool_s2 = torch.empty(
+                (self.n_slots, 65536), dtype=torch.uint8,
+                device=self.vault_device)
+        else:
+            self.pool_s13 = torch.empty(
+                (self.n_slots, *s13.shape[1:]), dtype=s13.dtype,
+                device=self.vault_device)
+            self.pool_s2 = torch.empty(
+                (self.n_slots, *s2.shape[1:]), dtype=s2.dtype,
+                device=self.vault_device)
         self.vault_slot_of_dev1 = vault_slot_of_cpu.to(self.vault_device)
 
         # Copy assigned expert weights into the vault pools: gather in
@@ -255,14 +276,25 @@ class HummingRemoteVault:
                     self.pool_w2.index_copy_(
                         0, c_slots,
                         w2[c_sel_src].cpu().to(self.vault_device))
-                    self.pool_s13.view(torch.uint8).index_copy_(
-                        0, c_slots,
-                        s13.view(torch.uint8)[c_sel_src].cpu().to(
-                            self.vault_device))
-                    self.pool_s2.view(torch.uint8).index_copy_(
-                        0, c_slots,
-                        s2.view(torch.uint8)[c_sel_src].cpu().to(
-                            self.vault_device))
+                    if self._df_scale:
+                        self.pool_s13.index_copy_(
+                            0, c_slots,
+                            pack_df2_w13_scale(
+                                s13[c_sel_src].cpu()).to(self.vault_device))
+                        self.pool_s2.index_copy_(
+                            0, c_slots,
+                            pack_df4_w2_scale(
+                                s2[c_sel_src].cpu(),
+                                ptr_device=self.vault_device).to(self.vault_device))
+                    else:
+                        self.pool_s13.view(torch.uint8).index_copy_(
+                            0, c_slots,
+                            s13.view(torch.uint8)[c_sel_src].cpu().to(
+                                self.vault_device))
+                        self.pool_s2.view(torch.uint8).index_copy_(
+                            0, c_slots,
+                            s2.view(torch.uint8)[c_sel_src].cpu().to(
+                                self.vault_device))
 
         # Free temporary copy buffers used to populate the vault pools before
         # capturing the per-M graphs below.

@@ -612,3 +612,68 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
         maybe_attach_mtp_route_counter(self)
         maybe_compact_mtp_hot_experts(self)
+
+        from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+            HummingIndexedExperts,
+        )
+        from vllm.models.mistral.mistral_large5.nvidia.humming_df_scale import (
+            enable_humming_df_scale,
+            is_df_scale_enabled,
+            pack_df2_w13_scale,
+            pack_df4_w2_scale,
+        )
+        if is_df_scale_enabled():
+            enable_humming_df_scale()
+            layers_container = getattr(self, "layers", None)
+            if layers_container is None:
+                layers_container = getattr(
+                    getattr(self, "model", None), "layers", None)
+            if layers_container is not None:
+                layers = (layers_container.values()
+                          if hasattr(layers_container, "values")
+                          else layers_container)
+                n_packed = 0
+                for layer in layers:
+                    mlp = getattr(layer, "mlp", None)
+                    routed = getattr(
+                        getattr(mlp, "experts", None),
+                        "routed_experts", None)
+                    if routed is None:
+                        continue
+                    qm = getattr(routed, 'quant_method', None)
+                    fe = None
+                    if qm is not None:
+                        mk = getattr(qm, 'moe_kernel', None)
+                        fe = (getattr(mk, 'fused_experts', None)
+                              if mk is not None else None)
+                    if not isinstance(fe, HummingIndexedExperts):
+                        continue
+                    s13 = getattr(routed, "w13_weight_scale", None)
+                    s2 = getattr(routed, "w2_weight_scale", None)
+                    packed = False
+                    if (isinstance(s13, torch.Tensor) and s13.ndim == 3
+                            and tuple(s13.shape[1:]) == (24, 4096)):
+                        routed.w13_weight_scale = torch.nn.Parameter(
+                            pack_df2_w13_scale(
+                                s13.detach().view(torch.uint8)),
+                            requires_grad=False)
+                        packed = True
+                    if (isinstance(s2, torch.Tensor) and s2.ndim == 3
+                            and tuple(s2.shape[1:]) == (128, 768)):
+                        routed.w2_weight_scale = torch.nn.Parameter(
+                            pack_df4_w2_scale(
+                                s2.detach().view(torch.uint8),
+                                ptr_device=s2.device),
+                            requires_grad=False)
+                        packed = True
+                    if not packed:
+                        continue
+                    if qm is not None:
+                        new_qc = qm.get_fused_moe_quant_config(routed)
+                        qm.moe_quant_config = new_qc
+                        fe.quant_config = new_qc
+                    n_packed += 1
+                if n_packed:
+                    logger.info(
+                        "MTP DF-scale packing applied to %d layers",
+                        n_packed)

@@ -12,6 +12,12 @@ import torch
 
 import vllm.utils.humming as _hm
 from vllm.logger import init_logger
+from vllm.models.mistral.mistral_large5.nvidia.humming_df_scale import (
+    can_use_df_scale,
+    is_df_scale_enabled,
+    pack_df2_w13_scale,
+    pack_df4_w2_scale,
+)
 from vllm.models.mistral.mistral_large5.nvidia.humming_expert_cache_kernels import (
     _classify_and_evict_kernel,
     _fetch_experts_kernel,
@@ -64,6 +70,30 @@ class HummingExpertCache:
 
         w13_0, w2_0, s13_0, s2_0 = layers_data[0]
         self.num_experts = int(w13_0.shape[0])
+        self._df_scale = (
+            is_df_scale_enabled()
+            and can_use_df_scale(s13_0, s2_0))
+        if self._df_scale:
+            # DF-packed scale slots: w1 (24,4096) -> 32768 B, w2
+            # (128,768) -> 65536 B. Raw scales remain untouched for CPU MoE.
+            self.df_s13_slot_bytes = 32768
+            self.df_s2_slot_bytes = 65536
+            self._df_host_s13_u8 = []
+            self._df_host_s2_u8 = []
+            for _w13, _w2, _s13, _s2 in layers_data:
+                self._df_host_s13_u8.append(
+                    pack_df2_w13_scale(_s13.cpu()).contiguous().pin_memory())
+                self._df_host_s2_u8.append(
+                    pack_df4_w2_scale(
+                        _s2.cpu(), ptr_device=device).contiguous().pin_memory())
+        if self._df_scale:
+            s13_tpl = torch.empty((self.df_s13_slot_bytes,),
+                                  dtype=torch.uint8, device=device)
+            s2_tpl = torch.empty((self.df_s2_slot_bytes,),
+                                 dtype=torch.uint8, device=device)
+        else:
+            s13_tpl = s13_0[0]
+            s2_tpl = s2_0[0]
         hp = os.getenv('VLLM_HUMMING_HOT_PROFILE', '').strip()
         self._hot_order = (
             _load_hot_profile(hp, self.num_layers, self.num_experts)
@@ -71,7 +101,7 @@ class HummingExpertCache:
 
         if elastic_max_slots > n_slots:
             self._vmm_pool = HummingVmmPool(
-                [w13_0[0], w2_0[0], s13_0[0], s2_0[0]],
+                [w13_0[0], w2_0[0], s13_tpl, s2_tpl],
                 base_slots=n_slots,
                 max_slots=elastic_max_slots,
                 device=device,
@@ -89,8 +119,12 @@ class HummingExpertCache:
             self.active_slots = int(n_slots)
             self.pool_w13 = torch.empty((self.n_slots, *w13_0.shape[1:]), dtype=w13_0.dtype, device=device)
             self.pool_w2 = torch.empty((self.n_slots, *w2_0.shape[1:]), dtype=w2_0.dtype, device=device)
-            self.pool_s13 = torch.empty((self.n_slots, *s13_0.shape[1:]), dtype=s13_0.dtype, device=device)
-            self.pool_s2 = torch.empty((self.n_slots, *s2_0.shape[1:]), dtype=s2_0.dtype, device=device)
+            self.pool_s13 = torch.empty(
+                (self.n_slots, *s13_tpl.shape), dtype=s13_tpl.dtype,
+                device=device)
+            self.pool_s2 = torch.empty(
+                (self.n_slots, *s2_tpl.shape), dtype=s2_tpl.dtype,
+                device=device)
 
         self.active_n_slots_dev = torch.tensor(
             [self.active_slots], dtype=torch.int32, device=device
@@ -103,13 +137,29 @@ class HummingExpertCache:
 
         self.host_w13_i32 = [t[0].contiguous().view(torch.int32).reshape(-1) for t in layers_data]
         self.host_w2_i32 = [t[1].contiguous().view(torch.int32).reshape(-1) for t in layers_data]
-        self.host_s13_u8 = [t[2].contiguous().view(torch.uint8).reshape(-1) for t in layers_data]
-        self.host_s2_u8 = [t[3].contiguous().view(torch.uint8).reshape(-1) for t in layers_data]
+        if self._df_scale:
+            self.host_s13_u8 = [
+                b.view(torch.uint8).reshape(-1)
+                for b in self._df_host_s13_u8]
+            self.host_s2_u8 = [
+                b.view(torch.uint8).reshape(-1)
+                for b in self._df_host_s2_u8]
+        else:
+            self.host_s13_u8 = [
+                t[2].contiguous().view(torch.uint8).reshape(-1)
+                for t in layers_data]
+            self.host_s2_u8 = [
+                t[3].contiguous().view(torch.uint8).reshape(-1)
+                for t in layers_data]
 
         self.w13_elems_i32 = w13_0[0].nbytes // 4
         self.w2_elems_i32 = w2_0[0].nbytes // 4
-        self.s13_elems_u8 = s13_0[0].nbytes
-        self.s2_elems_u8 = s2_0[0].nbytes
+        self.s13_elems_u8 = (
+            self.df_s13_slot_bytes if self._df_scale
+            else s13_0[0].nbytes)
+        self.s2_elems_u8 = (
+            self.df_s2_slot_bytes if self._df_scale
+            else s2_0[0].nbytes)
 
         slot_of_cpu = torch.full((self.num_layers * self.num_experts,), -1, dtype=torch.int32)
         owner_cpu = torch.full((self.n_slots,), -1, dtype=torch.int32)
@@ -125,8 +175,16 @@ class HummingExpertCache:
             w13, w2, s13, s2 = layers_data[l_idx]
             self.pool_w13[slot].copy_(w13[e_idx], non_blocking=True)
             self.pool_w2[slot].copy_(w2[e_idx], non_blocking=True)
-            self.pool_s13[slot].copy_(s13[e_idx], non_blocking=True)
-            self.pool_s2[slot].copy_(s2[e_idx], non_blocking=True)
+            if self._df_scale:
+                self.pool_s13[slot].copy_(
+                    self._df_host_s13_u8[l_idx][e_idx],
+                    non_blocking=True)
+                self.pool_s2[slot].copy_(
+                    self._df_host_s2_u8[l_idx][e_idx],
+                    non_blocking=True)
+            else:
+                self.pool_s13[slot].copy_(s13[e_idx], non_blocking=True)
+                self.pool_s2[slot].copy_(s2[e_idx], non_blocking=True)
             key = l_idx * self.num_experts + e_idx
             slot_of_cpu[key] = slot
             owner_cpu[slot] = key
@@ -706,12 +764,23 @@ class HummingExpertCache:
                             0, slots, w13[sel])
                         self.pool_w2.index_copy_(
                             0, slots, w2[sel])
-                        pool_s13_u8.index_copy_(
-                            0, slots,
-                            s13.view(torch.uint8)[sel])
-                        pool_s2_u8.index_copy_(
-                            0, slots,
-                            s2.view(torch.uint8)[sel])
+                        if self._df_scale:
+                            sel_cpu = sel.cpu()
+                            pool_s13_u8.index_copy_(
+                                0, slots,
+                                self._df_host_s13_u8[l][sel_cpu].to(
+                                    self.device, non_blocking=True))
+                            pool_s2_u8.index_copy_(
+                                0, slots,
+                                self._df_host_s2_u8[l][sel_cpu].to(
+                                    self.device, non_blocking=True))
+                        else:
+                            pool_s13_u8.index_copy_(
+                                0, slots,
+                                s13.view(torch.uint8)[sel])
+                            pool_s2_u8.index_copy_(
+                                0, slots,
+                                s2.view(torch.uint8)[sel])
                 self.slot_of.copy_(
                     torch.as_tensor(slot_list, dtype=torch.int32))
                 self.owner.copy_(
@@ -789,7 +858,15 @@ def maybe_init_humming_expert_cache(
         for _, m, _ in matched
     ]
     num_experts = int(layers_data[0][0].shape[0])
-    bytes_per_expert = sum(int(t[0].nbytes) for t in layers_data[0])
+    if is_df_scale_enabled() and can_use_df_scale(
+            layers_data[0][2], layers_data[0][3]):
+        bytes_per_expert = (
+            int(layers_data[0][0][0].nbytes)
+            + int(layers_data[0][1][0].nbytes)
+            + 32768 + 65536
+        )
+    else:
+        bytes_per_expert = sum(int(t[0].nbytes) for t in layers_data[0])
     max_slots = len(matched) * num_experts
     kv_reserve_gib = float(os.getenv("VLLM_HUMMING_KV_RESERVE_GIB", "0"))
     if kv_reserve_gib > 0:
