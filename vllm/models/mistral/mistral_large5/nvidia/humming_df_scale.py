@@ -40,8 +40,10 @@ def can_use_df_scale(s13, s2) -> bool:
     """True when both scale tensors match DF-packable shapes."""
     return (
         isinstance(s13, torch.Tensor)
+        and s13.ndim == 3
         and tuple(s13.shape[-2:]) == (_W1_C, _W1_N)
         and isinstance(s2, torch.Tensor)
+        and s2.ndim == 3
         and tuple(s2.shape[-2:]) == (_W2_C, _W2_N)
     )
 
@@ -191,6 +193,8 @@ def pack_df2_w13_scale(scale: torch.Tensor,
                                device=scale.device)
     else:
         out_slot[:, :_HEADER_BYTES].zero_()
+    if e == 0:
+        return out_slot
     base = scale_u8.min(dim=1).values  # (E, N)
     delta = scale_u8 - base[:, None, :]  # (E, C, N)
     if e > 0 and int(delta.max()) > 3:
@@ -232,6 +236,8 @@ def pack_df4_w2_scale(scale: torch.Tensor,
                                device=scale.device)
     else:
         out_slot[:, :_HEADER_BYTES].zero_()
+    if e == 0:
+        return out_slot
     span = (scale_u8.max(dim=1).values
             - scale_u8.min(dim=1).values)  # (E, N)
     esc_experts = (
