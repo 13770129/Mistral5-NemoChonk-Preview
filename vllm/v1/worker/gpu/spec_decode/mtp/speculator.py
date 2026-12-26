@@ -23,28 +23,28 @@ def _mark_onehot_draft_rows_kernel(
     onehot_ptr,
     onehot_stride,
     idx_mapping_ptr,
-    use_suffix_ptr,
+    suffix_valid_k_ptr,
     bridged_ptr,
     n_mtp,
     NUM_STEPS: tl.constexpr,
 ):
     """Mark deterministic delta-q rows on the draft logits cache.
 
-    A row is delta for all steps when the suffix proposer owns it, for steps
-    >= 2 when the bridge overwrote the tail, and for steps >= n_mtp when the
-    MTP tail holds a fixed token.
+    A row is delta for k < suffix_valid_k when the suffix proposer owns those
+    slots, for steps >= 2 when the bridge overwrote the tail, and for steps
+    >= n_mtp when the MTP tail holds a fixed token.
     """
     req_idx = tl.program_id(0)
     req_state = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
-    is_suffix = False
-    if use_suffix_ptr is not None:
-        is_suffix = tl.load(use_suffix_ptr + req_idx) != 0
+    suffix_valid_k = 0
+    if suffix_valid_k_ptr is not None:
+        suffix_valid_k = tl.load(suffix_valid_k_ptr + req_idx)
     is_bridged = False
     if bridged_ptr is not None:
         is_bridged = tl.load(bridged_ptr + req_idx) != 0
     row = req_state * onehot_stride
     for k in tl.static_range(NUM_STEPS):
-        flag = is_suffix | (k >= n_mtp)
+        flag = (k < suffix_valid_k) | (k >= n_mtp)
         if k >= 2:
             flag = flag | is_bridged
         tl.store(onehot_ptr + row + k, flag.to(tl.int32))
@@ -387,14 +387,25 @@ class MTPSpeculator(TargetDependentARSpeculator):
             # remains 100% strictly lossless.
             draft_tokens[:num_reqs, n_mtp:n] = 0
         use_suffix = None
+        suffix_valid_k = None
         bridged = None
         if suffix is not None and not dummy_run and not is_profile and n > 0:
             use_suffix = (
                 suffix.match_lens[:num_reqs]
                 >= self.suffix_match_threshold
             )
+            suffix_valid_k = torch.where(
+                use_suffix, suffix.num_valid[:num_reqs], 0
+            ).to(torch.int32)
+            # Per-slot merge: only suffix-owned slots k < suffix.num_valid carry
+            # real suffix tokens; later slots are last_tok padding that must
+            # never overwrite valid MTP d1/d2 predictions.
+            valid_slots = use_suffix.unsqueeze(1) & (
+                torch.arange(n, device=draft_tokens.device)[None, :]
+                < suffix.num_valid[:num_reqs].unsqueeze(1)
+            )
             draft_tokens[:num_reqs, :n] = torch.where(
-                use_suffix.unsqueeze(1),
+                valid_slots,
                 suffix.drafts[:num_reqs, :n].clamp(min=0),
                 draft_tokens[:num_reqs, :n],
             )
@@ -410,10 +421,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
                 suffix_conf = suffix.draft_token_confidence_probs[
                     :num_reqs, :n
                 ].to(conf.dtype)
-                conf.copy_(torch.where(use_suffix.unsqueeze(1), suffix_conf, conf))
+                conf.copy_(torch.where(valid_slots, suffix_conf, conf))
                 if n_mtp < n:
                     self.draft_token_confidence_probs[:num_reqs, n_mtp:n].mul_(
-                        use_suffix.unsqueeze(1).to(
+                        valid_slots[:, n_mtp:n].to(
                             self.draft_token_confidence_probs.dtype
                         )
                     )
@@ -449,13 +460,11 @@ class MTPSpeculator(TargetDependentARSpeculator):
             and not is_profile
             and num_reqs > 0
         ):
-            if use_suffix is not None:
-                use_suffix = use_suffix.to(torch.int32)
             _mark_onehot_draft_rows_kernel[(num_reqs,)](
                 self.draft_logits.onehot,
                 self.draft_logits.onehot.stride(0),
                 input_batch.idx_mapping[:num_reqs],
-                use_suffix,
+                suffix_valid_k,
                 bridged,
                 n_mtp,
                 NUM_STEPS=self.num_speculative_steps,

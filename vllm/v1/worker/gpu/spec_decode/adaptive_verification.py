@@ -215,6 +215,33 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
+def _bounded_verify_curve(curve):
+    """Guard cold-start verify curves against inflated replay costs.
+
+    Warmup replays run before hot-expert residency and can price large
+    verify widths 1.5-2x above steady state, which makes
+    argmax(E[accept]/cost) over-trim M=4 -> M=3 on unseen prompts.
+    Monotonize and cap every width at a bounded multiple of the cheapest
+    width so decisions reflect warm-resident costs.
+    """
+    if not curve:
+        return curve
+    base = min((c for _, c in curve), default=0.0)
+    if base <= 0.0:
+        return curve
+    limit = base * float(
+        os.environ.get("VLLM_ADAPTIVE_VERIFY_MAX_RATIO", "3.0")
+    )
+    bounded = []
+    prev = 0.0
+    for width, cost in sorted(curve):
+        cost = max(cost, prev)
+        cost = min(cost, limit)
+        bounded.append((width, cost))
+        prev = cost
+    return bounded
+
+
 class AdmittedDraftCounts:
     """Per-request admitted draft counts, in flight to the host."""
 
@@ -389,7 +416,9 @@ class AdaptiveVerificationManager:
         verify_curve = median_curve(
             (s.num_target_tokens, s.forward_ms) for s in samples
         )
-        self.set_cost_curves(draft_curve, verify_curve)
+        self.set_cost_curves(
+            draft_curve, _bounded_verify_curve(verify_curve)
+        )
 
     def set_cost_curves(
         self,
@@ -534,11 +563,20 @@ class AdaptiveVerificationManager:
         ):
             self._ema_switch_ms = min(self._ema_switch_ms, 4.0)
             costs = list(costs)
+            table_costs = list(costs)
             for k in range(len(costs)):
+                table_cost = table_costs[k]
                 if k in self._ema_cost:
-                    costs[k] = self._ema_cost[k]
+                    # Blend learned EMA cost with the profile table so a
+                    # single cold step cannot poison the switcher.
+                    costs[k] = (
+                        0.75 * self._ema_cost[k] + 0.25 * table_cost
+                    )
                 if self._ema_last_width >= 0 and k != self._ema_last_width:
                     costs[k] += self._switch_penalty * self._ema_switch_ms
+                # Keep learned costs inside a plausible band around the table.
+                costs[k] = max(costs[k], 0.5 * table_cost)
+                costs[k] = min(costs[k], 2.0 * table_cost)
         if (
             self._num_budget_steps == self._warmup_steps
             and self._warmup_steps > 0

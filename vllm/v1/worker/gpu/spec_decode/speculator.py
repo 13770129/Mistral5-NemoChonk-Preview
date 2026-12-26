@@ -255,6 +255,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.temperature = torch.zeros(
             self.max_num_reqs, dtype=torch.float32, device=device
         )
+        self._eff_temperature = torch.empty_like(self.temperature)
         self.min_p = torch.zeros(
             self.max_num_reqs, dtype=torch.float32, device=device
         )
@@ -714,16 +715,34 @@ class DraftModelSpeculator(BaseSpeculator):
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
         return sampled
 
+    @staticmethod
+    def _effective_draft_temperature(
+        temperature: float | None, rheo_alpha: float | None
+    ) -> float | None:
+        # RHEO (alpha < 1.0) sharpens the draft distribution; the acceptance
+        # estimator must see the effective temperature, not the raw one, or
+        # its confidence calibration drifts for T=1.0 drafts.
+        if temperature is None or rheo_alpha is None or rheo_alpha >= 1.0:
+            return temperature
+        return temperature * rheo_alpha
+
     def _maybe_predict_acceptance(
         self, logits: torch.Tensor, idx_mapping: torch.Tensor, draft_step: torch.Tensor
     ) -> None:
         if self.acceptance_estimator is not None:
+            alpha = getattr(self, "draft_rheo_alpha", 1.0)
+            if alpha is not None and alpha < 1.0:
+                eff_temp = torch.mul(
+                    self.temperature, alpha, out=self._eff_temperature
+                )
+            else:
+                eff_temp = self.temperature
             self.acceptance_estimator.predict(
                 logits,
                 idx_mapping,
                 draft_step,
                 self.draft_token_confidence_probs,
-                self.temperature,
+                eff_temp,
             )
 
     def observe_verification(
