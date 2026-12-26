@@ -20,6 +20,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     _bounded_verify_curve,
 )
+from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
@@ -76,8 +77,23 @@ class _ConcreteSpeculator(TargetDependentARSpeculator):
         return None
 
 
+class _ConcreteDraftSpeculator(DraftModelSpeculator):
+
+    def capture(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def init_cudagraph_manager(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def propose(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def load_draft_model(self, *args, **kwargs):
+        raise NotImplementedError
+
+
 def test_mtp_per_slot_suffix_merge():
-    # Mirrors the production per-slot merge in mtp/speculator.py:
+    # Calls the production merge in mtp/speculator.py directly.
     # valid_slots = use_suffix & (k < num_valid). Sub-threshold matches
     # (use_suffix=False) must never overwrite MTP drafts, even when
     # num_valid > 0.
@@ -90,29 +106,68 @@ def test_mtp_per_slot_suffix_merge():
         drafts=torch.tensor([[9, 9, 9, 9], [8, 8, 8, 8]]),
     )
     use_suffix = suffix.match_lens[:num_reqs] >= threshold
-    valid_slots = use_suffix.unsqueeze(1) & (
-        torch.arange(n)[None, :]
-        < suffix.num_valid[:num_reqs].unsqueeze(1)
-    )
-    merged = torch.where(
-        valid_slots,
-        suffix.drafts[:num_reqs, :n].clamp(min=0),
-        draft[:num_reqs, :n],
+    merged, valid_slots = MTPSpeculator._merge_suffix_drafts(
+        draft, suffix, num_reqs, n, use_suffix
     )
     # req0 (suffix active, num_valid=1): only slot 0 overwritten.
     assert merged[0].tolist() == [9, 7, 7, 7]
     # req1 (sub-threshold even though num_valid=3): nothing overwritten.
     assert merged[1].tolist() == [7, 7, 7, 7]
+    # The confidence mask returned by production matches the spec.
+    expected_mask = use_suffix.unsqueeze(1) & (
+        torch.arange(n)[None, :]
+        < suffix.num_valid[:num_reqs].unsqueeze(1)
+    )
+    assert torch.equal(valid_slots, expected_mask)
 
 
 def test_effective_draft_temperature_buffer_reuse():
-    # The hot path must reuse the preallocated buffer (CUDA-graph safe,
-    # zero per-step allocations).
-    temp = torch.ones(4)
-    buf = torch.empty_like(temp)
-    out = torch.mul(temp, 0.8, out=buf)
-    assert out is buf
-    assert torch.equal(buf, torch.full((4,), 0.8))
+    # Exercises the production RHEO gate in _maybe_predict_acceptance:
+    # scaling only when 0 < alpha < 1, use_exact_ze is set, and no
+    # watermarker is present; the preallocated _eff_temperature buffer is
+    # reused and passed down.
+    dtype = torch.float32
+    computed = []
+
+    class _FakeEstimator:
+
+        def predict(self, logits, idx_mapping, draft_step, probs, eff_temp):
+            computed.append(eff_temp)
+
+    spec = object.__new__(_ConcreteDraftSpeculator)
+    spec.acceptance_estimator = _FakeEstimator()
+    spec.draft_token_confidence_probs = torch.zeros(2, 4)
+    spec._eff_temperature = torch.empty((), dtype=dtype)
+    spec.temperature = torch.ones((), dtype=dtype)
+    spec.draft_rheo_alpha = 0.8
+    spec.use_exact_ze = True
+    spec.draft_watermarker = None
+
+    logits = torch.zeros(2, 100, dtype=dtype)
+    idx_mapping = torch.zeros(2, dtype=torch.long)
+    draft_step = torch.zeros(2, dtype=torch.long)
+
+    spec._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+    eff = computed[-1]
+    assert eff is spec._eff_temperature
+    assert eff.item() == pytest.approx(0.8)
+
+    # use_exact_ze=False disables scaling.
+    spec.use_exact_ze = False
+    spec._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+    assert computed[-1] is spec.temperature
+
+    # Watermarker present disables scaling.
+    spec.use_exact_ze = True
+    spec.draft_watermarker = object()
+    spec._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+    assert computed[-1] is spec.temperature
+
+    # Alpha >= 1 disables scaling.
+    spec.draft_watermarker = None
+    spec.draft_rheo_alpha = 1.0
+    spec._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+    assert computed[-1] is spec.temperature
 
 
 def test_speculator_hidden_states_fixed_buffer():
@@ -151,14 +206,6 @@ def test_bounded_verify_curve():
     zero = _bounded_verify_curve([(1, 0.0), (2, 5.0)])
     assert zero == [(1, 0.0), (2, 5.0)]
     assert _bounded_verify_curve([]) == []
-
-
-def test_effective_draft_temperature():
-    eff = DraftModelSpeculator._effective_draft_temperature
-    assert eff(1.0, None) == 1.0
-    assert eff(None, 0.8) is None
-    assert eff(1.0, 1.0) == 1.0
-    assert eff(1.0, 0.8) == pytest.approx(0.8)
 
 
 def test_speculator_hidden_states_rows_covers_max_num_reqs():

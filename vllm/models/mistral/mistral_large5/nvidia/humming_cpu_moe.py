@@ -176,6 +176,25 @@ def _load_or_build_lib() -> ctypes.CDLL:
     ]
     lib.cuda_moe_launch_dispatch.restype = None
 
+    lib.cuda_moe_launch_dispatch_fused.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_void_p,
+]
+    lib.cuda_moe_launch_dispatch_fused.restype = None
+
     lib.cuda_moe_launch_join.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
@@ -199,6 +218,7 @@ class HummingCpuMoe:
         k1: int,
         device: torch.device,
         num_threads: int = 12,
+        num_experts: int = 0,
     ) -> None:
         self.lib = _load_or_build_lib()
         self.device = device
@@ -236,6 +256,12 @@ class HummingCpuMoe:
         self.dev_seq = torch.zeros((2,), dtype=torch.int32, device=device)
         self.tok_hit_counts = torch.zeros((self.MAX_M,), dtype=torch.int32, device=device)
         self.hit_topk_buf = torch.empty((self.MAX_M * 16,), dtype=torch.int32, device=device)
+        self._last_fused = None
+        self._fused_bufs = (
+            self._alloc_fused_buffers(num_experts)
+            if 0 < num_experts <= 1024
+            else None
+        )
         logger.info(
             "HummingCpuMoe active: %d layers (N1=%d, K1=%d), %d pinned AVX2 threads, 0 GiB extra RAM",
             len(layers_data), self.n1, self.k1, self.num_threads,
@@ -276,14 +302,27 @@ class HummingCpuMoe:
         vmb_dev0: int | None = None,
         ghost_step: torch.Tensor | None = None,
         route_counts: torch.Tensor | None = None,
+        moe_block_size: int = 0,
+        w2_block_size: int = 0,
     ) -> torch.Tensor:
         M, topk = int(topk_ids.size(0)), int(topk_ids.size(1))
         x = hidden_states if (hidden_states.is_contiguous() and hidden_states.dtype == torch.bfloat16) else hidden_states.to(torch.bfloat16).contiguous()
         tids = topk_ids if (topk_ids.is_contiguous() and topk_ids.dtype == torch.int32) else topk_ids.to(torch.int32).contiguous()
         tw = topk_weights if (topk_weights.is_contiguous() and topk_weights.dtype == torch.float32) else topk_weights.to(torch.float32).contiguous()
         hit_ids = self.hit_topk_buf[: M * topk].view(M, topk)
+        self._last_fused = None
+        fused = None
+        if moe_block_size > 0 and num_experts <= 1024:
+            fused = self._get_fused_bufs(
+                num_experts, M, topk, moe_block_size, w2_block_size
+            )
         stream = torch.cuda.current_stream(self.device).cuda_stream
-        self.lib.cuda_moe_launch_dispatch(
+        launch = (
+            self.lib.cuda_moe_launch_dispatch_fused
+            if fused is not None
+            else self.lib.cuda_moe_launch_dispatch
+        )
+        launch(
             x.data_ptr(), tids.data_ptr(), tw.data_ptr(),
             hit_ids.data_ptr(), self.tok_hit_counts.data_ptr(),
             slot_of.data_ptr(), usage.data_ptr(), last_step.data_ptr(), step.data_ptr(),
@@ -303,9 +342,92 @@ class HummingCpuMoe:
             ctypes.c_void_p(ghost_step.data_ptr() if ghost_step is not None else 0),
             ctypes.c_void_p(route_counts.data_ptr() if route_counts is not None else 0),
             self.hit_bonus, self.max_bonus,
+            *(
+                (
+                    fused[0].data_ptr(), fused[1].data_ptr(),
+                    fused[2].data_ptr(), ctypes.c_int(moe_block_size),
+                    ctypes.c_int(w2_block_size),
+                    fused[3].data_ptr(), fused[4].data_ptr(),
+                    fused[5].data_ptr(),
+                )
+                if fused is not None
+                else ()
+            ),
             stream,
         )
         return hit_ids
+
+    def _alloc_fused_buffers(self, num_experts: int):
+        # Worst case: topk<=16, smallest supported block size is 8.
+        max_routes = self.MAX_M * 16
+        max_sorted = (
+            max_routes * 128
+            if max_routes < num_experts
+            else ((max_routes + num_experts * 127 + 127) // 128) * 128
+        )
+        max_blocks = (
+            max_routes
+            if max_routes < num_experts
+            else (max_routes + num_experts * 7 + 7) // 8
+        )
+        dev = self.device
+        return (
+            torch.empty((max_sorted,), dtype=torch.int32, device=dev),
+            torch.empty((max_blocks,), dtype=torch.int32, device=dev),
+            torch.empty((1,), dtype=torch.int32, device=dev),
+            torch.empty((max_sorted,), dtype=torch.int32, device=dev),
+            torch.empty((max_blocks,), dtype=torch.int32, device=dev),
+            torch.empty((1,), dtype=torch.int32, device=dev),
+        )
+
+    def _get_fused_bufs(
+        self, num_experts: int, M: int, topk: int,
+        moe_block_size: int, w2_block_size: int,
+    ):
+        bufs = self._fused_bufs
+        assert bufs is not None, "fused buffers not preallocated"
+        bs1 = moe_block_size if moe_block_size > 0 else 64
+        bs2 = w2_block_size if w2_block_size > 0 else 64
+        num_routes = M * topk
+        len1 = (
+            num_routes * bs1
+            if num_routes < num_experts
+            else ((num_routes + num_experts * (bs1 - 1) + bs1 - 1) // bs1)
+            * bs1
+        )
+        len2 = (
+            num_routes * bs2
+            if num_routes < num_experts
+            else ((num_routes + num_experts * (bs2 - 1) + bs2 - 1) // bs2)
+            * bs2
+        )
+        assert len1 <= bufs[0].numel(), (
+            f"fused sorted1 len {len1} > {bufs[0].numel()}"
+        )
+        assert (len1 + bs1 - 1) // bs1 <= bufs[1].numel(), (
+            "fused expert1 overflow"
+        )
+        assert len2 <= bufs[3].numel(), (
+            f"fused sorted2 len {len2} > {bufs[3].numel()}"
+        )
+        assert (len2 + bs2 - 1) // bs2 <= bufs[4].numel(), (
+            "fused expert2 overflow"
+        )
+        fused = (
+            bufs[0][:len1],
+            bufs[1][:(len1 + bs1 - 1) // bs1],
+            bufs[2],
+            bufs[3][:len2],
+            bufs[4][:(len2 + bs2 - 1) // bs2],
+            bufs[5],
+        )
+        self._last_fused = fused
+        return fused
+
+    def take_last_fused(self):
+        fused = self._last_fused
+        self._last_fused = None
+        return fused
 
     def join(
         self,

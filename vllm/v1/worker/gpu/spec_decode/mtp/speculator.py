@@ -51,6 +51,31 @@ def _mark_onehot_draft_rows_kernel(
 
 
 class MTPSpeculator(TargetDependentARSpeculator):
+
+    @staticmethod
+    def _merge_suffix_drafts(
+        draft_tokens,
+        suffix,
+        num_reqs: int,
+        n: int,
+        use_suffix,
+    ):
+        """Per-slot merge of suffix drafts into the MTP draft tokens.
+
+        Only suffix-owned slots k < suffix.num_valid carry real suffix
+        tokens; later slots are last_tok padding that must never overwrite
+        valid MTP d1/d2 predictions.
+        """
+        valid_slots = use_suffix.unsqueeze(1) & (
+            torch.arange(n, device=draft_tokens.device)[None, :]
+            < suffix.num_valid[:num_reqs].unsqueeze(1)
+        )
+        merged = torch.where(
+            valid_slots,
+            suffix.drafts[:num_reqs, :n].clamp(min=0),
+            draft_tokens[:num_reqs, :n],
+        )
+        return merged, valid_slots
     share_mtp_topk_indices: bool = False
 
     def __init__(self, vllm_config, device, req_states=None):
@@ -397,17 +422,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
             suffix_valid_k = torch.where(
                 use_suffix, suffix.num_valid[:num_reqs], 0
             ).to(torch.int32)
-            # Per-slot merge: only suffix-owned slots k < suffix.num_valid carry
-            # real suffix tokens; later slots are last_tok padding that must
-            # never overwrite valid MTP d1/d2 predictions.
-            valid_slots = use_suffix.unsqueeze(1) & (
-                torch.arange(n, device=draft_tokens.device)[None, :]
-                < suffix.num_valid[:num_reqs].unsqueeze(1)
-            )
-            draft_tokens[:num_reqs, :n] = torch.where(
-                valid_slots,
-                suffix.drafts[:num_reqs, :n].clamp(min=0),
-                draft_tokens[:num_reqs, :n],
+            draft_tokens[:num_reqs, :n], valid_slots = (
+                self._merge_suffix_drafts(
+                    draft_tokens, suffix, num_reqs, n, use_suffix
+                )
             )
             if (
                 getattr(self, "enable_adaptive_verification", False)

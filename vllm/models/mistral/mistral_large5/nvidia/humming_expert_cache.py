@@ -223,7 +223,10 @@ class HummingExpertCache:
             if k1 <= 768 and n1 <= 4096 and w13_0.dtype == torch.int32 and s13_0.element_size() == 1:
                 from vllm.models.mistral.mistral_large5.nvidia.humming_cpu_moe import HummingCpuMoe
                 n_threads = int(os.getenv('VLLM_HUMMING_CPU_THREADS', '12'))
-                self._cpu_moe = HummingCpuMoe(layers_data, n1=n1, k1=k1, device=device, num_threads=n_threads)
+                self._cpu_moe = HummingCpuMoe(
+                    layers_data, n1=n1, k1=k1, device=device,
+                    num_threads=n_threads, num_experts=self.num_experts,
+                )
 
         self._hit_bonus = int(os.getenv('VLLM_HUMMING_HIT_BONUS', '32'))
         self._max_bonus = int(os.getenv('VLLM_HUMMING_MAX_BONUS', '128'))
@@ -497,6 +500,12 @@ class HummingExpertCache:
             self._last_freq_dump = time.monotonic()
             self._dump_route_counts()
 
+    def take_fused_alignment(self):
+        cpu_moe = self._cpu_moe
+        if cpu_moe is None:
+            return None
+        return cpu_moe.take_last_fused()
+
     def remap_expert_ids(self, layer_idx: int, expert_ids: torch.Tensor) -> torch.Tensor:
         base = layer_idx * self.num_experts
         layer_slots = self.slot_of[base : base + self.num_experts]
@@ -518,6 +527,8 @@ class HummingExpertCache:
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        moe_block_size: int = 0,
+        w2_block_size: int = 0,
     ) -> torch.Tensor:
         self._sync_pending_prefetch()
         assert self._cpu_moe is not None
@@ -554,6 +565,8 @@ class HummingExpertCache:
             fetch_count=fetch_count,
             active_n_slots_dev=self.active_n_slots_dev,
             route_counts=self.route_counts,
+            moe_block_size=moe_block_size,
+            w2_block_size=w2_block_size,
             **vault_kwargs,
         )
         if self._async_promo_enabled and self._cpu_moe.max_promote > 0:

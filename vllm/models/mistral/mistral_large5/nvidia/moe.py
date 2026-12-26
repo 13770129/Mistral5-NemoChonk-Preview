@@ -572,8 +572,15 @@ class MistralLatentMoE(nn.Module):
             router_logits=router_logits,
             topk_indices_dtype=self.experts._quant_method.topk_indices_dtype,
         )
+        valid_shape_m = fe.estimate_local_valid_shape_m(topk_ids)
+        moe_block_size, w2_block_size = fe._moe_block_sizes(valid_shape_m)
         hit_topk_ids = cache.prepare_layer_hybrid(
-            fe._cache_layer_idx, routed_input, topk_ids, topk_weights
+            fe._cache_layer_idx,
+            routed_input,
+            topk_ids,
+            topk_weights,
+            moe_block_size=moe_block_size,
+            w2_block_size=w2_block_size,
         )
         fe._pre_dispatched_hit_topk_ids = hit_topk_ids
         return routed_input, router_logits

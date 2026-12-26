@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstddef>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -201,6 +202,76 @@ __device__ __forceinline__ void dispatch_vault_stage(
 // Classifies topk_ids against slot_of, masks misses to -1 in hit_topk_ids,
 // boosts Freq-LRU scores on hits, packs missed routes + BF16 activations into
 // pinned zero-copy CpuMoeMailbox, and rings system-coherent doorbell.
+constexpr int CPU_MOE_ALIGN_MAX_EXPERTS = 1024;
+
+// Fused moe_align_block_size (small-batch reference) + remap_expert_ids
+// epilogue. Runs on the hit-only routes inside hybrid_dispatch_kernel so
+// the hybrid decode path skips the separate alignment/remap launches.
+// Mirrors _moe_align_block_size_small_batch_expert: sorted_token_ids
+// padded with num_routes, per-expert block-rounded prefix, ascending-route
+// placement, expert_ids block-mapped through slot_of with -1 tail blocks.
+__device__ void fused_align_epilogue(
+    const int32_t* __restrict__ hit_topk_ids,
+    int32_t* __restrict__ sorted_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ num_tokens_padded_out,
+    const int32_t* __restrict__ slot_of,
+    int layer_idx, int num_experts, int num_routes,
+    int block_size, int max_pad) {
+  __shared__ int s_cnt[CPU_MOE_ALIGN_MAX_EXPERTS];
+  __shared__ int s_cum[CPU_MOE_ALIGN_MAX_EXPERTS];
+  __shared__ int s_len[CPU_MOE_ALIGN_MAX_EXPERTS];
+
+  for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+    s_cnt[e] = 0;
+  }
+  for (int j = threadIdx.x; j < max_pad; j += blockDim.x) {
+    sorted_ids[j] = num_routes;
+  }
+  const int max_blocks = (max_pad + block_size - 1) / block_size;
+  for (int j = threadIdx.x; j < max_blocks; j += blockDim.x) {
+    expert_ids[j] = -1;
+  }
+  __syncthreads();
+  for (int r = threadIdx.x; r < num_routes; r += blockDim.x) {
+    const int e = hit_topk_ids[r];
+    if (e >= 0 && e < num_experts) {
+      atomicAdd(&s_cnt[e], 1);
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int total = 0;
+    for (int e = 0; e < num_experts; ++e) {
+      const int rounded =
+          ((s_cnt[e] + block_size - 1) / block_size) * block_size;
+      s_cum[e] = total;
+      s_len[e] = rounded;
+      total += rounded;
+    }
+    *num_tokens_padded_out = total;
+    for (int e = 0; e < num_experts; ++e) s_cnt[e] = 0;
+    for (int r = 0; r < num_routes; ++r) {
+      const int e = hit_topk_ids[r];
+      if (e >= 0 && e < num_experts) {
+        sorted_ids[s_cum[e] + s_cnt[e]] = r;
+        ++s_cnt[e];
+      }
+    }
+    const int layer_base = layer_idx * num_experts;
+    for (int e = 0; e < num_experts; ++e) {
+      const int start = s_cum[e] / block_size;
+      const int blocks = s_len[e] / block_size;
+      const int mapped = slot_of[layer_base + e];
+      const int slot = mapped < 0 ? 0 : mapped;
+      for (int b = start; b < start + blocks; ++b) {
+        expert_ids[b] = slot;
+      }
+    }
+  }
+  __syncthreads();
+}
+
 __global__ void hybrid_dispatch_kernel(
     const uint16_t* __restrict__ x_bf16,
     const int32_t* __restrict__ topk_ids,
@@ -228,7 +299,15 @@ __global__ void hybrid_dispatch_kernel(
     int64_t* __restrict__ ghost_step,
     int64_t* __restrict__ route_counts,
     int hit_bonus,
-    int max_bonus
+    int max_bonus,
+    int32_t* __restrict__ align_sorted_ids = nullptr,
+    int32_t* __restrict__ align_expert_ids = nullptr,
+    int32_t* __restrict__ align_num_tokens_padded = nullptr,
+    int moe_block_size = 0,
+    int w2_block_size = 0,
+    int32_t* __restrict__ align_sorted_ids2 = nullptr,
+    int32_t* __restrict__ align_expert_ids2 = nullptr,
+    int32_t* __restrict__ align_num_tokens_padded2 = nullptr
 ) {
     __shared__ int s_n_miss;
     __shared__ int s_n_vault;
@@ -546,6 +625,38 @@ __global__ void hybrid_dispatch_kernel(
                              vmb, vault_dev_seq, x_bf16, total_x,
                              layer_idx, M, topk, n_vault);
     }
+
+    // Fused align+remap epilogue (hybrid decode only). Runs after the CPU/
+    // vault doorbells ring so their async work overlaps with alignment.
+    if (align_sorted_ids != nullptr && moe_block_size > 0 &&
+        num_experts <= CPU_MOE_ALIGN_MAX_EXPERTS) {
+        const int num_routes = M * topk;
+        const int max_pad =
+            (num_routes < num_experts)
+                ? num_routes * moe_block_size
+                : ((num_routes + num_experts * (moe_block_size - 1)
+                    + moe_block_size - 1)
+                   / moe_block_size)
+                      * moe_block_size;
+        fused_align_epilogue(
+            hit_topk_ids, align_sorted_ids, align_expert_ids,
+            align_num_tokens_padded, slot_of, layer_idx, num_experts,
+            num_routes, moe_block_size, max_pad);
+        if (align_sorted_ids2 != nullptr && w2_block_size > 0 &&
+            w2_block_size != moe_block_size) {
+            const int max_pad2 =
+                (num_routes < num_experts)
+                    ? num_routes * w2_block_size
+                    : ((num_routes + num_experts * (w2_block_size - 1)
+                        + w2_block_size - 1)
+                       / w2_block_size)
+                          * w2_block_size;
+            fused_align_epilogue(
+                hit_topk_ids, align_sorted_ids2, align_expert_ids2,
+                align_num_tokens_padded2, slot_of, layer_idx, num_experts,
+                num_routes, w2_block_size, max_pad2);
+        }
+    }
 }
 
 // Single-CTA (256 threads) CUDA-graph-capturable hybrid join kernel:
@@ -844,6 +955,51 @@ void cuda_moe_launch_dispatch(
         active_n_slots_ptr, promote_thresh, max_promote,
         vault_slot_of, vault_dev_seq, vmb, ghost_step,
         route_counts, hit_bonus, max_bonus
+    );
+}
+
+void cuda_moe_launch_dispatch_fused(
+    const void* x_bf16, const void* topk_ids, const void* topk_weights,
+    void* hit_topk_ids, void* tok_hit_counts,
+    void* slot_of, void* usage, void* last_step, void* step_ptr,
+    void* dev_seq, void* stats, void* mb_dev_ptr,
+    int layer_idx, int num_experts, int M, int topk, int K,
+    void* owner, void* miss_count, void* fetch_slots, void* fetch_experts,
+    void* fetch_count, const int32_t* __restrict__ active_n_slots_ptr,
+    int promote_thresh, int max_promote,
+    const int32_t* vault_slot_of, uint32_t* vault_dev_seq,
+    RemoteVaultMailbox* vmb,
+    int64_t* ghost_step,
+    int64_t* route_counts,
+    int hit_bonus,
+    int max_bonus,
+    void* align_sorted_ids, void* align_expert_ids,
+    void* align_num_tokens_padded,
+    int moe_block_size, int w2_block_size,
+    void* align_sorted_ids2, void* align_expert_ids2,
+    void* align_num_tokens_padded2,
+    void* cuda_stream
+) {
+    assert(align_sorted_ids == nullptr || num_experts <= CPU_MOE_ALIGN_MAX_EXPERTS);
+    if (align_sorted_ids != nullptr && num_experts > CPU_MOE_ALIGN_MAX_EXPERTS) {
+        return;
+    }
+    hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
+        (const uint16_t*)x_bf16, (const int32_t*)topk_ids, (const float*)topk_weights,
+        (int32_t*)hit_topk_ids, (int32_t*)tok_hit_counts,
+        (int32_t*)slot_of, (int64_t*)usage, (int64_t*)last_step, (int64_t*)step_ptr,
+        (uint32_t*)dev_seq, (int64_t*)stats, (CpuMoeMailbox*)mb_dev_ptr,
+        (int32_t*)owner, (int32_t*)miss_count,
+        (int32_t*)fetch_slots, (int32_t*)fetch_experts, (int32_t*)fetch_count,
+        layer_idx, num_experts, M, topk, K,
+        active_n_slots_ptr, promote_thresh, max_promote,
+        vault_slot_of, vault_dev_seq, vmb, ghost_step,
+        route_counts, hit_bonus, max_bonus,
+        (int32_t*)align_sorted_ids, (int32_t*)align_expert_ids,
+        (int32_t*)align_num_tokens_padded,
+        moe_block_size, w2_block_size,
+        (int32_t*)align_sorted_ids2, (int32_t*)align_expert_ids2,
+        (int32_t*)align_num_tokens_padded2
     );
 }
 

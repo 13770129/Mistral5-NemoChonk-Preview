@@ -894,26 +894,34 @@ class HummingIndexedExperts(HummingExpertsBase):
 
         return HummingGemmType.INDEXED
 
-    def prepare_humming_moe_kwargs(
-        self,
-        topk_ids: torch.Tensor,
-        expert_map: torch.Tensor | None,
-        expert_tokens_meta: mk.ExpertTokensMetadata | None,
-    ) -> tuple[dict[str, Any], dict[str, Any], torch.Tensor | None]:
-        valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
-
+    def _moe_block_sizes(self, valid_shape_m: int) -> tuple[int, int]:
         moe_block_size = None
         for min_shape_m, max_shape_m, config in self.w13_tuning_config:
             if valid_shape_m > min_shape_m and valid_shape_m <= max_shape_m:
                 moe_block_size = config["block_shape"][0]
                 break
-
         if moe_block_size is None:
             logger.warning_once(
                 "No tuning config found for shape %s, using default block_size=64",
                 valid_shape_m,
             )
             moe_block_size = 64
+        w2_block_size = 64
+        for lower, upper, config in self.w2_tuning_config:
+            if lower < valid_shape_m <= upper:
+                w2_block_size = config["block_shape"][0]
+                break
+        return moe_block_size, w2_block_size
+
+    def prepare_humming_moe_kwargs(
+        self,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        fused_alignment: tuple | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], torch.Tensor | None]:
+        valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
+        moe_block_size, w2_block_size = self._moe_block_sizes(valid_shape_m)
 
         use_scatter = False
         if expert_map is not None:
@@ -932,7 +940,10 @@ class HummingIndexedExperts(HummingExpertsBase):
             if expert_tokens_meta is not None
             else None
         )
-        if (
+        if fused_alignment is not None:
+            sorted_ids, expert_ids, num_tokens_padded = fused_alignment[:3]
+            scatter_idx = None
+        elif (
             current_platform.is_cuda()
             and rank_expert_offset is not None
             and psum is not None
@@ -974,19 +985,19 @@ class HummingIndexedExperts(HummingExpertsBase):
         moe_kwargs1.update(moe_common_kwargs)
         moe_kwargs2.update(moe_common_kwargs)
 
-        w2_block_size = 64
-        for lower, upper, config in self.w2_tuning_config:
-            if lower < valid_shape_m <= upper:
-                w2_block_size = config["block_shape"][0]
-                break
         if w2_block_size != moe_block_size:
-            sorted_ids2, expert_ids2, num_tokens_padded2 = moe_align_block_size(
-                topk_ids=topk_ids,
-                block_size=w2_block_size,
-                num_experts=self.global_num_experts,
-                expert_map=expert_map,
-                ignore_invalid_experts=True,
-            )
+            if fused_alignment is None:
+                sorted_ids2, expert_ids2, num_tokens_padded2 = moe_align_block_size(
+                    topk_ids=topk_ids,
+                    block_size=w2_block_size,
+                    num_experts=self.global_num_experts,
+                    expert_map=expert_map,
+                    ignore_invalid_experts=True,
+                )
+            else:
+                sorted_ids2, expert_ids2, num_tokens_padded2 = (
+                    fused_alignment[3:6]
+                )
             moe_kwargs2.update(
                 sorted_ids=sorted_ids2,
                 expert_ids=expert_ids2,
@@ -1043,14 +1054,25 @@ class HummingIndexedExperts(HummingExpertsBase):
             and not self._uses_post_gemm2_hook(M)
             and self._expert_cache.can_vault_prefill(M)
         )
+        fused_alignment = None
         if use_hybrid_cpu:
             if self._pre_dispatched_hit_topk_ids is not None:
                 topk_ids = self._pre_dispatched_hit_topk_ids
                 self._pre_dispatched_hit_topk_ids = None
             else:
-                topk_ids = self._expert_cache.prepare_layer_hybrid(
-                    self._cache_layer_idx, hidden_states, topk_ids, topk_weights
+                valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
+                moe_block_size, w2_block_size = self._moe_block_sizes(
+                    valid_shape_m
                 )
+                topk_ids = self._expert_cache.prepare_layer_hybrid(
+                    self._cache_layer_idx,
+                    hidden_states,
+                    topk_ids,
+                    topk_weights,
+                    moe_block_size=moe_block_size,
+                    w2_block_size=w2_block_size,
+                )
+            fused_alignment = self._expert_cache.take_fused_alignment()
         elif use_vault_prefill:
             topk_ids = self._expert_cache.prepare_layer_prefill_with_vault(
                 self._cache_layer_idx, hidden_states, topk_ids, topk_weights
@@ -1177,22 +1199,24 @@ class HummingIndexedExperts(HummingExpertsBase):
             topk_ids=topk_ids,
             expert_map=expert_map,
             expert_tokens_meta=expert_tokens_meta,
+            fused_alignment=fused_alignment,
         )
 
         if self._expert_cache is not None:
-            e1 = moe_kwargs1["expert_ids"]
-            e2 = moe_kwargs2["expert_ids"]
-            re1 = self._expert_cache.remap_expert_ids(
-                self._cache_layer_idx, e1
-            )
-            moe_kwargs1["expert_ids"] = re1
-            moe_kwargs2["expert_ids"] = (
-                re1
-                if e2 is e1
-                else self._expert_cache.remap_expert_ids(
-                    self._cache_layer_idx, e2
+            if fused_alignment is None:
+                e1 = moe_kwargs1["expert_ids"]
+                e2 = moe_kwargs2["expert_ids"]
+                re1 = self._expert_cache.remap_expert_ids(
+                    self._cache_layer_idx, e1
                 )
-            )
+                moe_kwargs1["expert_ids"] = re1
+                moe_kwargs2["expert_ids"] = (
+                    re1
+                    if e2 is e1
+                    else self._expert_cache.remap_expert_ids(
+                        self._cache_layer_idx, e2
+                    )
+                )
             w1 = self._expert_cache.pool_w13
             w2 = self._expert_cache.pool_w2
 
