@@ -35,6 +35,7 @@ from vllm.distributed import (
     get_pp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -534,15 +535,32 @@ class MistralLarge5DecoderLayer(nn.Module):
             if isinstance(overlap_down_proj_input, QuantizedActivation):
                 quant_data = overlap_down_proj_input.data
                 quant_scale = overlap_down_proj_input.scale
-            token = torch.ops.vllm.mistral_large5_routed_moe_fork(
-                overlap_shortcut,
-                linear_input.data
-                if isinstance(linear_input, QuantizedActivation)
-                else linear_input,
-                quant_data,
-                quant_scale,
-                layer_name,
-            )
+            # Run the tiny prologue/topk/doorbell on the high-priority main
+            # stream before the mixer, so the CPU pool starts on missed
+            # experts during attention; the expert kernels stay on the side
+            # stream.
+            early_routed = None
+            if (isinstance(self.mlp, MistralLatentMoE) and
+                    not in_piecewise_cudagraph() and
+                    not torch.compiler.is_compiling()):
+                early_routed = self.mlp.maybe_early_cpu_doorbell(
+                    normed_shortcut, overlap_down_proj_input
+                )
+            if early_routed is not None:
+                routed_input, router_logits = early_routed
+                token = torch.ops.vllm.mistral_large5_routed_moe_fork_routed(
+                    routed_input, router_logits, layer_name
+                )
+            else:
+                token = torch.ops.vllm.mistral_large5_routed_moe_fork(
+                    overlap_shortcut,
+                    linear_input.data
+                    if isinstance(linear_input, QuantizedActivation)
+                    else linear_input,
+                    quant_data,
+                    quant_scale,
+                    layer_name,
+                )
 
         early_routed: tuple[torch.Tensor, torch.Tensor] | None = None
         if (

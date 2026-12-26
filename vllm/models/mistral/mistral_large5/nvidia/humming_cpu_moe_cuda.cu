@@ -94,6 +94,98 @@ __device__ __forceinline__ void copy_bf16_vec(
         }
     }
 }
+// 128-bit ld.global.cv vector loads for system-scope (bypass L1/L2)
+// reads of the host-mapped mailbox. Used by the vault unpack and join
+// kernels when the source/destination pointers are 16-byte aligned.
+__device__ __forceinline__ uint4 load_cv_v4_u32(
+    const uint32_t* __restrict__ ptr) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ int4 load_cv_v4_s32(
+    const int32_t* __restrict__ ptr) {
+    int4 v;
+    asm volatile("ld.global.cv.v4.s32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float4 load_cv_v4_f32(
+    const float* __restrict__ ptr) {
+    float4 v;
+    asm volatile("ld.global.cv.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+// Rings the vault doorbell with the staged vault routes. Runs once from
+// the dispatch stall (single CTA), on the miss path before the LRU
+// promotion scan; also used as the standalone vault ring when there are
+// no misses.
+__device__ __forceinline__ void dispatch_vault_stage(
+    const int32_t* __restrict__ s_topk_ids,
+    const float* __restrict__ s_weights,
+    RemoteVaultMailbox* __restrict__ vmb,
+    uint32_t* __restrict__ vault_dev_seq,
+    const uint16_t* __restrict__ x_bf16,
+    int total_x, int layer_idx, int M, int topk,
+    int n_vault) {
+    const int tid = threadIdx.x;
+    if (n_vault > 0) {
+        const int total_k = M * topk;
+        const bool k_aligned =
+            (((reinterpret_cast<uintptr_t>(s_topk_ids) |
+               reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
+               reinterpret_cast<uintptr_t>(s_weights) |
+               reinterpret_cast<uintptr_t>(vmb->vault_weights)) &
+              15u) == 0);
+        if (k_aligned && (total_k & 3) == 0) {
+            const int vec_k = total_k >> 2;
+            const int4* src4 =
+                reinterpret_cast<const int4*>(s_topk_ids);
+            int4* dst4 =
+                reinterpret_cast<int4*>(vmb->vault_topk_ids);
+            for (int i = tid; i < vec_k; i += blockDim.x) {
+                dst4[i] = src4[i];
+            }
+            const float4* srcf4 =
+                reinterpret_cast<const float4*>(s_weights);
+            float4* dstf4 =
+                reinterpret_cast<float4*>(vmb->vault_weights);
+            for (int i = tid; i < vec_k; i += blockDim.x) {
+                dstf4[i] = srcf4[i];
+            }
+        } else {
+            for (int i = tid; i < total_k; i += blockDim.x) {
+                vmb->vault_topk_ids[i] = s_topk_ids[i];
+                vmb->vault_weights[i] = s_weights[i];
+            }
+        }
+        copy_bf16_vec(vmb->x_bf16, x_bf16, total_x);
+        __syncthreads();
+        if (tid == 0) {
+            vmb->layer_idx = layer_idx;
+            vmb->M = M;
+            vmb->topk = topk;
+            vmb->n_vault_routes = n_vault;
+            uint32_t vseq = vault_dev_seq[0] + 1;
+            if (vseq == 0) vseq = 1;
+            vault_dev_seq[0] = vseq;
+            vault_dev_seq[1] = vseq;
+            __threadfence_system();
+            store_release_sys_u32(&vmb->doorbell, vseq);
+        }
+    } else if (tid == 0) {
+        vault_dev_seq[1] = 0;
+    }
+}
+
 
 // Single-CTA (256 threads) CUDA-graph-capturable hybrid dispatch kernel:
 // Classifies topk_ids against slot_of, masks misses to -1 in hit_topk_ids,
@@ -135,6 +227,16 @@ __global__ void hybrid_dispatch_kernel(
     __shared__ int s_cand_e[4];
     __shared__ uint8_t s_cand_ghost[4];
     __shared__ uint64_t s_key[256];
+
+    __shared__ int s_n_active_routes;
+    __shared__ __align__(16) int s_miss_eids[CPU_MOE_MAX_MISS];
+    __shared__ __align__(16) int s_miss_ntoks[CPU_MOE_MAX_MISS];
+    __shared__ __align__(16) int s_miss_toks[CPU_MOE_MAX_MISS][CPU_MOE_MAX_M];
+    __shared__ __align__(16) float s_miss_weights[CPU_MOE_MAX_MISS][CPU_MOE_MAX_M];
+    __shared__ __align__(16) int s_vault_topk_ids[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
+    __shared__ __align__(16) float s_vault_weights[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
+    __shared__ __align__(16) int s_hash_e[256];
+    __shared__ __align__(16) int s_hash_j[256];
     const int tid = threadIdx.x;
     const int total_x = M * K;
     const int layer_base = layer_idx * num_experts;
@@ -149,87 +251,177 @@ __global__ void hybrid_dispatch_kernel(
         if (cur_step < 2) cur_step = 2;
         *step_ptr = cur_step;
         s_cur_step = cur_step;
-
-        int n_miss = 0;
-        int n_vault = 0;
-        int n_active_routes = 0;
-
-        for (int m = 0; m < M; ++m) {
-            int hits_m = 0;
-            for (int k = 0; k < topk; ++k) {
-                int idx = m * topk + k;
-                int e = topk_ids[idx];
-                if (e < 0 || e >= num_experts) {
-                    hit_topk_ids[idx] = -1;
-                    if (vault_enabled) vmb->vault_topk_ids[idx] = -1;
-                    continue;
-                }
-                n_active_routes++;
-                if (route_counts != nullptr) route_counts[layer_base + e] += 8;
-                int s = slot_of[layer_base + e];
-                if (s >= 0) {
-                    hit_topk_ids[idx] = e;
-                    if (vault_enabled) vmb->vault_topk_ids[idx] = -1;
-                    hits_m++;
-                    miss_count[layer_base + e] = 0;
-                    last_step[s] = cur_step;
-                    int64_t old_u = usage[s];
-                    int64_t base_u = old_u > cur_step ? old_u : cur_step;
-                    int64_t boosted = base_u + hit_bonus;
-                    if (boosted > cur_step + max_bonus) boosted = cur_step + max_bonus;
-                    usage[s] = boosted;
-                } else if (vault_enabled &&
-                           vault_slot_of[layer_base + e] >= 0) {
-                    hit_topk_ids[idx] = -1;
-                    vmb->vault_topk_ids[idx] = e;
-                    vmb->vault_weights[idx] = topk_weights[idx];
-                    n_vault++;
-                } else {
-                    hit_topk_ids[idx] = -1;
-                    if (vault_enabled) vmb->vault_topk_ids[idx] = -1;
-                    // Deduplicate expert e in miss_eids[0..n_miss-1]
-                    int slot_idx = -1;
-                    for (int j = 0; j < n_miss; ++j) {
-                        if (mb->miss_eids[j] == e) {
-                            slot_idx = j;
-                            break;
-                        }
-                    }
-                    if (slot_idx < 0 && n_miss < CPU_MOE_MAX_MISS) {
-                        slot_idx = n_miss++;
-                        mb->miss_eids[slot_idx] = e;
-                        mb->miss_ntoks[slot_idx] = 0;
-                    }
-                    if (slot_idx >= 0) {
-                        int nt = mb->miss_ntoks[slot_idx];
-                        if (nt < CPU_MOE_MAX_M) {
-                            mb->miss_toks[slot_idx][nt] = m;
-                            mb->miss_weights[slot_idx][nt] = topk_weights[idx];
-                            mb->miss_ntoks[slot_idx] = nt + 1;
-                        }
-                    }
-                }
-            }
-            tok_hit_counts[m] = hits_m;
-        }
-        s_n_miss = n_miss;
-        s_n_vault = n_vault;
+        s_n_miss = 0;
+        s_n_vault = 0;
+        s_n_active_routes = 0;
         mb->layer_idx = layer_idx;
         mb->M = M;
-        mb->n_miss_experts = n_miss;
-        stats[0] += 1;
-        stats[1] += n_active_routes;
-        stats[2] += n_miss;
+        mb->n_miss_experts = 0;
+    }
+    for (int i = tid; i < CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
+         i += blockDim.x) {
+        reinterpret_cast<int32_t*>(s_miss_toks)[i] = 0;
+        reinterpret_cast<float*>(s_miss_weights)[i] = 0.0f;
+    }
+    for (int i = tid; i < CPU_MOE_MAX_MISS; i += blockDim.x) {
+        s_miss_eids[i] = -1;
+        s_miss_ntoks[i] = 0;
+    }
+    for (int i = tid; i < 256; i += blockDim.x) {
+        s_hash_e[i] = -1;
+        s_hash_j[i] = -1;
+    }
+    for (int i = tid; i < CPU_MOE_MAX_M * VAULT_MAX_TOPK;
+         i += blockDim.x) {
+        s_vault_topk_ids[i] = -1;
+        s_vault_weights[i] = 0.0f;
     }
     __syncthreads();
 
-    const int n_miss = s_n_miss;
+    const int64_t cur_step = s_cur_step;
+    const int total_routes = M * topk;
+    for (int r = tid; r < total_routes; r += blockDim.x) {
+        const int m = r / topk;
+        const int e = topk_ids[r];
+        if (e < 0 || e >= num_experts) {
+            hit_topk_ids[r] = -1;
+            if (vault_enabled) s_vault_topk_ids[r] = -1;
+            continue;
+        }
+        atomicAdd(&s_n_active_routes, 1);
+        if (route_counts != nullptr) {
+            atomicAdd(
+                reinterpret_cast<unsigned long long*>(
+                    &route_counts[layer_base + e]),
+                8ull);
+        }
+        const int s = slot_of[layer_base + e];
+        if (s >= 0) {
+            hit_topk_ids[r] = e;
+            if (vault_enabled) s_vault_topk_ids[r] = -1;
+            atomicAdd(&tok_hit_counts[m], 1);
+            atomicExch(&miss_count[layer_base + e], 0);
+            last_step[s] = cur_step;
+            int64_t old_val = usage[s];
+            for (;;) {
+                int64_t base_u =
+                    old_val > cur_step ? old_val : cur_step;
+                int64_t new_val = base_u + hit_bonus;
+                if (new_val > cur_step + max_bonus) {
+                    new_val = cur_step + max_bonus;
+                }
+                unsigned long long old_bits =
+                    static_cast<unsigned long long>(old_val);
+                unsigned long long new_bits =
+                    static_cast<unsigned long long>(new_val);
+                unsigned long long prev = atomicCAS(
+                    reinterpret_cast<unsigned long long*>(&usage[s]),
+                    old_bits, new_bits);
+                if (prev == old_bits) break;
+                old_val = static_cast<int64_t>(prev);
+            }
+        } else if (vault_enabled &&
+                   vault_slot_of[layer_base + e] >= 0) {
+            hit_topk_ids[r] = -1;
+            s_vault_topk_ids[r] = e;
+            s_vault_weights[r] = topk_weights[r];
+            atomicAdd(&s_n_vault, 1);
+        } else {
+            hit_topk_ids[r] = -1;
+            if (vault_enabled) s_vault_topk_ids[r] = -1;
+            // Register the miss expert in the shared linear-probe hash.
+            unsigned h =
+                (static_cast<unsigned>(e) * 2654435761u) & 255u;
+            for (int probe = 0; probe < 256; ++probe) {
+                unsigned hh = (h + probe) & 255u;
+                // Lock-free claim: CAS an empty bucket (-1 -> e).
+                const int prev = atomicCAS(&s_hash_e[hh], -1, e);
+                if (prev == e) {
+                    break;  // already registered
+                }
+                if (prev == -1) {
+                    const int slot_idx = atomicAdd(&s_n_miss, 1);
+                    s_hash_j[hh] = slot_idx;
+                    if (slot_idx < CPU_MOE_MAX_MISS) {
+                        s_miss_eids[slot_idx] = e;
+                        s_miss_ntoks[slot_idx] = 0;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // Append routes for registered miss experts (hash is now stable).
+    for (int r = tid; r < total_routes; r += blockDim.x) {
+        const int m = r / topk;
+        const int e = topk_ids[r];
+        if (e < 0 || e >= num_experts) continue;
+        if (slot_of[layer_base + e] >= 0) continue;
+        if (vault_enabled &&
+            vault_slot_of[layer_base + e] >= 0) continue;
+        unsigned h =
+            (static_cast<unsigned>(e) * 2654435761u) & 255u;
+        for (int probe = 0; probe < 256; ++probe) {
+            unsigned hh = (h + probe) & 255u;
+            if (s_hash_e[hh] == -1) break;
+            if (s_hash_e[hh] != e) continue;
+            const int slot_idx = s_hash_j[hh];
+            if (slot_idx >= 0 && slot_idx < CPU_MOE_MAX_MISS) {
+                int nt = atomicAdd(&s_miss_ntoks[slot_idx], 1);
+                if (nt < CPU_MOE_MAX_M) {
+                    s_miss_toks[slot_idx][nt] = m;
+                    s_miss_weights[slot_idx][nt] =
+                        topk_weights[r];
+                } else {
+                    atomicSub(&s_miss_ntoks[slot_idx], 1);
+                }
+            }
+            break;
+        }
+    }
+    __syncthreads();
+    const int n_miss = s_n_miss < CPU_MOE_MAX_MISS
+                           ? s_n_miss
+                           : CPU_MOE_MAX_MISS;
     const int n_vault = s_n_vault;
+    if (tid == 0) {
+        stats[0] += 1;
+        stats[1] += s_n_active_routes;
+        stats[2] += n_miss;
+    }
     if (n_miss > 0) {
-        // Vectorized copy of x_bf16[0..M*K-1] into pinned mapped mailbox
+        // Flush staged miss entries with coalesced vectorized stores.
+        for (int i = tid; i < CPU_MOE_MAX_MISS; i += blockDim.x) {
+            mb->miss_eids[i] = s_miss_eids[i];
+            mb->miss_ntoks[i] = s_miss_ntoks[i];
+        }
+        {
+            const int total_miss_cells =
+                CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
+            const int vec_miss = total_miss_cells >> 2;
+            const uint4* src4 =
+                reinterpret_cast<const uint4*>(s_miss_toks);
+            uint4* dst4 = reinterpret_cast<uint4*>(mb->miss_toks);
+            for (int i = tid; i < vec_miss; i += blockDim.x) {
+                dst4[i] = src4[i];
+            }
+        }
+        {
+            const int total_miss_cells =
+                CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
+            const int vec_miss = total_miss_cells >> 2;
+            const float4* srcf4 =
+                reinterpret_cast<const float4*>(s_miss_weights);
+            float4* dstf4 = reinterpret_cast<float4*>(mb->miss_weights);
+            for (int i = tid; i < vec_miss; i += blockDim.x) {
+                dstf4[i] = srcf4[i];
+            }
+        }
         copy_bf16_vec(mb->x_bf16, x_bf16, total_x);
         __syncthreads();
         if (tid == 0) {
+            mb->n_miss_experts = n_miss;
             uint32_t seq = dev_seq[0] + 1;
             if (seq == 0) seq = 1;
             dev_seq[0] = seq;
@@ -237,7 +429,13 @@ __global__ void hybrid_dispatch_kernel(
             __threadfence_system();
             store_release_sys_u32(&mb->doorbell, seq);
         }
-
+        // Ring the vault doorbell before the LRU promotion scan below.
+        if (vault_enabled) {
+            dispatch_vault_stage(s_vault_topk_ids, s_vault_weights,
+                                 vmb, vault_dev_seq, x_bf16, total_x,
+                                 layer_idx, M, topk, n_vault);
+        }
+    
         // Lazy hot-miss promotion: while the CPU runs the missed routes, swap
         // the hottest missed experts into the LRU local slots and report them
         // via fetch_slots/fetch_experts/fetch_count for async loading.
@@ -248,7 +446,7 @@ __global__ void hybrid_dispatch_kernel(
                 s_n_promo = 0;
                 int cand_mc[4];
                 for (int j = 0; j < n_miss; ++j) {
-                        int e = mb->miss_eids[j];
+                        int e = s_miss_eids[j];
                         int mc = ++miss_count[layer_base + e];
                         bool is_ghost = (ghost_step != nullptr && ghost_step[layer_base + e] > 0 && (cur_step - ghost_step[layer_base + e]) <= 512);
                         int eff_mc = is_ghost ? (mc + promote_thresh) : mc;
@@ -328,27 +526,12 @@ __global__ void hybrid_dispatch_kernel(
         *fetch_count = 0;
     }
 
-    // Vault ring: hand routes off to the remote vault worker via its own
-    // zero-copy mailbox and system-coherent doorbell.
-    if (vault_enabled) {
-        if (n_vault > 0) {
-            copy_bf16_vec(vmb->x_bf16, x_bf16, total_x);
-            __syncthreads();
-            if (tid == 0) {
-                vmb->layer_idx = layer_idx;
-                vmb->M = M;
-                vmb->topk = topk;
-                vmb->n_vault_routes = n_vault;
-                uint32_t vseq = vault_dev_seq[0] + 1;
-                if (vseq == 0) vseq = 1;
-                vault_dev_seq[0] = vseq;
-                vault_dev_seq[1] = vseq;
-                __threadfence_system();
-                store_release_sys_u32(&vmb->doorbell, vseq);
-            }
-        } else if (tid == 0) {
-            vault_dev_seq[1] = 0;
-        }
+    // Vault ring: only runs here when there were no misses (the miss path
+    // already rang the vault doorbell ahead of promotion).
+    if (vault_enabled && n_miss == 0) {
+        dispatch_vault_stage(s_vault_topk_ids, s_vault_weights,
+                             vmb, vault_dev_seq, x_bf16, total_x,
+                             layer_idx, M, topk, n_vault);
     }
 }
 
@@ -395,16 +578,81 @@ __global__ void hybrid_join_kernel(
     if (expected == 0 && vault_expected == 0) return;
 
     const int total = M * K;
-    for (int i = tid; i < total; i += blockDim.x) {
-        int m = i / K;
-        float acc = 0.0f;
-        if (tok_hit_counts[m] > 0) acc += __bfloat162float(output[i]);
-        if (expected != 0) acc += load_cv_f32(&mb->y_f32[i]);
-        if (vault_expected != 0) {
-            acc += __bfloat162float(
-                __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[i])));
+    const uintptr_t vmb_addr = (vault_expected != 0)
+        ? reinterpret_cast<uintptr_t>(vmb->y_bf16) : 0u;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(output) |
+           reinterpret_cast<uintptr_t>(mb->y_f32) |
+           vmb_addr) & 15u) == 0);
+    if (aligned && (K & 7) == 0) {
+        const int vec = total >> 3;
+        for (int i = tid; i < vec; i += blockDim.x) {
+            const int off = i << 3;
+            const int m = off / K;
+            const uint4 out4 =
+                *reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const __nv_bfloat16*>(output) + off);
+            const float4 y0 =
+                (expected != 0)
+                    ? load_cv_v4_f32(mb->y_f32 + off)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 y1 =
+                (expected != 0)
+                    ? load_cv_v4_f32(mb->y_f32 + off + 4)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const uint4 v0 =
+                (vault_expected != 0)
+                    ? load_cv_v4_u32(
+                          reinterpret_cast<const uint32_t*>(
+                              vmb->y_bf16 + off))
+                    : make_uint4(0u, 0u, 0u, 0u);
+            const uint16_t* ot =
+                reinterpret_cast<const uint16_t*>(&out4);
+            const uint16_t* vt =
+                reinterpret_cast<const uint16_t*>(&v0);
+            float a[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                a[j] = 0.0f;
+                if (tok_hit_counts[m] > 0) {
+                    a[j] += __bfloat162float(
+                        __ushort_as_bfloat16(ot[j]));
+                }
+            }
+            if (expected != 0) {
+                a[0] += y0.x; a[1] += y0.y;
+                a[2] += y0.z; a[3] += y0.w;
+                a[4] += y1.x; a[5] += y1.y;
+                a[6] += y1.z; a[7] += y1.w;
+            }
+            if (vault_expected != 0) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    a[j] += __bfloat162float(
+                        __ushort_as_bfloat16(vt[j]));
+                }
+            }
+            __nv_bfloat16 out_bf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                out_bf[j] = __float2bfloat16(a[j]);
+            }
+            *reinterpret_cast<uint4*>(
+                reinterpret_cast<__nv_bfloat16*>(output) + off) =
+                *reinterpret_cast<const uint4*>(out_bf);
         }
-        output[i] = __float2bfloat16(acc);
+    } else {
+        for (int i = tid; i < total; i += blockDim.x) {
+            int m = i / K;
+            float acc = 0.0f;
+            if (tok_hit_counts[m] > 0) acc += __bfloat162float(output[i]);
+            if (expected != 0) acc += load_cv_f32(&mb->y_f32[i]);
+            if (vault_expected != 0) {
+                acc += __bfloat162float(
+                    __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[i])));
+            }
+            output[i] = __float2bfloat16(acc);
+        }
     }
 }
 
@@ -424,12 +672,45 @@ __global__ void vault_unpack_kernel(
     const int tid = threadIdx.x;
     const int total_x = M * K;
     const int total_k = M * topk;
-    for (int i = tid; i < total_x; i += blockDim.x) {
-        dst_x[i] = load_cv_u16(&vmb->x_bf16[i]);
+    const bool x_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->x_bf16) |
+           reinterpret_cast<uintptr_t>(dst_x)) & 15u) == 0);
+    if (x_aligned && (total_x & 7) == 0) {
+        const int vec = total_x >> 3;
+        const uint4* src4 =
+            reinterpret_cast<const uint4*>(vmb->x_bf16);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_x);
+        for (int i = tid; i < vec; i += blockDim.x) {
+            dst4[i] = load_cv_v4_u32(
+                reinterpret_cast<const uint32_t*>(src4 + i));
+        }
+    } else {
+        for (int i = tid; i < total_x; i += blockDim.x) {
+            dst_x[i] = load_cv_u16(&vmb->x_bf16[i]);
+        }
     }
-    for (int i = tid; i < total_k; i += blockDim.x) {
-        dst_topk[i] = load_cv_i32(&vmb->vault_topk_ids[i]);
-        dst_weights[i] = load_cv_f32(&vmb->vault_weights[i]);
+    const bool k_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
+           reinterpret_cast<uintptr_t>(dst_topk)) & 15u) == 0 &&
+         ((reinterpret_cast<uintptr_t>(vmb->vault_weights) |
+           reinterpret_cast<uintptr_t>(dst_weights)) & 15u) == 0);
+    if (k_aligned && (total_k & 3) == 0) {
+        const int vec = total_k >> 2;
+        for (int i = tid; i < vec; i += blockDim.x) {
+            const int off = i << 2;
+            const int4 ids =
+                load_cv_v4_s32(vmb->vault_topk_ids + off);
+            const float4 wt =
+                load_cv_v4_f32(vmb->vault_weights + off);
+            *reinterpret_cast<int4*>(dst_topk + off) = ids;
+            *reinterpret_cast<float4*>(dst_weights + off) = wt;
+        }
+    } else {
+        for (int i = tid; i < total_k; i += blockDim.x) {
+            dst_topk[i] = load_cv_i32(&vmb->vault_topk_ids[i]);
+            dst_weights[i] =
+                load_cv_f32(&vmb->vault_weights[i]);
+        }
     }
     __syncthreads();
     if (tid == 0) {
@@ -802,3 +1083,6 @@ void cuda_vault_watcher_stop() {
 }
 
 } // extern C
+
+
+
