@@ -330,7 +330,7 @@ class HummingExpertCache:
             self._promo_ev_done_layers = [
                 torch.cuda.Event() for _ in range(n_l)
             ]
-        self._promo_stream = torch.cuda.Stream(device=device, priority=-1)
+        self._promo_stream = torch.cuda.Stream(device=device, priority=0)
         self._promo_ev_start = torch.cuda.Event()
         self._promo_ev_done = torch.cuda.Event()
         self._prefetch_stream = torch.cuda.Stream(device=device)
@@ -394,7 +394,7 @@ class HummingExpertCache:
             self._remote_vault is not None
             and self._remote_vault.vault_n_slots > 0
             and self._vault_prefill_enabled
-            and num_tokens >= 64
+            and num_tokens >= 9
             and not torch.cuda.is_current_stream_capturing()
         )
 
@@ -467,7 +467,7 @@ class HummingExpertCache:
         num_routes = flat_ids.numel()
         if num_routes == 0:
             return
-        demote = topk_ids.size(0) >= 32
+        demote = topk_ids.size(0) >= 9
         _mark_active_kernel[(triton.cdiv(num_routes, 256),)](
             flat_ids, self.active_buf, num_routes, NUM_EXPERTS=self.num_experts, BLOCK_R=256, num_warps=4,
         )

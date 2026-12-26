@@ -30,14 +30,37 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
+        cudagraph_max = getattr(
+            self.vllm_config.compilation_config,
+            "max_cudagraph_capture_size", 0)
+        if cudagraph_max <= 0:
+            cudagraph_max = self.max_num_tokens
         self.hidden_states = torch.zeros(
-            self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
-        )
+            self._hidden_states_rows(cudagraph_max),
+            self.hidden_size, dtype=self.dtype, device=device)
         self.sample_src_positions = torch.zeros(
             self.max_num_reqs, dtype=torch.int64, device=device
         )
 
         self.inputs_embeds: torch.Tensor | None = None
+
+    def _hidden_states_rows(self, cudagraph_max: int) -> int:
+        # Decode writes one row per request, so the fixed buffer must span at
+        # least max_num_reqs rows even when that exceeds the capture size.
+        return min(max(cudagraph_max, self.max_num_reqs), self.max_num_tokens)
+
+    @staticmethod
+    def _select_hidden_states_input(
+        buffer: torch.Tensor,
+        num_tokens_padded: int,
+        hidden_states: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if hidden_states is None:
+            return None
+        if num_tokens_padded > buffer.shape[0]:
+            return hidden_states
+        buffer[:num_tokens_padded].copy_(hidden_states)
+        return None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
@@ -181,7 +204,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if prefill is not None:
                 num_tokens = prefill.num_tokens
                 num_tokens_padded = prefill.num_tokens_after_padding
-        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+        input_hidden_states = self._select_hidden_states_input(
+            self.hidden_states, num_tokens_padded, hidden_states
+        )
 
         # When all requests are decoding (no true prefills), each has
         # num_speculative_steps + 1 tokens, enabling FULL graph replay.
@@ -242,6 +267,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
                 mm_inputs=mm_inputs,
+                input_hidden_states=input_hidden_states,
                 skip_sample=num_speculative_tokens == 0,
             )
         self.on_prefill_end(num_reqs)
@@ -278,6 +304,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        input_hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -311,10 +338,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 )
                 inputs_embeds = self.inputs_embeds[:num_tokens]
 
+            if input_hidden_states is None:
+                input_hidden_states = self.hidden_states[:num_tokens]
             model_inputs = dict(
                 input_ids=input_buffers.input_ids[:num_tokens],
                 positions=input_buffers.positions[:num_tokens],
-                hidden_states=self.hidden_states[:num_tokens],
+                hidden_states=input_hidden_states[:num_tokens],
                 inputs_embeds=inputs_embeds,
             )
             if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
@@ -345,6 +374,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        input_hidden_states: torch.Tensor | None = None,
         skip_sample: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
@@ -362,6 +392,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            input_hidden_states=input_hidden_states,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
