@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,15 @@
 #include <immintrin.h>
 #endif
 #include "humming_cpu_moe_shared.h"
+
+static_assert(offsetof(CpuMoeMailbox, miss_toks) % 16 == 0,
+              "miss_toks must be 16B aligned");
+static_assert(offsetof(CpuMoeMailbox, miss_weights) % 16 == 0,
+              "miss_weights must be 16B aligned");
+static_assert(offsetof(RemoteVaultMailbox, vault_topk_ids) % 16 == 0,
+              "vault_topk_ids must be 16B aligned");
+static_assert(offsetof(RemoteVaultMailbox, vault_weights) % 16 == 0,
+              "vault_weights must be 16B aligned");
 
 namespace {
 
@@ -237,6 +247,7 @@ __global__ void hybrid_dispatch_kernel(
     __shared__ __align__(16) float s_vault_weights[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
     __shared__ __align__(16) int s_hash_e[256];
     __shared__ __align__(16) int s_hash_j[256];
+    __shared__ int s_tok_hit_counts[CPU_MOE_MAX_M];
     const int tid = threadIdx.x;
     const int total_x = M * K;
     const int layer_base = layer_idx * num_experts;
@@ -258,6 +269,7 @@ __global__ void hybrid_dispatch_kernel(
         mb->M = M;
         mb->n_miss_experts = 0;
     }
+    if (tid < M) s_tok_hit_counts[tid] = 0;
     for (int i = tid; i < CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
          i += blockDim.x) {
         reinterpret_cast<int32_t*>(s_miss_toks)[i] = 0;
@@ -299,7 +311,7 @@ __global__ void hybrid_dispatch_kernel(
         if (s >= 0) {
             hit_topk_ids[r] = e;
             if (vault_enabled) s_vault_topk_ids[r] = -1;
-            atomicAdd(&tok_hit_counts[m], 1);
+            atomicAdd(&s_tok_hit_counts[m], 1);
             atomicExch(&miss_count[layer_base + e], 0);
             last_step[s] = cur_step;
             int64_t old_val = usage[s];
@@ -381,6 +393,7 @@ __global__ void hybrid_dispatch_kernel(
         }
     }
     __syncthreads();
+    if (tid < M) tok_hit_counts[tid] = s_tok_hit_counts[tid];
     const int n_miss = s_n_miss < CPU_MOE_MAX_MISS
                            ? s_n_miss
                            : CPU_MOE_MAX_MISS;

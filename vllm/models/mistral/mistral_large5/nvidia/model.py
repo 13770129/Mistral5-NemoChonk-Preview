@@ -29,6 +29,7 @@ from transformers import PreTrainedConfig
 import vllm.envs as envs
 
 from vllm.compilation.decorators import support_torch_compile
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.distributed import (
@@ -542,7 +543,8 @@ class MistralLarge5DecoderLayer(nn.Module):
             early_routed = None
             if (isinstance(self.mlp, MistralLatentMoE) and
                     not in_piecewise_cudagraph() and
-                    not torch.compiler.is_compiling()):
+                    not torch.compiler.is_compiling() and
+                    not BreakableCUDAGraphCapture.is_active()):
                 early_routed = self.mlp.maybe_early_cpu_doorbell(
                     normed_shortcut, overlap_down_proj_input
                 )
