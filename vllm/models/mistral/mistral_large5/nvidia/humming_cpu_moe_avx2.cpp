@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <fstream>
 #include <map>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -815,6 +816,103 @@ struct CpuMoePoolState {
 
 static CpuMoePoolState* g_pool = nullptr;
 
+
+// Strip reserved physical cores (plus SMT siblings) and cores outside the
+// process CPU mask from every pool, keeping every pool non-empty.
+static void filter_cpu_pools(
+    std::vector<std::vector<int>>& ccx_all_cpus,
+    std::vector<std::vector<int>>& ccx_groups,
+    std::vector<int>& physical_cores,
+    const std::set<int>& excluded,
+    const std::vector<int>& affinity) {
+    const bool affinity_ok = !affinity.empty();
+    auto keep = [&](int cpu) {
+        if (excluded.count(cpu)) return false;
+        if (affinity_ok &&
+            !std::binary_search(affinity.begin(), affinity.end(), cpu)) {
+            return false;
+        }
+        return true;
+    };
+    for (auto& group : ccx_all_cpus) {
+        std::vector<int> kept;
+        for (int cpu : group) {
+            if (keep(cpu)) kept.push_back(cpu);
+        }
+        if (!kept.empty()) group = std::move(kept);
+    }
+    for (auto& group : ccx_groups) {
+        std::vector<int> kept;
+        for (int cpu : group) {
+            if (keep(cpu)) kept.push_back(cpu);
+        }
+        if (!kept.empty()) group = std::move(kept);
+    }
+    std::vector<int> kept_phys;
+    for (int cpu : physical_cores) {
+        if (keep(cpu)) kept_phys.push_back(cpu);
+    }
+    if (!kept_phys.empty()) physical_cores = std::move(kept_phys);
+}
+
+// Exclude the process's own housekeeping cores (first CPU_CORE_OFFSET
+// physical cores plus optional VAULT_CPU) and cores outside the process
+// affinity mask from every worker pool; pools stay non-empty.
+static void reserve_cpu_cores(CpuMoePoolState& pool) {
+    std::vector<int> excluded;
+    const char* core_offset_env =
+        std::getenv("VLLM_HUMMING_CPU_CORE_OFFSET");
+    int core_offset = 1;
+    if (core_offset_env != nullptr) {
+        char* end = nullptr;
+        long parsed = std::strtol(core_offset_env, &end, 10);
+        if (end != core_offset_env && *end == '\0' && parsed >= 0) {
+            core_offset = static_cast<int>(parsed);
+        }
+    }
+    int max_excluded = std::min(core_offset,
+                                static_cast<int>(pool.physical_cores.size()));
+    for (int i = 0; i < max_excluded; ++i) {
+        excluded.push_back(pool.physical_cores[i]);
+    }
+    const char* vault_cpu_env = std::getenv("VLLM_HUMMING_VAULT_CPU");
+    if (vault_cpu_env != nullptr && *vault_cpu_env != '\0') {
+        char* end = nullptr;
+        long parsed = std::strtol(vault_cpu_env, &end, 10);
+        if (end != vault_cpu_env && *end == '\0' && parsed >= 0) {
+            excluded.push_back(static_cast<int>(parsed));
+        }
+    }
+    std::set<int> excluded_all;
+    for (int cpu : excluded) {
+        std::vector<int> siblings;
+        char path[256];
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%d/topology/"
+                      "thread_siblings_list",
+                      cpu);
+        std::ifstream f(path);
+        std::string line;
+        if (f.is_open() && std::getline(f, line)) {
+            siblings = parse_cpu_list(line);
+        }
+        if (siblings.empty()) siblings.push_back(cpu);
+        for (int sib : siblings) excluded_all.insert(sib);
+    }
+    std::vector<int> affinity;
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(cpu_set_t), &allowed) == 0) {
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &allowed)) affinity.push_back(cpu);
+        }
+    } else {
+        for (int cpu : pool.physical_cores) affinity.push_back(cpu);
+    }
+    std::sort(affinity.begin(), affinity.end());
+    filter_cpu_pools(pool.ccx_all_cpus, pool.ccx_groups,
+                     pool.physical_cores, excluded_all, affinity);
+}
+
 } // namespace
 
 extern "C" {
@@ -841,6 +939,10 @@ void cpu_moe_pool_start(CpuMoeMailbox* mb, const CpuMoeLayerDesc* layers, int nu
         g_pool->ccx_all_cpus.clear();
         g_pool->ccx_all_cpus.push_back(g_pool->physical_cores);
     }
+    // Reserve the driver/vault housekeeping cores (with SMT siblings) and
+    // intersect every pool with the process CPU mask; pools never get empty.
+    reserve_cpu_cores(*g_pool);
+
     g_pool->num_ccx = static_cast<int>(g_pool->ccx_groups.size());
     if (g_pool->num_ccx > MAX_CCX) {
         g_pool->ccx_groups.resize(MAX_CCX);

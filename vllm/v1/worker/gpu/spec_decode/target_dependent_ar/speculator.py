@@ -44,6 +44,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
         self.inputs_embeds: torch.Tensor | None = None
 
+        # Static prefill padding mask (True = padded row) written by
+        # _prepare_prefill_inputs_kernel and bound into the CUDA graph.
+        self._prefill_is_padding = torch.zeros(
+            self.max_num_tokens, dtype=torch.bool, device=device
+        )
+
     def _hidden_states_rows(self, cudagraph_max: int) -> int:
         # Decode writes one row per request, so the fixed buffer must span at
         # least max_num_reqs rows even when that exceeds the capture size.
@@ -194,6 +200,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             last_sampled,
             next_prefill_tokens,
             self.max_num_reqs,
+            self._prefill_is_padding,
+            self.max_num_tokens,
         )
 
         if self.pcp_manager is not None:
@@ -305,9 +313,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         input_hidden_states: torch.Tensor | None = None,
+        is_padding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
-        is_padding = None
         if self.pcp_manager is not None:
             input_buffers, is_padding = self.pcp_manager.get_draft_input_buffers(
                 self.input_buffers, num_tokens
@@ -393,6 +401,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
             input_hidden_states=input_hidden_states,
+            is_padding=(
+                self._prefill_is_padding[:num_tokens]
+                if self.pcp_manager is None
+                else None
+            ),
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
@@ -485,6 +498,8 @@ def _prepare_prefill_inputs_kernel(
     next_prefill_tokens_ptr,
     num_sampled_ptr,
     num_rejected_ptr,
+    is_padding_ptr,
+    num_tokens_padded,
     query_start_loc_ptr,
     seq_lens_ptr,
     max_num_reqs,
@@ -504,6 +519,22 @@ def _prepare_prefill_inputs_kernel(
     # Get the true query length and next token after accounting for rejected tokens.
     num_rejected = tl.load(num_rejected_ptr + req_idx)
     query_len -= num_rejected
+
+    # Mark real query rows as non-padding and rejected-tail rows as padding.
+    if is_padding_ptr is not None:
+        for i in range(query_start, query_end, BLOCK_SIZE):
+            block = i + tl.arange(0, BLOCK_SIZE)
+            mask = block < query_end
+            is_pad = block >= query_start + query_len
+            tl.store(is_padding_ptr + block, is_pad, mask=mask)
+        if req_idx == (num_reqs - 1):
+            # Pad the remaining rows of the CUDA-graph batch. These rows are
+            # graph-padding and must never reach the MoE router as non-padding.
+            true_val = tl.full((BLOCK_SIZE,), True, dtype=tl.int1)
+            for i in range(query_end, num_tokens_padded, BLOCK_SIZE):
+                block = i + tl.arange(0, BLOCK_SIZE)
+                mask = block < num_tokens_padded
+                tl.store(is_padding_ptr + block, true_val, mask=mask)
 
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     if num_sampled > 0:
@@ -570,6 +601,8 @@ def prepare_prefill_inputs(
     # [max_num_reqs]
     next_prefill_tokens: torch.Tensor,
     max_num_reqs,
+    is_padding: torch.Tensor | None = None,
+    num_tokens_padded: int = 0,
 ) -> torch.Tensor:
     num_reqs = input_batch.num_reqs
     _prepare_prefill_inputs_kernel[(num_reqs,)](
@@ -586,6 +619,8 @@ def prepare_prefill_inputs(
         next_prefill_tokens,
         num_sampled,
         num_rejected,
+        is_padding,
+        num_tokens_padded,
         input_batch.query_start_loc,
         input_batch.seq_lens,
         max_num_reqs,
