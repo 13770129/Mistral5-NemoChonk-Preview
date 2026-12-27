@@ -1711,34 +1711,57 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         """Gated DeltaNet reads no positions. `qkv_gate_input` is wqkv_gate's input:
         hidden_states, or the same tensor pre-quantized."""
         del positions
-        df12_w = getattr(self.wqkv_gate, '_df12_weight', None)
-        if df12_w is not None and isinstance(qkv_gate_input, torch.Tensor):
+        layer_name = _encode_layer_name(self.prefix)
+        fused_df12 = getattr(self, "_df12_wqkv_gate_decay_beta", None)
+        if (
+            fused_df12 is not None
+            and isinstance(qkv_gate_input, torch.Tensor)
+            and qkv_gate_input is hidden_states
+            and not self._use_fused_decode_prep()
+        ):
             from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
                 df12_linear,
             )
-            qkv_gate = df12_linear(qkv_gate_input, df12_w)
-        else:
-            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
-        mixed_qkv, gate = qkv_gate.split(
-            [
-                (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
-                self.output_dim // self.tp_size,
-            ],
-            dim=-1,
-        )
-        layer_name = _encode_layer_name(self.prefix)
-        decay_beta = (
-            torch.ops.vllm.mistral_large5_gdp_decay_beta(
-                hidden_states,
-                layer_name=layer_name,
-                num_outputs=self.local_v_heads * (1 + self.num_householder),
+
+            qkv_gate_db = df12_linear(qkv_gate_input, fused_df12)
+            mixed_qkv, gate, decay, beta = qkv_gate_db.split(
+                [
+                    (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
+                    self.output_dim // self.tp_size,
+                    self.local_v_heads,
+                    self.local_v_heads * self.num_householder,
+                ],
+                dim=-1,
             )
-            if torch.compiler.is_compiling()
-            else self._decay_beta(hidden_states)
-        )
-        decay, beta = decay_beta.split(
-            [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
-        )
+        else:
+            df12_w = getattr(self.wqkv_gate, "_df12_weight", None)
+            if df12_w is not None and isinstance(qkv_gate_input, torch.Tensor):
+                from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+                    df12_linear,
+                )
+
+                qkv_gate = df12_linear(qkv_gate_input, df12_w)
+            else:
+                qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+            mixed_qkv, gate = qkv_gate.split(
+                [
+                    (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
+                    self.output_dim // self.tp_size,
+                ],
+                dim=-1,
+            )
+            decay_beta = (
+                torch.ops.vllm.mistral_large5_gdp_decay_beta(
+                    hidden_states,
+                    layer_name=layer_name,
+                    num_outputs=self.local_v_heads * (1 + self.num_householder),
+                )
+                if torch.compiler.is_compiling()
+                else self._decay_beta(hidden_states)
+            )
+            decay, beta = decay_beta.split(
+                [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
+            )
         # `new_empty` avoids inserting a memset between `wqkv_gate` and
         # `gdn_decode_prep` (which would block PDL overlap); `_forward_core`
         # zeroes any unwritten trailing rows.

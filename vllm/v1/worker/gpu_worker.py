@@ -776,6 +776,13 @@ class Worker(WorkerBase):
             self.model_runner, "extensible_kv_cache", None
         )
         if kv_cache is not None:
+            kv_conn = getattr(self.model_runner, "kv_connector", None)
+            inner_conn = getattr(kv_conn, "kv_connector", kv_conn)
+            conn_worker = getattr(inner_conn, "connector_worker", None)
+            if conn_worker is not None and hasattr(
+                conn_worker, "drain_pending_stores"
+            ):
+                conn_worker.drain_pending_stores()
             kv_cache.reclaim_idle_and_expand()
 
     def _reserve_dbo_workspaces(self) -> None:

@@ -847,6 +847,13 @@ def extend_kv_cache(
         runner.kv_caches_by_layer,
         runner.output_copy_stream,
     )
+    if expert_cache is not None and runner.kv_connector is not None:
+        inner_conn = getattr(
+            runner.kv_connector, "kv_connector", runner.kv_connector
+        )
+        conn_worker = getattr(inner_conn, "connector_worker", None)
+        if conn_worker is not None and hasattr(conn_worker, "_on_gpu_block_ids"):
+            conn_worker._on_gpu_block_ids = kv_cache.ensure_blocks_mapped
 
 
 def measure_kv_cache_bytes(

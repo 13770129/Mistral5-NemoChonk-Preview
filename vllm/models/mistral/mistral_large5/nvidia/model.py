@@ -1630,54 +1630,7 @@ class MistralLarge5ForCausalLM(
                 )
         df12_trunk = os.environ.get('VLLM_DFLOAT11_TRUNK', '').strip().lower()
         if df12_trunk in ('1', 'true', 'all', 'wqkv'):
-            from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
-                compress_bf16_to_df12,
-            )
-            orig_bytes = 0
-            comp_bytes = 0
-            n_comp = 0
-            for layer in self.model.layers:
-                attn = getattr(layer, 'self_attn', None)
-                if not isinstance(attn, MistralGDPAttention):
-                    continue
-                targets = (
-                    (attn.wqkv_gate,)
-                    if df12_trunk == 'wqkv'
-                    else (attn.wqkv_gate, attn.o_proj)
-                )
-                for lin in targets:
-                    if (
-                        getattr(lin, 'tp_size', 1) == 1
-                        and hasattr(lin, 'weight')
-                        and lin.weight.dtype == torch.bfloat16
-                        and lin.weight.ndim == 2
-                        and lin.weight.shape[0] > 0
-                        and lin.weight.shape[1] % 16 == 0
-                    ):
-                        w = lin.weight.data
-                        orig_bytes += w.numel() * 2
-                        df12_w = compress_bf16_to_df12(w)
-                        comp_bytes += df12_w.nbytes
-                        lin._df12_weight = df12_w
-                        lin.weight = nn.Parameter(
-                            torch.empty((0, w.shape[1]), dtype=w.dtype,
-                                       device=w.device),
-                            requires_grad=False,
-                        )
-                        del w
-                        n_comp += 1
-            if n_comp:
-                torch.cuda.empty_cache()
-                logger.info(
-                    'VLLM_DFLOAT11_TRUNK=%s: bit-exact DF12 compressed %d '
-                    'GDN linears %.1f MiB -> %.1f MiB '
-                    '(saved %.1f MiB)',
-                    df12_trunk,
-                    n_comp,
-                    orig_bytes / (1024 * 1024),
-                    comp_bytes / (1024 * 1024),
-                    (orig_bytes - comp_bytes) / (1024 * 1024),
-                )
+            compress_gdp_trunk_df12(self.model.layers, df12_trunk)
         if os.environ.get('VLLM_DFLOAT11_LATENT', '').strip().lower() in (
             '1', 'true', 'yes'
         ):
@@ -1764,6 +1717,148 @@ class MistralLarge5ForCausalLM(
                     saved_bytes / (1024 * 1024),
                 )
         return loaded
+
+
+def compress_gdp_trunk_df12(
+    layers: Iterable[nn.Module],
+    df12_trunk: str,
+    *,
+    fuse_decay_beta: bool | None = None,
+) -> tuple[int, int]:
+    """Compress eligible GDP trunk BF16 linears into bit-exact DF12 format.
+
+    When `fuse_decay_beta` is active (default via
+    `VLLM_DFLOAT11_TRUNK_FUSE_DECAY_BETA=1`), merges each eligible GDP layer's
+    `wqkv_gate` and `w_decay_beta` into one contiguous DF12 linear to eliminate
+    32 small-N GEMM launches and 32 redundant `hidden_states` HBM reads/round.
+    Returns `(n_comp, n_fused_db)`.
+    """
+    from vllm.lora.layers import BaseLayerWithLoRA
+    from vllm.models.mistral.mistral_large5.nvidia.sm86_df12 import (
+        compress_bf16_to_df12,
+    )
+
+    if fuse_decay_beta is None:
+        fuse_decay_beta = os.environ.get(
+            "VLLM_DFLOAT11_TRUNK_FUSE_DECAY_BETA", "1"
+        ).strip().lower() not in ("0", "false", "no")
+
+    orig_bytes = 0
+    comp_bytes = 0
+    n_comp = 0
+    n_fused_db = 0
+    any_cuda = False
+
+    def _is_df12_linear_eligible(lin: nn.Module) -> bool:
+        return (
+            not isinstance(lin, BaseLayerWithLoRA)
+            and getattr(lin, "tp_size", 1) == 1
+            and getattr(lin, "bias", None) is None
+            and hasattr(lin, "weight")
+            and isinstance(lin.weight, torch.Tensor)
+            and lin.weight.dtype == torch.bfloat16
+            and lin.weight.ndim == 2
+            and lin.weight.shape[0] > 0
+            and lin.weight.shape[1] % 16 == 0
+        )
+
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        if not isinstance(attn, MistralGDPAttention):
+            continue
+
+        wqkv = attn.wqkv_gate
+        wdb = attn.w_decay_beta
+        expected_qkv_rows = (
+            attn.q_dim + attn.k_dim + attn.v_dim + attn.output_dim
+        )
+        expected_db_rows = attn.local_v_heads * (1 + attn.num_householder)
+        can_fuse_db = (
+            fuse_decay_beta
+            and not getattr(attn, "ll_bf16_decay_beta", False)
+            and not getattr(attn, "cake_windows", ())
+            and _is_df12_linear_eligible(wqkv)
+            and _is_df12_linear_eligible(wdb)
+            and isinstance(
+                getattr(wqkv, "quant_method", None), UnquantizedLinearMethod
+            )
+            and isinstance(
+                getattr(wdb, "quant_method", None), UnquantizedLinearMethod
+            )
+            and wqkv.weight.device == wdb.weight.device
+            and wqkv.weight.shape[0] == expected_qkv_rows
+            and wdb.weight.shape[0] == expected_db_rows
+            and wqkv.weight.shape[1] == wdb.weight.shape[1]
+        )
+
+        if can_fuse_db:
+            w_qkv = wqkv.weight.data
+            w_db = wdb.weight.data
+            any_cuda = any_cuda or w_qkv.is_cuda
+            w_cat = torch.cat((w_qkv, w_db), dim=0)
+            orig_bytes += (w_qkv.numel() + w_db.numel()) * 2
+            df12_w = compress_bf16_to_df12(w_cat)
+            comp_bytes += df12_w.nbytes
+            attn._df12_wqkv_gate_decay_beta = df12_w
+            wqkv.weight = nn.Parameter(
+                torch.empty(
+                    (0, w_qkv.shape[1]),
+                    dtype=w_qkv.dtype,
+                    device=w_qkv.device,
+                ),
+                requires_grad=False,
+            )
+            wdb.weight = nn.Parameter(
+                torch.empty(
+                    (0, w_db.shape[1]),
+                    dtype=w_db.dtype,
+                    device=w_db.device,
+                ),
+                requires_grad=False,
+            )
+            del w_cat, w_qkv, w_db
+            n_comp += 1
+            n_fused_db += 1
+            rem_targets: tuple[nn.Module, ...] = (
+                () if df12_trunk == "wqkv" else (attn.o_proj,)
+            )
+        else:
+            rem_targets = (
+                (wqkv,) if df12_trunk == "wqkv" else (wqkv, attn.o_proj)
+            )
+
+        for lin in rem_targets:
+            if _is_df12_linear_eligible(lin):
+                w = lin.weight.data
+                any_cuda = any_cuda or w.is_cuda
+                orig_bytes += w.numel() * 2
+                df12_w = compress_bf16_to_df12(w)
+                comp_bytes += df12_w.nbytes
+                lin._df12_weight = df12_w
+                lin.weight = nn.Parameter(
+                    torch.empty(
+                        (0, w.shape[1]), dtype=w.dtype, device=w.device
+                    ),
+                    requires_grad=False,
+                )
+                del w
+                n_comp += 1
+
+    if n_comp:
+        if any_cuda:
+            torch.accelerator.empty_cache()
+        logger.info(
+            "VLLM_DFLOAT11_TRUNK=%s: bit-exact DF12 compressed %d GDN linears "
+            "(%d fused wqkv_gate+w_decay_beta) %.1f MiB -> %.1f MiB "
+            "(saved %.1f MiB)",
+            df12_trunk,
+            n_comp,
+            n_fused_db,
+            orig_bytes / (1024 * 1024),
+            comp_bytes / (1024 * 1024),
+            (orig_bytes - comp_bytes) / (1024 * 1024),
+        )
+    return n_comp, n_fused_db
 
 
 @MULTIMODAL_REGISTRY.register_processor(
