@@ -229,6 +229,7 @@ class HummingCpuMoe:
         self.max_promote = int(os.getenv("VLLM_HUMMING_CPU_PROMOTE_MAX", "2"))
         self.hit_bonus = int(os.getenv('VLLM_HUMMING_HIT_BONUS', '64'))
         self.max_bonus = int(os.getenv('VLLM_HUMMING_MAX_BONUS', '448'))
+        self.fused_align = os.getenv('VLLM_HUMMING_FUSED_ALIGN', '0') == '1'
 
         dev_ptr = ctypes.c_void_p()
         host_ptr = self.lib.cuda_moe_alloc_mailbox(ctypes.byref(dev_ptr))
@@ -312,14 +313,14 @@ class HummingCpuMoe:
         hit_ids = self.hit_topk_buf[: M * topk].view(M, topk)
         self._last_fused = None
         fused = None
-        if moe_block_size > 0 and num_experts <= 1024:
+        if self.fused_align and moe_block_size > 0 and num_experts <= 1024:
             fused = self._get_fused_bufs(
                 num_experts, M, topk, moe_block_size, w2_block_size
             )
         stream = torch.cuda.current_stream(self.device).cuda_stream
         launch = (
             self.lib.cuda_moe_launch_dispatch_fused
-            if fused is not None
+            if fused is not None and self.fused_align
             else self.lib.cuda_moe_launch_dispatch
         )
         launch(
@@ -350,7 +351,7 @@ class HummingCpuMoe:
                     fused[3].data_ptr(), fused[4].data_ptr(),
                     fused[5].data_ptr(),
                 )
-                if fused is not None
+                if fused is not None and self.fused_align
                 else ()
             ),
             stream,

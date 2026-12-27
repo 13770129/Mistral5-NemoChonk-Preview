@@ -202,6 +202,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.max_num_reqs,
             getattr(self, "_prefill_is_padding", None),
             getattr(self, "max_num_tokens", 0),
+            getattr(
+                getattr(getattr(self, "model", None), "config", None),
+                "num_hidden_layers", None) == 1,
         )
 
         if self.pcp_manager is not None:
@@ -505,6 +508,7 @@ def _prepare_prefill_inputs_kernel(
     seq_lens_ptr,
     max_num_reqs,
     BLOCK_SIZE: tl.constexpr,
+    MASK_NON_FINAL: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     num_reqs = tl.num_programs(0)
@@ -523,11 +527,25 @@ def _prepare_prefill_inputs_kernel(
 
     # Mark real query rows as non-padding and rejected-tail rows as padding.
     if is_padding_ptr is not None:
-        for i in range(query_start, query_end, BLOCK_SIZE):
-            block = i + tl.arange(0, BLOCK_SIZE)
-            mask = block < query_end
-            is_pad = block >= query_start + query_len
-            tl.store(is_padding_ptr + block, is_pad, mask=mask)
+        if MASK_NON_FINAL:
+            # 1-layer MTP drafter: only the final row of each request is
+            # ever sampled; mark intermediate rows (incl. chunked-prefill
+            # chunks with no sampled token) as padding.
+            ns = tl.load(num_sampled_ptr + req_idx)
+            for i in range(query_start, query_end, BLOCK_SIZE):
+                block = i + tl.arange(0, BLOCK_SIZE)
+                mask = block < query_end
+                tl.store(is_padding_ptr + block,
+                         ((block >= query_start + query_len)
+                          | (block != (query_start + query_len - 1))
+                          | (ns == 0)),
+                         mask=mask)
+        else:
+            for i in range(query_start, query_end, BLOCK_SIZE):
+                block = i + tl.arange(0, BLOCK_SIZE)
+                mask = block < query_end
+                is_pad = block >= query_start + query_len
+                tl.store(is_padding_ptr + block, is_pad, mask=mask)
         if req_idx == (num_reqs - 1):
             # Pad the remaining rows of the CUDA-graph batch. These rows are
             # graph-padding and must never reach the MoE router as non-padding.
@@ -604,6 +622,7 @@ def prepare_prefill_inputs(
     max_num_reqs,
     is_padding: torch.Tensor | None = None,
     num_tokens_padded: int = 0,
+    mask_non_final: bool = False,
 ) -> torch.Tensor:
     num_reqs = input_batch.num_reqs
     _prepare_prefill_inputs_kernel[(num_reqs,)](
@@ -626,6 +645,7 @@ def prepare_prefill_inputs(
         input_batch.seq_lens,
         max_num_reqs,
         BLOCK_SIZE=1024,
+        MASK_NON_FINAL=mask_non_final,
     )
     return last_token_indices
 

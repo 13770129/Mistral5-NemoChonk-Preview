@@ -492,3 +492,8 @@ def triton_fp8_indexer_decode_topk(
     if not direct:
         out.copy_(topk_indices)
     return topk_indices_buffer
+
+
+def dsa_dense_bypass_enabled() -> bool:
+    import os
+    return os.environ.get("VLLM_DSA_DENSE_WINDOW_BYPASS", "1") == "1"
