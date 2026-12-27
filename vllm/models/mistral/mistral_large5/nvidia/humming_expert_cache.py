@@ -290,9 +290,13 @@ class HummingExpertCache:
         self._prefill_prefetch_enabled = os.getenv(
             "VLLM_HUMMING_PREFILL_PREFETCH", "0"
         ).strip().lower() not in ("0", "false", "no")
-        self._retain_min_tokens = max(
-            0, int(os.getenv("VLLM_HUMMING_PREFILL_RETAIN_MIN_TOKENS", "8"))
-        )
+        try:
+            retain_min_tokens = int(
+                os.getenv("VLLM_HUMMING_PREFILL_RETAIN_MIN_TOKENS", "8")
+            )
+        except ValueError:
+            retain_min_tokens = 8
+        self._retain_min_tokens = max(0, retain_min_tokens)
         self._async_promo_enabled = os.getenv("VLLM_HUMMING_ASYNC_PROMO", "1").strip().lower() not in ("0", "false", "no")
         self._oracle = None
         if os.getenv("VLLM_HUMMING_ORACLE", "0").strip().lower() in (

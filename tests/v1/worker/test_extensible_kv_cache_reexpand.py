@@ -54,6 +54,7 @@ def make_cache(peak=4352, current=1728, mapped_len=4096):
     cache._test_min_committed_blocks = 1
     cache.reserved_headroom_bytes = 0
     cache.torch_reserve_growth_bytes = 0
+    cache.num_committed_blocks = 1024
     return cache
 
 
@@ -140,6 +141,7 @@ def make_core(enabled=True, has_requests=False, reset_ok=True,
     core._elastic_reexpand_last = cooldown
     core.scheduler = FakeScheduler(has_requests, reset_ok)
     core.model_executor = FakeExecutor(shrunk)
+    core.is_sleeping = lambda: False
     return core
 
 

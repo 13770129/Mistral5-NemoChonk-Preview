@@ -1119,7 +1119,7 @@ class EngineCore:
         peak; the worker performs the actual reclaim after the
         prefix cache is reset, so no block table references an
         unmapped block."""
-        if not self._elastic_reexpand_enabled:
+        if not self._elastic_reexpand_enabled or self.is_sleeping():
             return
         now = time.monotonic()
         if now - self._elastic_reexpand_last < 300:

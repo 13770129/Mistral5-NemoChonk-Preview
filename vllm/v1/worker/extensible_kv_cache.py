@@ -330,6 +330,10 @@ class ExtensibleKVCache:
         )
         torch.accelerator.synchronize()
         self.buffer.release_physical()
+        self.buffer._committed = [
+            self.num_committed_blocks * stride
+            for stride in self.segment_strides
+        ]
         for seg_off, stride in zip(
             self.segment_offsets, self.segment_strides
         ):

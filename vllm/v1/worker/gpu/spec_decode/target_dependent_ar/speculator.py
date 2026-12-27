@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from typing import Any
 
 import torch
@@ -48,6 +49,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # _prepare_prefill_inputs_kernel and bound into the CUDA graph.
         self._prefill_is_padding = torch.zeros(
             self.max_num_tokens, dtype=torch.bool, device=device
+        )
+        self._mtp_prefill_row_bypass = (
+            os.environ.get("VLLM_MTP_PREFILL_ROW_BYPASS", "1")
+            .strip().lower() not in ("0", "false", "no")
         )
 
     def _hidden_states_rows(self, cudagraph_max: int) -> int:
@@ -280,6 +285,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 mm_inputs=mm_inputs,
                 input_hidden_states=input_hidden_states,
                 skip_sample=num_speculative_tokens == 0,
+                allow_kv_only_bypass=True,
             )
         self.on_prefill_end(num_reqs)
 
@@ -387,6 +393,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         input_hidden_states: torch.Tensor | None = None,
         skip_sample: bool = False,
+        allow_kv_only_bypass: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
@@ -395,22 +402,57 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # position before the sampled token, so the net adjustment is +1.
         sample_src_positions = positions + 1
         idx_mapping = self.idx_mapping[:num_reqs]
+        setter = getattr(
+            getattr(self, "model", None),
+            "set_kv_only_last_token_indices", None,
+        )
+        kv_only_bypass = (
+            allow_kv_only_bypass
+            and getattr(self, "_mtp_prefill_row_bypass", False)
+            and cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and self.pcp_manager is None
+            and setter is not None
+            and getattr(
+                getattr(getattr(self, "model", None), "config", None),
+                "num_hidden_layers", None,
+            ) == 1
+        )
+        if kv_only_bypass:
+            setter(
+                last_token_indices if not skip_sample
+                else last_token_indices[:0]
+            )
 
-        last_hidden_states, hidden_states = self._run_model(
-            num_tokens,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp=num_tokens_across_dp,
-            cudagraph_runtime_mode=cudagraph_runtime_mode,
-            mm_inputs=mm_inputs,
-            input_hidden_states=input_hidden_states,
-            is_padding=(
+        if kv_only_bypass:
+            prefill_is_padding = getattr(
+                self, "_prefill_is_padding", None
+            )
+            is_padding = (
+                None if skip_sample else prefill_is_padding[last_token_indices]
+                if prefill_is_padding is not None else None
+            )
+        else:
+            is_padding = (
                 getattr(self, "_prefill_is_padding", None)[:num_tokens]
                 if self.pcp_manager is None
                 and getattr(self, "_prefill_is_padding", None) is not None
                 else None
-            ),
-        )
+            )
+
+        try:
+            last_hidden_states, hidden_states = self._run_model(
+                num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                mm_inputs=mm_inputs,
+                input_hidden_states=input_hidden_states,
+                is_padding=is_padding,
+            )
+        finally:
+            if kv_only_bypass:
+                setter(None)
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
                 last_hidden_states, hidden_states
@@ -419,7 +461,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             # No drafts are needed; this pass only keeps the drafter KV in sync.
             return
 
-        sample_hidden_states = last_hidden_states[last_token_indices]
+        if kv_only_bypass:
+            sample_hidden_states = last_hidden_states
+        else:
+            sample_hidden_states = last_hidden_states[last_token_indices]
         self.draft_tokens[:num_reqs, 0] = self.sample_draft(
             sample_hidden_states,
             sample_src_positions,
@@ -429,7 +474,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.current_draft_step,
             self.draft_logits,
         )
-        if last_hidden_states is hidden_states:
+        if kv_only_bypass:
+            if last_hidden_states is hidden_states:
+                self.hidden_states[:num_reqs] = sample_hidden_states
+            else:
+                self.hidden_states[:num_reqs] = hidden_states
+        elif last_hidden_states is hidden_states:
             self.hidden_states[:num_reqs] = sample_hidden_states
         else:
             self.hidden_states[:num_reqs] = hidden_states[last_token_indices]

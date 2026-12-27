@@ -230,6 +230,10 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
             )
 
+    def set_kv_only_final_rows(self, indices: torch.Tensor | None) -> None:
+        self._kv_only_final_rows = indices
+        self.self_attn.set_kv_only_final_rows(indices)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -243,6 +247,13 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
 
         shortcut_in = residual if self.has_shortcut else None
         attn_out = self.self_attn(normed_attn)
+        indices = getattr(self, "_kv_only_final_rows", None)
+        if indices is not None:
+            residual = residual[indices]
+            if shortcut_in is not None:
+                shortcut_in = shortcut_in[indices]
+        if indices is not None and indices.numel() == 0:
+            return hidden_states[:0], residual
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
@@ -358,6 +369,19 @@ class MistralLarge5MTPModel(nn.Module):
         for layer in self.layers.values():
             layer.self_attn.skip_topk = skip
 
+    def set_kv_only_last_token_indices(self,
+                                        indices: torch.Tensor | None) -> None:
+        self._kv_only_last_token_indices = indices
+        self._layer_sliced = False
+        if indices is None:
+            for layer in self.layers.values():
+                layer.set_kv_only_final_rows(None)
+            return
+        if self.config.num_hidden_layers == 1:
+            layer = self.layers[str(self.layer_offset)]
+            layer.set_kv_only_final_rows(indices)
+            self._layer_sliced = True
+
     def compact_topk_indices(self, slot_ids: torch.Tensor) -> None:
         num_slots = slot_ids.numel()
         if num_slots == 0:
@@ -394,6 +418,14 @@ class MistralLarge5MTPModel(nn.Module):
         for i in range(self.config.num_hidden_layers):
             layer = self.layers[str(self.layer_offset + i)]
             x, residual = layer(x, residual)
+        indices = getattr(self, "_kv_only_last_token_indices", None)
+        if indices is not None and residual is not None and not getattr(
+            self, "_layer_sliced", False
+        ):
+            x = x[indices]
+            residual = residual[indices]
+        if x.shape[0] == 0:
+            return x
         if residual is not None:
             x, _ = self.norm(x, residual)
         else:
@@ -537,6 +569,10 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
+
+    def set_kv_only_last_token_indices(self,
+                                        indices: torch.Tensor | None) -> None:
+        self.model.set_kv_only_last_token_indices(indices)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         split = getattr(self.lm_head, "_df12_split", None)

@@ -821,6 +821,11 @@ class MistralSparseMQAAttention(nn.Module):
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
 
+    def set_kv_only_final_rows(self, indices: torch.Tensor | None) -> None:
+        """Restrict the o_proj tail to these final rows (state-carrying
+        indexer/KV-write paths still run for all rows)."""
+        self._kv_only_final_rows = indices
+
     def forward(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
@@ -837,5 +842,10 @@ class MistralSparseMQAAttention(nn.Module):
             assert isinstance(indexer_input, torch.Tensor)
             self.indexer(indexer_input)
         attn_output = self.attn(query, key, value)
+        indices = getattr(self, "_kv_only_final_rows", None)
+        if indices is not None:
+            if indices.numel() == 0:
+                return attn_output[:0]
+            attn_output = attn_output[indices]
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output
