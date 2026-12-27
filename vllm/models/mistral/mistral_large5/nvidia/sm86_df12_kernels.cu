@@ -23,8 +23,69 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
+
+__device__ __forceinline__ uint4 ldcs_u4(const void* ptr) {
+#if __CUDA_ARCH__ >= 700
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr));
+  return v;
+#else
+  return __ldg(reinterpret_cast<const uint4*>(ptr));
+#endif
+}
+
+__device__ __forceinline__ uint2 ldcs_u2(const void* ptr) {
+#if __CUDA_ARCH__ >= 700
+  uint2 v;
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+               : "=r"(v.x), "=r"(v.y)
+               : "l"(ptr));
+  return v;
+#else
+  return __ldg(reinterpret_cast<const uint2*>(ptr));
+#endif
+}
+
+// Fast contiguous-window DF12 decode directly into FP32 bits.
+// Caller guarantees 0 <= base_exp <= 241 (base_shifted = base_exp << 23),
+// so for nib in [0, 14], base_exp + nib <= 255 fits cleanly in bits [30:23].
+__device__ __forceinline__ float df12_contig_fast_f32(
+    uint32_t sm_b, uint32_t nib, uint32_t base_shifted) {
+  const uint32_t bits = ((sm_b & 0x80u) << 24) | ((sm_b & 0x7Fu) << 16) |
+                        (base_shifted + (nib << 23));
+  return (nib == 15u) ? 0.0f : __uint_as_float(bits);
+}
+
+__device__ __forceinline__ void decode16_contig_f32(
+    uint4 sm4, uint2 nib2, uint32_t base_shifted, float w[16]) {
+  const uint32_t sw[4] = {sm4.x, sm4.y, sm4.z, sm4.w};
+  const uint32_t nw[4] = {nib2.x & 0xFFFFu, nib2.x >> 16,
+                          nib2.y & 0xFFFFu, nib2.y >> 16};
+#pragma unroll
+  for (int g = 0; g < 4; ++g) {
+    const uint32_t s = sw[g];
+    const uint32_t n = nw[g];
+    w[g * 4 + 0] = df12_contig_fast_f32(s & 0xFFu, n & 0xFu, base_shifted);
+    w[g * 4 + 1] =
+        df12_contig_fast_f32((s >> 8) & 0xFFu, (n >> 4) & 0xFu, base_shifted);
+    w[g * 4 + 2] =
+        df12_contig_fast_f32((s >> 16) & 0xFFu, (n >> 8) & 0xFu, base_shifted);
+    w[g * 4 + 3] = df12_contig_fast_f32(s >> 24, (n >> 12) & 0xFu, base_shifted);
+  }
+}
+
+static bool use_df12_fast_gemv() {
+  const char* env = std::getenv("VLLM_SM86_DF12_V2");
+  if (!env || env[0] == '\0') {
+    return true;
+  }
+  return !(env[0] == '0' && env[1] == '\0');
+}
 
 // True iff any of the eight 4-bit nibbles in w equals 15 (0xF).
 __device__ __forceinline__ bool has_nibble_15(uint32_t w) {
@@ -159,9 +220,8 @@ __global__ void sm86_df12_dequant_kernel_contig(
   uint16_t* out_row = out_bf16 + (int64_t)row * K;
 
   for (int c = lane * 16; c < K; c += 512) {
-    const uint4 sm4 = __ldg(reinterpret_cast<const uint4*>(sm_row + c));
-    const uint2 nib2 =
-        __ldg(reinterpret_cast<const uint2*>(exp_row + (c >> 1)));
+    const uint4 sm4 = ldcs_u4(sm_row + c);
+    const uint2 nib2 = ldcs_u2(exp_row + (c >> 1));
 
     uint16_t v16[16];
 #pragma unroll
@@ -386,6 +446,215 @@ __global__ void sm86_df12_gemv_kernel_contig(
   }
 }
 
+// Fast 1-row/warp streaming-load (__ldcs) contiguous-window GEMV.
+// Bit-for-bit identical FMA order to sm86_df12_gemv_kernel_contig; keeps x
+// resident in L1/L2 while streaming weights evict-first and pre-decoding into
+// FP32 registers once across all BM tokens.
+template <int BM>
+__global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_1r_cs(
+    const __nv_bfloat16* __restrict__ x_bf16, const uint8_t* __restrict__ sm_u8,
+    const uint8_t* __restrict__ exp_nib, const int32_t* __restrict__ esc_row_ptr,
+    const uint16_t* __restrict__ esc_col_idx,
+    const uint8_t* __restrict__ esc_exp_u8,
+    __nv_bfloat16* __restrict__ out_bf16, int M, int N, int K, int base_exp) {
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (row >= N) {
+    return;
+  }
+  const int lane = threadIdx.x & 31;
+  const uint32_t base_shifted = static_cast<uint32_t>(base_exp) << 23;
+
+  const int esc_lo = esc_row_ptr[row];
+  const int esc_hi = esc_row_ptr[row + 1];
+
+  float acc[BM] = {0.0f};
+
+  const uint8_t* sm_row = sm_u8 + (int64_t)row * K;
+  const uint8_t* exp_row = exp_nib + (int64_t)row * (K >> 1);
+
+  for (int c = lane * 16; c < K; c += 512) {
+    const uint4 sm4 = ldcs_u4(sm_row + c);
+    const uint2 nib2 = ldcs_u2(exp_row + (c >> 1));
+
+    float wf[16];
+    decode16_contig_f32(sm4, nib2, base_shifted, wf);
+
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
+        const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+        const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+        const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
+                                ay.x, ay.y, ay.z, ay.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 f0 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
+          const float2 f1 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
+          acc[m] += wf[2 * i] * f0.x;
+          acc[m] += wf[8 + 2 * i] * f1.x;
+          acc[m] += wf[2 * i + 1] * f0.y;
+          acc[m] += wf[8 + 2 * i + 1] * f1.y;
+        }
+      }
+    }
+  }
+
+  for (int e = esc_lo + lane; e < esc_hi; e += 32) {
+    const int col = esc_col_idx[e];
+    const float w = df12_to_f32(__ldg(sm_row + col), esc_exp_u8[e]);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+        acc[m] += w * __uint_as_float(
+                          (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                          << 16);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < BM; ++m) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
+    }
+  }
+
+  if (lane == 0) {
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        out_bf16[(int64_t)m * N + row] = __float2bfloat16(acc[m]);
+      }
+    }
+  }
+}
+
+// Fast 2-rows/warp streaming-load (__ldcs) contiguous-window GEMV for large N
+// (N >= 1536, BM <= 4): halves x_bf16 loads and doubles per-warp weight MLP
+// with zero spills and bit-identical accumulation order.
+template <int BM>
+__global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_2r_cs(
+    const __nv_bfloat16* __restrict__ x_bf16, const uint8_t* __restrict__ sm_u8,
+    const uint8_t* __restrict__ exp_nib, const int32_t* __restrict__ esc_row_ptr,
+    const uint16_t* __restrict__ esc_col_idx,
+    const uint8_t* __restrict__ esc_exp_u8,
+    __nv_bfloat16* __restrict__ out_bf16, int M, int N, int K, int base_exp) {
+  const int warp = threadIdx.x >> 5;
+  const int row0 = (blockIdx.x * 4 + warp) * 2;
+  if (row0 >= N) {
+    return;
+  }
+  const int row1 = row0 + 1;
+  const bool has1 = (row1 < N);
+  const int lane = threadIdx.x & 31;
+  const uint32_t base_shifted = static_cast<uint32_t>(base_exp) << 23;
+
+  float acc0[BM] = {0.0f};
+  float acc1[BM] = {0.0f};
+
+  const uint8_t* sm0 = sm_u8 + (int64_t)row0 * K;
+  const uint8_t* ex0 = exp_nib + (int64_t)row0 * (K >> 1);
+  const uint8_t* sm1 = has1 ? (sm_u8 + (int64_t)row1 * K) : sm0;
+  const uint8_t* ex1 = has1 ? (exp_nib + (int64_t)row1 * (K >> 1)) : ex0;
+
+  for (int c = lane * 16; c < K; c += 512) {
+    const uint4 s0 = ldcs_u4(sm0 + c);
+    const uint2 n0 = ldcs_u2(ex0 + (c >> 1));
+    const uint4 s1 = ldcs_u4(sm1 + c);
+    const uint2 n1 = ldcs_u2(ex1 + (c >> 1));
+
+    float w0[16];
+    float w1[16];
+    decode16_contig_f32(s0, n0, base_shifted, w0);
+    decode16_contig_f32(s1, n1, base_shifted, w1);
+
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
+        const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+        const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+        const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
+                                ay.x, ay.y, ay.z, ay.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 f0 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
+          const float2 f1 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
+          acc0[m] += w0[2 * i] * f0.x;
+          acc0[m] += w0[8 + 2 * i] * f1.x;
+          acc0[m] += w0[2 * i + 1] * f0.y;
+          acc0[m] += w0[8 + 2 * i + 1] * f1.y;
+          acc1[m] += w1[2 * i] * f0.x;
+          acc1[m] += w1[8 + 2 * i] * f1.x;
+          acc1[m] += w1[2 * i + 1] * f0.y;
+          acc1[m] += w1[8 + 2 * i + 1] * f1.y;
+        }
+      }
+    }
+  }
+
+  const int esc0_lo = esc_row_ptr[row0];
+  const int esc0_hi = esc_row_ptr[row0 + 1];
+  for (int e = esc0_lo + lane; e < esc0_hi; e += 32) {
+    const int col = esc_col_idx[e];
+    const float w = df12_to_f32(__ldg(sm0 + col), esc_exp_u8[e]);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+        acc0[m] += w * __uint_as_float(
+                           (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                           << 16);
+      }
+    }
+  }
+  if (has1) {
+    const int esc1_lo = esc_row_ptr[row1];
+    const int esc1_hi = esc_row_ptr[row1 + 1];
+    for (int e = esc1_lo + lane; e < esc1_hi; e += 32) {
+      const int col = esc_col_idx[e];
+      const float w = df12_to_f32(__ldg(sm1 + col), esc_exp_u8[e]);
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+          const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+          acc1[m] += w * __uint_as_float(
+                             (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                             << 16);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < BM; ++m) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      acc0[m] += __shfl_down_sync(0xffffffff, acc0[m], off);
+      acc1[m] += __shfl_down_sync(0xffffffff, acc1[m], off);
+    }
+  }
+
+  if (lane == 0) {
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        out_bf16[(int64_t)m * N + row0] = __float2bfloat16(acc0[m]);
+        if (has1) {
+          out_bf16[(int64_t)m * N + row1] = __float2bfloat16(acc1[m]);
+        }
+      }
+    }
+  }
+}
+
 template <int BM>
 static int launch_gemv_tile(cudaStream_t st, int grid,
                             const __nv_bfloat16* x, const uint8_t* sm,
@@ -396,9 +665,21 @@ static int launch_gemv_tile(cudaStream_t st, int grid,
                             __nv_bfloat16* out, int M, int N, int K,
                             int exp_base) {
   if (exp_base >= 0) {
-    sm86_df12_gemv_kernel_contig<BM><<<grid, 128, 0, st>>>(
-        x, sm, nib, lut, esc_ptr, esc_col, esc_exp, out, M, N, K,
-        exp_base);
+    if (use_df12_fast_gemv()) {
+      if constexpr (BM <= 4) {
+        if (N >= 1536) {
+          const int grid2 = (N + 7) / 8;
+          sm86_df12_gemv_kernel_contig_2r_cs<BM><<<grid2, 128, 0, st>>>(
+              x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
+          return cudaGetLastError() == cudaSuccess ? 0 : -2;
+        }
+      }
+      sm86_df12_gemv_kernel_contig_1r_cs<BM><<<grid, 128, 0, st>>>(
+          x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
+    } else {
+      sm86_df12_gemv_kernel_contig<BM><<<grid, 128, 0, st>>>(
+          x, sm, nib, lut, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
+    }
   } else {
     sm86_df12_gemv_kernel<BM><<<grid, 128, 0, st>>>(
         x, sm, nib, lut, esc_ptr, esc_col, esc_exp, out, M, N, K);
