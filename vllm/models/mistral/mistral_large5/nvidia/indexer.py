@@ -692,6 +692,30 @@ class MistralLarge5Indexer(nn.Module):
             skip_topk_buffer_clear=self.use_fused_fp8,
         )
 
+    def write_k_norm_cache_only(self, hidden_states: torch.Tensor) -> None:
+        """Write only the paged indexer-K cache (LayerNorm + FP8 quant).
+
+        Used when an MTP prefill chunk has zero final rows: the DSA
+        logits/topk computation and query projections are skipped, but this
+        state is still required by later final-row chunks."""
+        kw, _ = self.wk_weights_proj(hidden_states)
+        k, _ = kw.split([self.head_dim, self.n_heads], dim=-1)
+        if self.use_fused_fp8 or self.use_sm80_fp8_cache:
+            assert self.k_norm.weight is not None and self.k_norm.bias is not None
+            torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+                k,
+                self.k_norm.weight,
+                self.k_norm.bias,
+                float(self.k_norm.eps),
+                self.k_cache.kv_cache,
+                _encode_layer_name(self.k_cache.prefix),
+                self.k_amax_floor,
+            )
+        else:
+            # Fused default path has no separable cache write; run the full
+            # indexer (correct, just not reduced).
+            self.forward(hidden_states)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q_in = self.q_input_norm(hidden_states)
         q, _ = self.wq_b(q_in)

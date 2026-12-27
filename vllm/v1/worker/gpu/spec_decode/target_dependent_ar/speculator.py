@@ -413,16 +413,14 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             and self.pcp_manager is None
             and setter is not None
             and getattr(
+                getattr(getattr(self, "model", None), "model", None),
+                "do_not_compile", True,
+            )
+            and getattr(
                 getattr(getattr(self, "model", None), "config", None),
                 "num_hidden_layers", None,
             ) == 1
         )
-        if kv_only_bypass:
-            setter(
-                last_token_indices if not skip_sample
-                else last_token_indices[:0]
-            )
-
         if kv_only_bypass:
             prefill_is_padding = getattr(
                 self, "_prefill_is_padding", None
@@ -440,6 +438,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
 
         try:
+            if kv_only_bypass:
+                setter(
+                    last_token_indices if not skip_sample
+                    else last_token_indices[:0]
+                )
             last_hidden_states, hidden_states = self._run_model(
                 num_tokens,
                 attn_metadata,

@@ -26,6 +26,7 @@ partial outputs (see `SparseMQAImpl._forward_dcp`).
 """
 
 import functools
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, cast
 
@@ -40,6 +41,9 @@ from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import (
+    unified_kv_cache_update,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.models.mistral.mistral_large5.nvidia.indexer import MistralLarge5Indexer
@@ -820,6 +824,10 @@ class MistralSparseMQAAttention(nn.Module):
         self.attn.register_buffer(
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
+        self._kv_only_dsa_skip_enabled = (
+            os.environ.get("VLLM_DSA_KV_ONLY_SKIP", "1")
+            .strip().lower() not in ("0", "false", "no")
+        )
 
     def set_kv_only_final_rows(self, indices: torch.Tensor | None) -> None:
         """Restrict the o_proj tail to these final rows (state-carrying
@@ -833,6 +841,42 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+        indices = getattr(self, "_kv_only_final_rows", None)
+        if indices is not None and indices.numel() == 0:
+            if (
+                getattr(self, "_kv_only_dsa_skip_enabled", True)
+                and self.indexer is not None
+            ):
+                indexer_input = (
+                    normed_hidden_states
+                    if normed_hidden_states is not None
+                    else hidden_states
+                )
+                assert isinstance(indexer_input, torch.Tensor)
+                if not self.skip_topk:
+                    self.indexer.write_k_norm_cache_only(indexer_input)
+                if (
+                    not self.attn.attn_backend.forward_includes_kv_cache_update
+                    and self.attn.kv_sharing_target_layer_name is None
+                ):
+                    unified_kv_cache_update(
+                        key.view(-1, self.attn.num_kv_heads,
+                                 self.attn.head_size),
+                        value.view(-1, self.attn.num_kv_heads,
+                                   self.attn.head_size_v),
+                        self.attn.layer_name,
+                    )
+                return query[:0]
+            if self.indexer is not None and not self.skip_topk:
+                indexer_input = (
+                    normed_hidden_states
+                    if normed_hidden_states is not None
+                    else hidden_states
+                )
+                assert isinstance(indexer_input, torch.Tensor)
+                self.indexer(indexer_input)
+            attn_output = self.attn(query, key, value)
+            return attn_output[:0]
         if self.indexer is not None and not self.skip_topk:
             indexer_input = (
                 normed_hidden_states
@@ -842,10 +886,7 @@ class MistralSparseMQAAttention(nn.Module):
             assert isinstance(indexer_input, torch.Tensor)
             self.indexer(indexer_input)
         attn_output = self.attn(query, key, value)
-        indices = getattr(self, "_kv_only_final_rows", None)
         if indices is not None:
-            if indices.numel() == 0:
-                return attn_output[:0]
             attn_output = attn_output[indices]
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output
