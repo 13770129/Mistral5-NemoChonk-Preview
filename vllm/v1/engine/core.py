@@ -151,6 +151,14 @@ class EngineCore:
         self._checkpoint_release_weights = False
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
+        self._elastic_reexpand_enabled = (
+            vllm_config.cache_config.enable_extensible_kv_cache
+            and os.getenv(
+                "VLLM_ELASTIC_REEXPAND", "1"
+            ).strip().lower()
+            not in ("0", "false", "no")
+        )
+        self._elastic_reexpand_last = -float("inf")
 
         # plugins need to be loaded at the engine/scheduler level too
         from vllm.plugins import load_general_plugins
@@ -705,6 +713,8 @@ class EngineCore:
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
+            if getattr(self, "batch_queue", None) is None:
+                self._maybe_reclaim_elastic_kv_cache()
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
@@ -1099,6 +1109,33 @@ class EngineCore:
         self.scheduler.set_pause_state(PauseState.UNPAUSED)
         if self._checkpoint_state == CheckpointState.RESTORING:
             self._checkpoint_state = CheckpointState.RUNNING
+
+    def _maybe_reclaim_elastic_kv_cache(self) -> None:
+        """Regrow the elastic expert cache after a burst shrunk
+        it.
+
+        Fires on a drain edge, throttled by a cooldown, and
+        only when a worker reports the expert cache below its
+        peak; the worker performs the actual reclaim after the
+        prefix cache is reset, so no block table references an
+        unmapped block."""
+        if not self._elastic_reexpand_enabled:
+            return
+        now = time.monotonic()
+        if now - self._elastic_reexpand_last < 300:
+            return
+        result = self.model_executor.collective_rpc(
+            "should_reclaim_elastic_kv_cache")
+        shrunk = any(result) if isinstance(
+            result, (list, tuple)
+        ) else bool(result)
+        if not shrunk:
+            return
+        self._elastic_reexpand_last = now
+        if not self.scheduler.reset_prefix_cache():
+            return
+        self.model_executor.collective_rpc(
+            "reclaim_elastic_kv_cache")
 
     def _set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Tell the workers whether their extensible KV cache holds nothing to
@@ -1931,6 +1968,8 @@ class EngineCoreProc(EngineCore):
         if idle == self._reported_idle:
             return
         self._reported_idle = idle
+        if idle:
+            self._maybe_reclaim_elastic_kv_cache()
         if (
             self.vllm_config.observability_config.enable_logging_iteration_details
             and (stats := self.scheduler.make_stats()) is not None

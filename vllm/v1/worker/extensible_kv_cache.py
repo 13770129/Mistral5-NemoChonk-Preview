@@ -301,6 +301,52 @@ class ExtensibleKVCache:
         self._highctx_min_mapped_bytes = int(1.25 * 1024**3)
         self._elastic_expert_cache = expert_cache
 
+    def should_reclaim_elastic_kv_cache(self) -> bool:
+        """Whether the elastic expert cache is below its
+        post-boot peak."""
+        expert = self._elastic_expert_cache
+        return expert is not None and getattr(
+            expert, "active_slots", 0
+        ) < getattr(expert, "_peak_active_slots", 0)
+
+    def reclaim_idle_and_expand(self) -> None:
+        """Release KV granules above the committed minimum
+        and regrow the expert cache after a burst shrunk it.
+
+        Only the engine core calls this, after the scheduler
+        drained and the prefix cache was reset, so no live
+        block table references an unmapped block. Mirrors the
+        map sequence of `enable_elastic_sharing`."""
+        expert = self._elastic_expert_cache
+        mapped = self._elastic_block_mapped
+        if mapped is None or expert is None:
+            return
+        if getattr(expert, "active_slots", 0) >= getattr(
+            expert, "_peak_active_slots", 0
+        ):
+            return
+        initial = min(
+            len(mapped), max(self.min_committed_blocks, 32)
+        )
+        torch.accelerator.synchronize()
+        self.buffer.release_physical()
+        for seg_off, stride in zip(
+            self.segment_offsets, self.segment_strides
+        ):
+            self.buffer.ensure_byte_range_mapped(
+                seg_off, seg_off + initial * stride, zero_new=True
+            )
+        mapped[:] = b"\x00" * len(mapped)
+        mapped[:initial] = b"\x01" * initial
+        torch.accelerator.empty_cache()
+        transient = max(
+            self.reserved_headroom_bytes, self.torch_reserve_growth_bytes
+        )
+        expert.elastic_grow_to_available(
+            reserve_bytes=transient + (512 << 20),
+            max_vram_target_bytes=getattr(expert, "_vram_target_b", 0),
+        )
+
     def _effective_headroom(self, base_headroom: int,
                             mapped_kv_bytes: int) -> int:
         """Raise the eviction headroom once mapped KV bytes are deep enough.

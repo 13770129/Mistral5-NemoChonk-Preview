@@ -112,11 +112,13 @@ class HummingExpertCache:
             self.pool_s2 = self._vmm_pool.pool_s2
             self.n_slots = self._vmm_pool.max_slots
             self.active_slots = self._vmm_pool.active_slots
+            self._peak_active_slots = self.active_slots
             register_elastic_cache(device.index or 0, self)
         else:
             self._vmm_pool = None
             self.n_slots = int(n_slots)
             self.active_slots = int(n_slots)
+            self._peak_active_slots = self.active_slots
             self.pool_w13 = torch.empty((self.n_slots, *w13_0.shape[1:]), dtype=w13_0.dtype, device=device)
             self.pool_w2 = torch.empty((self.n_slots, *w2_0.shape[1:]), dtype=w2_0.dtype, device=device)
             self.pool_s13 = torch.empty(
@@ -288,6 +290,9 @@ class HummingExpertCache:
         self._prefill_prefetch_enabled = os.getenv(
             "VLLM_HUMMING_PREFILL_PREFETCH", "0"
         ).strip().lower() not in ("0", "false", "no")
+        self._retain_min_tokens = max(
+            0, int(os.getenv("VLLM_HUMMING_PREFILL_RETAIN_MIN_TOKENS", "8"))
+        )
         self._async_promo_enabled = os.getenv("VLLM_HUMMING_ASYNC_PROMO", "1").strip().lower() not in ("0", "false", "no")
         self._oracle = None
         if os.getenv("VLLM_HUMMING_ORACLE", "0").strip().lower() in (
@@ -471,6 +476,7 @@ class HummingExpertCache:
         if num_routes == 0:
             return
         demote = topk_ids.size(0) >= 9
+        retain_min = self._retain_min_tokens if demote else 0
         _mark_active_kernel[(triton.cdiv(num_routes, 256),)](
             flat_ids, self.active_buf, num_routes, NUM_EXPERTS=self.num_experts, BLOCK_R=256, num_warps=4,
         )
@@ -483,6 +489,7 @@ class HummingExpertCache:
             else self.stats,
             NUM_EXPERTS=self.num_experts, BLOCK_S=512, DEMOTE=demote,
             HIT_BONUS=self._hit_bonus, MAX_BONUS=self._max_bonus,
+            MIN_TOKENS=retain_min,
             COUNT_ROUTES=(self.route_counts is not None),
             ROUTE_WEIGHT=(1 if demote else 8), num_warps=4,
         )
@@ -713,6 +720,9 @@ class HummingExpertCache:
             old_active = self.active_slots
             new_active = self._vmm_pool.grow_slabs(int(n_slabs))
             self.active_slots = new_active
+            self._peak_active_slots = max(
+                self._peak_active_slots, new_active
+            )
             self.active_n_slots_dev.fill_(new_active)
             if new_active > old_active:
                 slot_list = self.slot_of.cpu().tolist()
@@ -822,6 +832,9 @@ class HummingExpertCache:
             int(n_slabs), self._invalidate_tail_slots
         )
         self.active_slots = new_slots
+        self._peak_active_slots = max(
+            self._peak_active_slots, new_slots
+        )
         freed = (
             (old_slots - new_slots)
             // self._vmm_pool.slab_slots

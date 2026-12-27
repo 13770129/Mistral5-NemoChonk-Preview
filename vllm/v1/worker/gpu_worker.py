@@ -754,6 +754,30 @@ class Worker(WorkerBase):
         may borrow its memory; see `EngineCore._set_kv_cache_reclaimable`."""
         self._kv_cache_reclaimable = reclaimable
 
+    def should_reclaim_elastic_kv_cache(self) -> bool:
+        """Whether the elastic expert cache is below its
+        post-boot peak."""
+        kv_cache = getattr(
+            self.model_runner, "extensible_kv_cache", None
+        )
+        if kv_cache is None:
+            return False
+        return kv_cache.should_reclaim_elastic_kv_cache()
+
+    def reclaim_elastic_kv_cache(self) -> None:
+        """Reclaim idle KV granules and regrow the elastic
+        expert cache.
+
+        Called by the engine core only when the scheduler
+        drained and the prefix cache was reset, so no live
+        block table references the unmapped blocks; see
+        `ExtensibleKVCache.reclaim_idle_and_expand`."""
+        kv_cache = getattr(
+            self.model_runner, "extensible_kv_cache", None
+        )
+        if kv_cache is not None:
+            kv_cache.reclaim_idle_and_expand()
+
     def _reserve_dbo_workspaces(self) -> None:
         # DBO runs the target model on lane 0. The DSpark draft runs outside
         # the microbatch runner, so its lane only needs microbatch 0.

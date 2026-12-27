@@ -11,7 +11,8 @@ def _mark_active_kernel(
     m = offs < num_routes
     eid = tl.load(topk_ids_ptr + offs, mask=m, other=-1)
     valid = m & (eid >= 0) & (eid < NUM_EXPERTS)
-    tl.store(active_ptr + eid, 1, mask=valid)
+    # Token counts gate recency refresh, so rare prefill hits stay cold.
+    tl.atomic_add(active_ptr + eid, 1, mask=valid)
 
 
 @triton.jit
@@ -22,6 +23,7 @@ def _classify_and_evict_kernel(
     NUM_EXPERTS: tl.constexpr, BLOCK_S: tl.constexpr, DEMOTE: tl.constexpr,
     HIT_BONUS: tl.constexpr, MAX_BONUS: tl.constexpr,
     PIN_PREV_STEP: tl.constexpr = False,
+    MIN_TOKENS: tl.constexpr = 0,
     COUNT_ROUTES: tl.constexpr = False, ROUTE_WEIGHT: tl.constexpr = 1,
 ):
     # Load dynamic pool size so CUDA-graph captures observe growth/shrink.
@@ -31,8 +33,9 @@ def _classify_and_evict_kernel(
     tl.store(step_ptr, cur_step)
 
     e_offs = tl.arange(0, NUM_EXPERTS)
-    is_active = tl.load(active_ptr + e_offs) != 0
-    tl.store(active_ptr + e_offs, 0)
+    cnt = tl.load(active_ptr + e_offs)
+    is_active = cnt != 0
+    freq_cutoff = MIN_TOKENS > 0
 
     layer_base = layer_idx * NUM_EXPERTS
     if COUNT_ROUTES:
@@ -43,12 +46,21 @@ def _classify_and_evict_kernel(
     is_hit = is_active & (s >= 0)
     is_miss = is_active & (s < 0)
 
-    # Pin hit slots for this layer call and boost priority score on decode hits.
+    # Pin hit slots for this layer call: last_step prevents this layer's own
+    # miss-eviction loop from swapping out a live hit expert mid-call.
     tl.store(last_step_ptr + s, cur_step, mask=is_hit)
     if not DEMOTE:
         old_u = tl.load(usage_ptr + s, mask=is_hit, other=cur_step)
-        boosted = tl.minimum(cur_step + MAX_BONUS, tl.maximum(old_u, cur_step) + HIT_BONUS)
+        boosted = tl.minimum(
+            cur_step + MAX_BONUS, tl.maximum(old_u, cur_step) + HIT_BONUS
+        )
         tl.store(usage_ptr + s, boosted, mask=is_hit)
+    elif freq_cutoff:
+        old_u = tl.load(usage_ptr + s, mask=is_hit, other=cur_step)
+        tl.store(
+            usage_ptr + s, tl.maximum(old_u, cur_step),
+            mask=is_hit & (cnt >= MIN_TOKENS),
+        )
 
     miss_idx = tl.cumsum(is_miss.to(tl.int32), axis=0) - 1
     n_miss = tl.sum(is_miss.to(tl.int32), axis=0)
@@ -58,7 +70,6 @@ def _classify_and_evict_kernel(
 
     INF_KEY: tl.constexpr = 4611686018427387903
     s_base_offs = tl.arange(0, BLOCK_S)
-    miss_score = 1 if DEMOTE else cur_step
     evict_cutoff = cur_step - 1 if PIN_PREV_STEP else cur_step
     for i in range(n_miss):
         best_key = tl.full((), INF_KEY, dtype=tl.int64)
@@ -74,6 +85,13 @@ def _classify_and_evict_kernel(
             s0 += BLOCK_S
         best_slot = (best_key & 65535).to(tl.int32)
         e = tl.load(fetch_experts_ptr + i)
+        miss_score = cur_step
+        if DEMOTE:
+            miss_score = tl.full((), 1, dtype=tl.int64)
+        if freq_cutoff:
+            miss_score = tl.where(
+                tl.load(active_ptr + e) >= MIN_TOKENS, cur_step, miss_score
+            )
         old_owner = tl.load(owner_ptr + best_slot)
         if old_owner >= 0:
             tl.store(slot_of_ptr + old_owner, -1)
@@ -89,6 +107,7 @@ def _classify_and_evict_kernel(
     tl.store(stats_ptr + 0, tl.load(stats_ptr + 0) + 1)
     tl.store(stats_ptr + 1, tl.load(stats_ptr + 1) + n_active.to(tl.int64))
     tl.store(stats_ptr + 2, tl.load(stats_ptr + 2) + n_miss.to(tl.int64))
+    tl.store(active_ptr + e_offs, 0)
 
 
 @triton.jit
