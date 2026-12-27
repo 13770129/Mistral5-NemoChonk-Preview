@@ -2,9 +2,221 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused sm86 Gated DeltaProduct decode kernel for Mistral5."""
 
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import hashlib
+import os
+import shutil
+import site
+import subprocess
+import sysconfig
+from pathlib import Path
+
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, tldevice, triton
+
+logger = init_logger(__name__)
+
+_CUDA_LIB: ctypes.CDLL | None = None
+_CUDA_LIB_FAILED = False
+
+_DTYPE_CODE = {
+    torch.float32: 0,
+    torch.bfloat16: 1,
+    torch.float16: 2,
+}
+
+
+def _find_nvcc() -> str | None:
+    cuda_home = os.getenv("CUDA_HOME", "/usr/local/cuda")
+    nvcc = os.path.join(cuda_home, "bin", "nvcc")
+    if os.path.exists(nvcc):
+        return nvcc
+    bases: list[str] = []
+    for key in ("purelib", "platlib"):
+        base = sysconfig.get_paths().get(key)
+        if base:
+            bases.append(base)
+    with contextlib.suppress(Exception):
+        bases.extend(site.getsitepackages())
+    for base in dict.fromkeys(bases):
+        nvidia_root = os.path.join(base, "nvidia")
+        if not os.path.isdir(nvidia_root):
+            continue
+        try:
+            entries = os.listdir(nvidia_root)
+        except OSError:
+            continue
+        for entry in sorted(entries):
+            if entry.startswith("cu"):
+                cand = os.path.join(nvidia_root, entry, "bin", "nvcc")
+                if os.path.exists(cand):
+                    return cand
+    return shutil.which("nvcc")
+
+
+def _load_or_build_cuda_lib() -> ctypes.CDLL | None:
+    global _CUDA_LIB, _CUDA_LIB_FAILED
+    if _CUDA_LIB is not None:
+        return _CUDA_LIB
+    if _CUDA_LIB_FAILED:
+        return None
+    try:
+        src_dir = Path(__file__).resolve().parent
+        cu_src = src_dir / "sm86_gdp_cuda_kernels.cu"
+        digest = hashlib.sha256(cu_src.read_bytes()).hexdigest()[:12]
+        cache_dir = (
+            Path(os.getenv("VLLM_CACHE_ROOT", os.path.expanduser("~/.cache/vllm")))
+            / "sm86_gdp_cuda"
+        )
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        so_path = cache_dir / f"libsm86_gdp_cuda_{digest}.so"
+        if not so_path.exists():
+            nvcc = _find_nvcc()
+            if nvcc is None:
+                raise RuntimeError("nvcc not found; cannot build sm86_gdp_cuda")
+            cc_major, cc_minor = torch.cuda.get_device_capability()
+            arch = f"sm_{cc_major}{cc_minor}"
+            tmp_so = cache_dir / f"libsm86_gdp_cuda_{digest}_{os.getpid()}.so"
+            logger.info(
+                "Compiling SM86 native CUDA GDP decode kernel (%s) -> %s",
+                arch,
+                so_path,
+            )
+            subprocess.run(
+                [
+                    nvcc,
+                    "-O3",
+                    f"-arch={arch}",
+                    "-std=c++17",
+                    "--compiler-options",
+                    "-fPIC",
+                    "-shared",
+                    str(cu_src),
+                    "-o",
+                    str(tmp_so),
+                ],
+                check=True,
+            )
+            os.replace(tmp_so, so_path)
+        lib = ctypes.CDLL(str(so_path))
+        lib.sm86_gdp_decode_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.sm86_gdp_decode_launch.restype = ctypes.c_int
+        _CUDA_LIB = lib
+        return lib
+    except Exception as exc:
+        logger.warning(
+            "sm86_gdp_cuda unavailable (%s); falling back to Triton GDP decode",
+            exc,
+        )
+        _CUDA_LIB_FAILED = True
+        return None
+
+
+def _can_use_cuda_gdp(
+    mixed_qkv: torch.Tensor,
+    decay: torch.Tensor,
+    beta_logits: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_accepted_tokens: torch.Tensor | None,
+    output: torch.Tensor,
+) -> bool:
+    if os.environ.get("VLLM_SM86_GDP_CUDA", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+    ):
+        return False
+    if (
+        ssm_state.shape[3] != 128
+        or ssm_state.shape[2] != 64
+        or beta_logits.shape[2] != 3
+        or ssm_state.dtype != torch.float32
+    ):
+        return False
+    if (
+        ssm_state.stride(3) != 1
+        or ssm_state.stride(2) != 128
+        or ssm_state.stride(1) != 64 * 128
+        or (ssm_state.stride(0) & 3) != 0
+        or (ssm_state.data_ptr() & 15) != 0
+    ):
+        return False
+    if mixed_qkv.dtype != output.dtype or mixed_qkv.dtype not in (
+        torch.bfloat16,
+        torch.float16,
+    ):
+        return False
+    if (
+        decay.dtype not in _DTYPE_CODE
+        or beta_logits.dtype not in _DTYPE_CODE
+        or a_log.dtype not in _DTYPE_CODE
+        or dt_bias.dtype not in _DTYPE_CODE
+    ):
+        return False
+    if (
+        a_log.stride(0) != 1
+        or dt_bias.stride(0) != 1
+        or query_start_loc.stride(0) != 1
+    ):
+        return False
+    if (
+        num_accepted_tokens is not None
+        and num_accepted_tokens.stride(0) != 1
+    ):
+        return False
+    idx_dtypes = (torch.int32, torch.int64)
+    if (
+        state_indices.dtype not in idx_dtypes
+        or query_start_loc.dtype not in idx_dtypes
+    ):
+        return False
+    return not (
+        num_accepted_tokens is not None
+        and num_accepted_tokens.dtype not in idx_dtypes
+    )
 
 
 @triton.jit
@@ -154,6 +366,73 @@ def gdp_decode_fused(
     key_dim = ssm_state.shape[3]
     value_dim = ssm_state.shape[2]
     num_householder = beta_logits.shape[2]
+
+    if _can_use_cuda_gdp(
+        mixed_qkv,
+        decay,
+        beta_logits,
+        a_log,
+        dt_bias,
+        ssm_state,
+        state_indices,
+        query_start_loc,
+        num_accepted_tokens,
+        output,
+    ):
+        lib = _load_or_build_cuda_lib()
+        if lib is not None:
+            v_per_cta = 8 if os.environ.get("VLLM_SM86_GDP_V_PER_CTA") == "8" else 4
+            stream = torch.cuda.current_stream(ssm_state.device).cuda_stream
+            rc = lib.sm86_gdp_decode_launch(
+                mixed_qkv.data_ptr(),
+                decay.data_ptr(),
+                beta_logits.data_ptr(),
+                a_log.data_ptr(),
+                dt_bias.data_ptr(),
+                output.data_ptr(),
+                ssm_state.data_ptr(),
+                state_indices.data_ptr(),
+                query_start_loc.data_ptr(),
+                (
+                    num_accepted_tokens.data_ptr()
+                    if num_accepted_tokens is not None
+                    else query_start_loc.data_ptr()
+                ),
+                float(decay_lower_bound) if decay_lower_bound is not None else 0.0,
+                float(key_dim**-0.5),
+                int(mixed_qkv.stride(0)),
+                int(decay.stride(0)),
+                int(beta_logits.stride(0)),
+                int(output.stride(0)),
+                int(ssm_state.stride(0)),
+                int(state_indices.stride(0)),
+                int(state_indices.stride(1)),
+                int(num_heads),
+                int(num_sequences),
+                1 if num_accepted_tokens is not None else 0,
+                1 if decay_lower_bound is not None else 0,
+                _DTYPE_CODE[mixed_qkv.dtype],
+                _DTYPE_CODE[decay.dtype],
+                _DTYPE_CODE[beta_logits.dtype],
+                _DTYPE_CODE[a_log.dtype],
+                _DTYPE_CODE[dt_bias.dtype],
+                1 if state_indices.dtype == torch.int64 else 0,
+                1 if query_start_loc.dtype == torch.int64 else 0,
+                (
+                    1
+                    if (
+                        num_accepted_tokens is not None
+                        and num_accepted_tokens.dtype == torch.int64
+                    )
+                    else 0
+                ),
+                v_per_cta,
+                stream,
+            )
+            if rc == 0:
+                return
+            raise RuntimeError(f"sm86_gdp_decode_launch failed with CUDA err={rc}")
+
     bv = min(triton.next_power_of_2(value_dim), 32)
     grid = (triton.cdiv(value_dim, bv), num_heads, num_sequences)
     _gdp_decode_fused_kernel[grid](
