@@ -283,6 +283,52 @@ class HummingExpertCache:
                 hot_order=self._hot_order,
                 reserved_keys=reserved_keys,
             )
+            vault_swap_env = os.getenv(
+                "VLLM_HUMMING_VAULT_SWAP", "1"
+            ).strip().lower() not in ("0", "false", "no")
+            if vault_swap_env and self._remote_vault.n_slots > 0:
+                vault_host_s2 = self.host_s2_u8
+                if self._df_scale:
+                    vault_host_s2 = []
+                    esc_keepalive: list[torch.Tensor] = []
+                    v_dev = self._remote_vault.vault_device
+                    for l_idx, df_s2 in enumerate(self._df_host_s2_u8):
+                        full_esc = (df_s2[:, 0] & 1).bool()
+                        if not bool(full_esc.any()):
+                            vault_host_s2.append(self.host_s2_u8[l_idx])
+                            continue
+                        s2_v = df_s2.clone().contiguous()
+                        raw_s2_u8 = layers_data[l_idx][3].view(torch.uint8)
+                        for ei in (
+                            full_esc.nonzero(as_tuple=False)
+                            .flatten()
+                            .tolist()
+                        ):
+                            raw_v = (
+                                raw_s2_u8[ei]
+                                .cpu()
+                                .contiguous()
+                                .to(device=v_dev, dtype=torch.uint8)
+                            )
+                            esc_keepalive.append(raw_v)
+                            s2_v[ei, 8:16].view(torch.int64).fill_(
+                                raw_v.data_ptr()
+                            )
+                        s2_v = s2_v.pin_memory()
+                        vault_host_s2.append(
+                            s2_v.view(torch.uint8).reshape(-1)
+                        )
+                    self._remote_vault._swap_escape_keepalive = esc_keepalive
+                self._remote_vault.register_swap_sources(
+                    host_w13=self.host_w13_i32,
+                    host_w2=self.host_w2_i32,
+                    host_s13=self.host_s13_u8,
+                    host_s2=vault_host_s2,
+                    w13_slot_bytes=self.w13_elems_i32 * 4,
+                    w2_slot_bytes=self.w2_elems_i32 * 4,
+                    s13_slot_bytes=self.s13_elems_u8,
+                    s2_slot_bytes=self.s2_elems_u8,
+                )
 
         self._vault_prefill_enabled = os.getenv(
             "VLLM_HUMMING_VAULT_PREFILL", "1"
@@ -729,6 +775,8 @@ class HummingExpertCache:
             )
             self.active_n_slots_dev.fill_(new_active)
             if new_active > old_active:
+                if self._remote_vault is not None:
+                    self._remote_vault.drain_swaps()
                 slot_list = self.slot_of.cpu().tolist()
                 owner_list = self.owner.cpu().tolist()
                 usage_list = self.usage.cpu().tolist()
@@ -750,7 +798,7 @@ class HummingExpertCache:
                         for l, e in hot_iter:
                             key = l * num_experts + e
                             if slot_list[key] < 0 and (
-                                vault_list is None or vault_list[key] < 0
+                                vault_list is None or vault_list[key] == -1
                             ):
                                 break
                         else:
@@ -761,7 +809,7 @@ class HummingExpertCache:
                         while e < num_experts:
                             key = l * num_experts + e
                             if slot_list[key] < 0 and (
-                                vault_list is None or vault_list[key] < 0
+                                vault_list is None or vault_list[key] == -1
                             ):
                                 break
                             l += 1

@@ -115,6 +115,36 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.cuda_vault_register_exec.restype = None
 
+    lib.cuda_vault_register_swap.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_register_swap.restype = ctypes.c_int
+
+    lib.cuda_vault_drain_swaps.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    lib.cuda_vault_drain_swaps.restype = None
+
 
 def _pick_bs(tc, valid_m):
     for lower, upper, config in tc:
@@ -539,11 +569,125 @@ class HummingRemoteVault:
                 self.lib.cuda_vault_register_exec(
                     M, int(g.raw_cuda_graph_exec()))
 
+    def register_swap_sources(
+        self,
+        host_w13: list[torch.Tensor],
+        host_w2: list[torch.Tensor],
+        host_s13: list[torch.Tensor],
+        host_s2: list[torch.Tensor],
+        w13_slot_bytes: int,
+        w2_slot_bytes: int,
+        s13_slot_bytes: int,
+        s2_slot_bytes: int,
+    ) -> bool:
+        """Register pinned host banks for zero-VRAM GPU0<->GPU1 vault swap."""
+        if (
+            self._closed
+            or self.n_slots <= 0
+            or not getattr(self, "vmb_host", None)
+            or os.getenv("VLLM_HUMMING_VAULT_SWAP", "1").strip().lower()
+            in ("0", "false", "no")
+        ):
+            return False
+        if (
+            len(host_w13) != self.num_layers
+            or len(host_w2) != self.num_layers
+            or len(host_s13) != self.num_layers
+            or len(host_s2) != self.num_layers
+        ):
+            logger.warning(
+                "HummingRemoteVault swap disabled: host bank layer count "
+                "mismatch (%d vs %d)",
+                len(host_w13),
+                self.num_layers,
+            )
+            return False
+        expected = (
+            self.pool_w13[0].nbytes,
+            self.pool_w2[0].nbytes,
+            self.pool_s13[0].nbytes,
+            self.pool_s2[0].nbytes,
+        )
+        actual = (
+            int(w13_slot_bytes),
+            int(w2_slot_bytes),
+            int(s13_slot_bytes),
+            int(s2_slot_bytes),
+        )
+        if actual != expected:
+            logger.warning(
+                "HummingRemoteVault swap disabled: slot byte stride mismatch "
+                "host=%s vs vault=%s",
+                actual,
+                expected,
+            )
+            return False
+        arr_t = ctypes.c_void_p * self.num_layers
+        p_w13 = arr_t(*(int(t.data_ptr()) for t in host_w13))
+        p_w2 = arr_t(*(int(t.data_ptr()) for t in host_w2))
+        p_s13 = arr_t(*(int(t.data_ptr()) for t in host_s13))
+        p_s2 = arr_t(*(int(t.data_ptr()) for t in host_s2))
+        rc = int(
+            self.lib.cuda_vault_register_swap(
+                self.vmb_host,
+                int(self.num_layers),
+                int(self.num_experts),
+                int(self.n_slots),
+                int(w13_slot_bytes),
+                int(w2_slot_bytes),
+                int(s13_slot_bytes),
+                int(s2_slot_bytes),
+                ctypes.byref(p_w13),
+                ctypes.byref(p_w2),
+                ctypes.byref(p_s13),
+                ctypes.byref(p_s2),
+                int(self.pool_w13.data_ptr()),
+                int(self.pool_w2.data_ptr()),
+                int(self.pool_s13.data_ptr()),
+                int(self.pool_s2.data_ptr()),
+                int(self.vault_slot_of_dev0.data_ptr()),
+                int(self.vault_slot_of_dev1.data_ptr()),
+            )
+        )
+        if rc != 0:
+            logger.warning(
+                "HummingRemoteVault swap registration failed (rc=%d)", rc
+            )
+            return False
+        self._swap_registered = True
+        self._swap_host_refs = (host_w13, host_w2, host_s13, host_s2)
+        logger.info(
+            "HummingRemoteVault zero-VRAM GPU0<->GPU1 swap enabled "
+            "(%d layers, %d vault slots, slot bytes=%s)",
+            self.num_layers,
+            self.n_slots,
+            actual,
+        )
+        return True
+
+    def drain_swaps(self, sync_dev0: bool = True) -> None:
+        """Flush any in-flight GPU0<->GPU1 vault swaps before prefill/grow."""
+        if (
+            self._closed
+            or not getattr(self, "_swap_registered", False)
+            or not getattr(self, "vmb_host", None)
+            or not getattr(self, "vmb_dev0", None)
+        ):
+            return
+        dev0_stream = torch.cuda.current_stream(self.device0).cuda_stream
+        self.lib.cuda_vault_drain_swaps(
+            self.vmb_host,
+            self.vmb_dev0,
+            dev0_stream,
+            1 if sync_dev0 else 0,
+        )
+
     def launch_prefill_async(self, layer_idx: int, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
         import vllm.utils.humming as _hm
         from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
         from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
-    
+
+        self.drain_swaps(sync_dev0=(layer_idx == 0))
         base = layer_idx * self.num_experts
         lv0 = self.vault_slot_of_dev0[base:base + self.num_experts]
         valid = (topk_ids >= 0) & (topk_ids < self.num_experts)
@@ -703,6 +847,9 @@ class HummingRemoteVault:
             except Exception:
                 pass
             self.vmb_host = None
+        self._swap_registered = False
+        self._swap_host_refs = None
+        self._swap_escape_keepalive = None
         for attr in ("pool_w13", "pool_w2", "pool_s13", "pool_s2",
                      "vault_slot_of_dev0", "vault_slot_of_dev1",
                      "vault_dev_seq", "_prefill_bufs",
