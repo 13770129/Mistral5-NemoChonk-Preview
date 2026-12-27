@@ -110,6 +110,16 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     return use_fp4
 
 
+def _should_reuse_token_to_seq(
+    prev_md, prev_req_slice, req_slice, query_slice_start
+) -> bool:
+    return (
+        query_slice_start > 0
+        and prev_md is not None
+        and prev_req_slice == req_slice
+    )
+
+
 class PrepareUniformDecodeKernel(
     VllmTritonJitKernel["PrepareUniformDecodeKernel.CompileKey"]
 ):
@@ -452,6 +462,7 @@ class BuildPrefillChunkMetadataKernel(
         block_size: int
         compress_ratio: int
         has_positions: bool
+        write_token_to_seq: bool
         input_variant: TritonPointerInputVariant
 
     @staticmethod
@@ -478,6 +489,7 @@ class BuildPrefillChunkMetadataKernel(
         DCP_INTERLEAVE,
         BLOCK_SIZE: tl.constexpr,
         COMPRESS_RATIO: tl.constexpr,
+        WRITE_TOKEN_TO_SEQ: tl.constexpr = True,
     ):
         batch_idx = tl.program_id(0)
 
@@ -532,10 +544,13 @@ class BuildPrefillChunkMetadataKernel(
             )
 
         # Compute token_to_seq
-        for i in range(0, compressed_seq_len, BLOCK_SIZE):
-            offset = i + tl.arange(0, BLOCK_SIZE)
-            mask = offset < compressed_seq_len
-            tl.store(token_to_seq_ptr + seq_start + offset, batch_idx, mask=mask)
+        if WRITE_TOKEN_TO_SEQ:
+            for i in range(0, compressed_seq_len, BLOCK_SIZE):
+                offset = i + tl.arange(0, BLOCK_SIZE)
+                mask = offset < compressed_seq_len
+                tl.store(token_to_seq_ptr + seq_start + offset,
+                         batch_idx,
+                         mask=mask)
 
     def dispatch(
         self,
@@ -548,6 +563,7 @@ class BuildPrefillChunkMetadataKernel(
         BLOCK_SIZE: int,
         COMPRESS_RATIO: int,
         HAS_POSITIONS: bool,
+        WRITE_TOKEN_TO_SEQ: bool,
         input_variant: TritonPointerInputVariant,
     ) -> CompileKey:
         return self.CompileKey(
@@ -559,6 +575,7 @@ class BuildPrefillChunkMetadataKernel(
             block_size=BLOCK_SIZE,
             compress_ratio=COMPRESS_RATIO,
             has_positions=HAS_POSITIONS,
+            write_token_to_seq=WRITE_TOKEN_TO_SEQ,
             input_variant=input_variant,
         )
 
@@ -616,6 +633,7 @@ class BuildPrefillChunkMetadataKernel(
                 if vllm_config.attention_config.sparse_mla_shard_q
                 else [False]
             ),
+            WRITE_TOKEN_TO_SEQ=[True, False],
             # PCP's global cumulative lengths are the second row of one packed
             # allocation, so their pointer is not always 16-byte aligned.
             # Prefill chunking can independently unalign uncompressed lengths.
@@ -660,6 +678,7 @@ class BuildPrefillChunkMetadataKernel(
             DCP_INTERLEAVE=compile_key.dcp_interleave,
             num_reqs=1,
             COMPRESS_RATIO=compile_key.compress_ratio,
+            WRITE_TOKEN_TO_SEQ=compile_key.write_token_to_seq,
             positions=int32_ptr if compile_key.has_positions else None,
         )
 
@@ -681,11 +700,13 @@ class BuildPrefillChunkMetadataKernel(
         *,
         num_reqs: int,
         COMPRESS_RATIO: int,
+        WRITE_TOKEN_TO_SEQ: bool,
         positions: torch.Tensor | None = None,
     ) -> LaunchSpec:
         return (num_reqs,), dict(
             BLOCK_SIZE=self.BLOCK_SIZE,
             COMPRESS_RATIO=COMPRESS_RATIO,
+            WRITE_TOKEN_TO_SEQ=WRITE_TOKEN_TO_SEQ,
         )
 
 
@@ -1511,6 +1532,16 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 end += 1
 
             req_slice = slice(start + request_offset, end + request_offset)
+            if (
+                current_platform.is_cuda()
+                and not current_platform.has_device_capability((8, 9))
+            ):
+                # On SM80/SM86 the bf16 indexer row-chunks internally via
+                # row_step and never uses the flat K-gather workspace, so the
+                # query sub-chunking below is pure overhead.
+                chunks.append((req_slice, slice(0, chunk_m)))
+                continue
+
             max_q = (
                 dense_logits_rows(chunk_n, max_logits_bytes)
                 if chunk_n > 0
@@ -1693,6 +1724,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
 
             chunks = []
+            prev_md = None
+            prev_req_slice = None
             for req_slice, query_slice in chunk_specs:
                 pcp_plan = None
                 if req_idx is not None:
@@ -1704,6 +1737,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                         self.device,
                         self.cp_kv_cache_interleave_size,
                     )
+                reuse_token_to_seq = None
+                if _should_reuse_token_to_seq(
+                    prev_md, prev_req_slice, req_slice, query_slice.start
+                ):
+                    reuse_token_to_seq = prev_md.token_to_seq
                 metadata = build_prefill_chunk_metadata(
                     req_slice.start,
                     req_slice.stop,
@@ -1716,6 +1754,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     self.compress_ratio,
                     query_slice=query_slice,
                     skip_kv_gather=query_slice.start > 0,
+                    reuse_token_to_seq=reuse_token_to_seq,
                     dcp_rank=self.dcp_rank,
                     dcp_world_size=self.dcp_world_size,
                     cp_kv_cache_interleave_size=self.compressed_cp_interleave_size,
@@ -1725,6 +1764,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
                     chunks.append(metadata)
+                    prev_md = metadata
+                    prev_req_slice = req_slice
             prefill_metadata = DeepseekV32IndexerPrefillMetadata(
                 chunks,
                 max_prefill_seq_len=(
@@ -2022,6 +2063,7 @@ def build_prefill_chunk_metadata(
     compress_ratio: int,
     query_slice: slice | None = None,
     skip_kv_gather: bool = False,
+    reuse_token_to_seq: torch.Tensor | None = None,
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_kv_cache_interleave_size: int = 1,
@@ -2037,7 +2079,15 @@ def build_prefill_chunk_metadata(
 
     num_reqs = end_idx - start_idx
     device = block_table.device
-    token_to_seq = torch.empty(total_seq_lens, dtype=torch.int32, device=device)
+    reused = (
+        reuse_token_to_seq is not None
+        and reuse_token_to_seq.numel() == total_seq_lens
+    )
+    if reused:
+        token_to_seq = reuse_token_to_seq
+    else:
+        token_to_seq = torch.empty(
+            total_seq_lens, dtype=torch.int32, device=device)
 
     if pcp_plan is not None:
         cu_seq_lens = pcp_plan.global_cu
@@ -2132,6 +2182,7 @@ def build_prefill_chunk_metadata(
         cp_kv_cache_interleave_size,
         num_reqs=num_reqs,
         COMPRESS_RATIO=compress_ratio,
+        WRITE_TOKEN_TO_SEQ=not reused,
         positions=positions,
     )
 

@@ -265,6 +265,7 @@ class ExtensibleKVCache:
         self._elastic_block_mapped[:initial_blocks] = b"\x01" * initial_blocks
         transient = max(self.reserved_headroom_bytes, self.torch_reserve_growth_bytes)
         self._elastic_headroom_bytes = transient + (256 << 20)
+        self._full_elastic_headroom_bytes = self._elastic_headroom_bytes
         cap_env = os.getenv("VLLM_ELASTIC_HEADROOM_GIB", "").strip()
         try:
             cap_gib = float(cap_env) if cap_env else 0.0
@@ -274,7 +275,45 @@ class ExtensibleKVCache:
             self._elastic_headroom_bytes = min(
                 self._elastic_headroom_bytes, int(cap_gib * 1024**3)
             )
+        # Full unclamped headroom (vLLM's own measured torch reservation
+        # growth + margin): the high-context budget uses this exact value,
+        # since any cap below it (e.g. VLLM_ELASTIC_HEADROOM_GIB=2.2 vs the
+        # measured 4.12 GiB 1M peak growth) OOMs single-stream 1M prefill.
+        self._highctx_headroom_bytes = 0
+        self._highctx_min_mapped_bytes = 0
+        highctx_env = os.getenv(
+            "VLLM_ELASTIC_HIGHCTX_HEADROOM_GIB", "auto"
+        ).strip()
+        try:
+            highctx_gib = (
+                float(highctx_env) if highctx_env.lower() != "auto" else None
+            )
+        except ValueError:
+            highctx_gib = None
+        if (
+            highctx_gib is not None
+            and math.isfinite(highctx_gib)
+            and highctx_gib > 0
+        ):
+            self._highctx_headroom_bytes = int(highctx_gib * 1024**3)
+        elif highctx_gib is None:
+            self._highctx_headroom_bytes = self._full_elastic_headroom_bytes
+        self._highctx_min_mapped_bytes = int(1.25 * 1024**3)
         self._elastic_expert_cache = expert_cache
+
+    def _effective_headroom(self, base_headroom: int,
+                            mapped_kv_bytes: int) -> int:
+        """Raise the eviction headroom once mapped KV bytes are deep enough.
+
+        The high-context watermark (free memory kept for torch's
+        context-scaled workspace growth) also activates only past the
+        threshold, so short contexts never shrink below the configured
+        expert residency."""
+        if not self._highctx_headroom_bytes:
+            return base_headroom
+        if mapped_kv_bytes <= self._highctx_min_mapped_bytes:
+            return base_headroom
+        return max(base_headroom, self._highctx_headroom_bytes)
 
     def ensure_blocks_mapped(self, new_block_ids: tuple[list[int], ...]) -> None:
         """Map not-yet-mapped blocks, shrinking the expert cache first when
@@ -308,7 +347,13 @@ class ExtensibleKVCache:
             avail_b = (
                 max(0, target_b - (total_b - free_b)) if target_b > 0 else free_b
             )
-            deficit = (needed_bytes + self._elastic_headroom_bytes) - avail_b
+            mapped_kv_bytes = (
+                len(self.buffer._buffer._mapped_granules) * granule
+                + needed_bytes
+            )
+            headroom = self._effective_headroom(
+                self._elastic_headroom_bytes, mapped_kv_bytes)
+            deficit = (needed_bytes + headroom) - avail_b
             if deficit > 0 and self._elastic_expert_cache is not None:
                 torch.accelerator.empty_cache()
                 free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
@@ -317,7 +362,7 @@ class ExtensibleKVCache:
                     if target_b > 0
                     else free_b
                 )
-                deficit = (needed_bytes + self._elastic_headroom_bytes) - avail_b
+                deficit = (needed_bytes + headroom) - avail_b
                 if deficit > 0:
                     self._elastic_expert_cache.shrink_to_free(int(deficit))
             for b in unmapped:

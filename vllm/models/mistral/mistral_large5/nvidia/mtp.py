@@ -4,6 +4,7 @@
 
 import copy
 import os
+from collections import deque
 from collections.abc import Iterable
 from typing import ClassVar
 
@@ -471,6 +472,24 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                 )
         else:
             self.draft_vocab_cap = 0
+        # Draft-half window: draft over rows [0, split.half) (GPU0-resident
+        # rows only, no GPU1 PCIe sync) unless recent target-emitted ids
+        # prove the tail vocabulary is hot, then fall back to the full
+        # 131K draft head. The target verifier always sees the full vocab.
+        self.half_window_ids = deque(maxlen=32)
+        # DraftLogitsCache is preallocated at a fixed width; a per-step
+        # 40960 <-> 131072 switch would mismatch it under exact-ZE rejection
+        # sampling, so the half window auto-disables there until the cache
+        # is width-keyed. The observe feed is also not wired yet, so the
+        # toggle is dormant by default regardless.
+        exact_ze = (
+            os.environ.get("VLLM_EXACT_ZE", "0").strip().lower()
+            in ("1", "true", "yes")
+        )
+        self.half_window_enabled = (
+            os.environ.get("VLLM_MTP_DRAFT_HALF_WINDOW", "0") == "1"
+            and not exact_ze
+        )
 
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
@@ -522,7 +541,21 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         split = getattr(self.lm_head, "_df12_split", None)
         if split is not None:
-            if self.draft_vocab_cap and self.draft_vocab_cap <= split.half:
+            fast_cap = (
+                self.draft_vocab_cap
+                if self.draft_vocab_cap and self.draft_vocab_cap <= split.half
+                else split.half
+            )
+            if self.half_window_enabled:
+                rare = (
+                    sum(1 for t in self.half_window_ids if t >= fast_cap) >= 2
+                )
+                logits = (
+                    split.forward_full(hidden_states)
+                    if rare
+                    else split.draft_linear(hidden_states, fast_cap)
+                )
+            elif self.draft_vocab_cap and self.draft_vocab_cap <= split.half:
                 logits = split.draft_linear(
                     hidden_states, self.draft_vocab_cap
                 )
@@ -565,6 +598,16 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                 )
             return self.logits_processor(self._capped_lm_head, hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def observe_draft_context_ids(self, ids: Iterable[int]) -> None:
+        """Record target-emitted token ids (host-side values only) for the
+        draft-half window toggle. Never reads device memory."""
+        if not self.half_window_enabled:
+            return
+        for t in ids:
+            ti = int(t)
+            if ti >= 0:
+                self.half_window_ids.append(ti)
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")
