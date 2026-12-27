@@ -200,8 +200,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             last_sampled,
             next_prefill_tokens,
             self.max_num_reqs,
-            self._prefill_is_padding,
-            self.max_num_tokens,
+            getattr(self, "_prefill_is_padding", None),
+            getattr(self, "max_num_tokens", 0),
         )
 
         if self.pcp_manager is not None:
@@ -402,8 +402,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             mm_inputs=mm_inputs,
             input_hidden_states=input_hidden_states,
             is_padding=(
-                self._prefill_is_padding[:num_tokens]
+                getattr(self, "_prefill_is_padding", None)[:num_tokens]
                 if self.pcp_manager is None
+                and getattr(self, "_prefill_is_padding", None) is not None
                 else None
             ),
         )

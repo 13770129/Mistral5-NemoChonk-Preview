@@ -228,8 +228,8 @@ class HummingExpertCache:
                     num_threads=n_threads, num_experts=self.num_experts,
                 )
 
-        self._hit_bonus = int(os.getenv('VLLM_HUMMING_HIT_BONUS', '32'))
-        self._max_bonus = int(os.getenv('VLLM_HUMMING_MAX_BONUS', '128'))
+        self._hit_bonus = int(os.getenv('VLLM_HUMMING_HIT_BONUS', '64'))
+        self._max_bonus = int(os.getenv('VLLM_HUMMING_MAX_BONUS', '448'))
         self._freq_dump_path = os.getenv(
             'VLLM_HUMMING_FREQ_DUMP', '').strip()
         if self._freq_dump_path:

@@ -227,8 +227,8 @@ class HummingCpuMoe:
         self.num_threads = int(num_threads)
         self.promote_thresh = int(os.getenv("VLLM_HUMMING_CPU_PROMOTE_THRESH", "2"))
         self.max_promote = int(os.getenv("VLLM_HUMMING_CPU_PROMOTE_MAX", "2"))
-        self.hit_bonus = int(os.getenv('VLLM_HUMMING_HIT_BONUS', '32'))
-        self.max_bonus = int(os.getenv('VLLM_HUMMING_MAX_BONUS', '128'))
+        self.hit_bonus = int(os.getenv('VLLM_HUMMING_HIT_BONUS', '64'))
+        self.max_bonus = int(os.getenv('VLLM_HUMMING_MAX_BONUS', '448'))
 
         dev_ptr = ctypes.c_void_p()
         host_ptr = self.lib.cuda_moe_alloc_mailbox(ctypes.byref(dev_ptr))

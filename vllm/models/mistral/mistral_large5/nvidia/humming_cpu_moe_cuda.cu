@@ -272,6 +272,51 @@ __device__ void fused_align_epilogue(
   __syncthreads();
 }
 
+__device__ __forceinline__ void select_victim_slot(
+    int tid, int n_slots, int64_t cur_step, int layer_idx,
+    int num_experts, int num_layers, int layer_dist_weight,
+    const int32_t* __restrict__ owner,
+    const int64_t* __restrict__ usage,
+    const int64_t* __restrict__ last_step,
+    uint64_t* key_scratch, uint64_t* best_key_out
+) {
+    uint64_t my_key = 0x3FFFFFFFFFFFFFFFULL;
+    for (int s = tid; s < n_slots; s += blockDim.x) {
+        if (last_step[s] < cur_step) {
+            int64_t score = 0;
+            if (owner[s] >= 0) {
+                const int mod_layers = num_layers > 0 ? num_layers : 28;
+                const int own_layer = owner[s] / num_experts;
+                int fwd_dist = (own_layer - layer_idx) % mod_layers;
+                if (fwd_dist < 0) fwd_dist += mod_layers;
+                const int w = layer_dist_weight > 0 ? layer_dist_weight : 0;
+                score = usage[s] - (int64_t)fwd_dist * w;
+                if (score < 1) score = 1;
+            }
+            const uint64_t k = ((uint64_t)score << 16) | (uint64_t)s;
+            if (k < my_key) my_key = k;
+        }
+    }
+    key_scratch[tid] = my_key;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride && key_scratch[tid] > key_scratch[tid + stride]) {
+            key_scratch[tid] = key_scratch[tid + stride];
+        }
+        __syncthreads();
+    }
+    *best_key_out = key_scratch[0];
+}
+
+static int knob_int_env(const char* name, int dflt) {
+    const char* s = getenv(name);
+    if (s == nullptr) return dflt;
+    char* end = nullptr;
+    const long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < 0 || v > 2147483647L) return dflt;
+    return static_cast<int>(v);
+}
+
 __global__ void hybrid_dispatch_kernel(
     const uint16_t* __restrict__ x_bf16,
     const int32_t* __restrict__ topk_ids,
@@ -307,15 +352,22 @@ __global__ void hybrid_dispatch_kernel(
     int w2_block_size = 0,
     int32_t* __restrict__ align_sorted_ids2 = nullptr,
     int32_t* __restrict__ align_expert_ids2 = nullptr,
-    int32_t* __restrict__ align_num_tokens_padded2 = nullptr
+    int32_t* __restrict__ align_num_tokens_padded2 = nullptr,
+    int num_layers = 28,
+    int layer_dist_weight = 2,
+    int brake_pct = 92,
+    int vault_promote_thresh = 0,
+    int ghost_window = 1024
 ) {
     __shared__ int s_n_miss;
     __shared__ int s_n_vault;
     __shared__ int64_t s_cur_step;
     __shared__ int s_n_promo;
+    __shared__ int s_n_gpu_hits;
     __shared__ int s_cand_e[4];
     __shared__ uint8_t s_cand_ghost[4];
     __shared__ uint64_t s_key[256];
+    __shared__ int s_cand_mc[4];
 
     __shared__ int s_n_active_routes;
     __shared__ __align__(16) int s_miss_eids[CPU_MOE_MAX_MISS];
@@ -536,11 +588,20 @@ __global__ void hybrid_dispatch_kernel(
         if (max_promote > 0 && promote_thresh > 0) {
             if (tid == 0) {
                 s_n_promo = 0;
-                int cand_mc[4];
+                s_n_gpu_hits = 0;
+                for (int m = 0; m < M; ++m) {
+                    s_n_gpu_hits += s_tok_hit_counts[m];
+                }
+                const bool braked =
+                    brake_pct > 0 && brake_pct < 100 &&
+                    s_n_active_routes > 0 &&
+                    s_n_gpu_hits * 100 >= brake_pct * s_n_active_routes;
+                int (&cand_mc)[4] = s_cand_mc;
+                if (!braked) {
                 for (int j = 0; j < n_miss; ++j) {
                         int e = s_miss_eids[j];
                         int mc = ++miss_count[layer_base + e];
-                        bool is_ghost = (ghost_step != nullptr && ghost_step[layer_base + e] > 0 && (cur_step - ghost_step[layer_base + e]) <= 512);
+                        bool is_ghost = ghost_window > 0 && ghost_step != nullptr && ghost_step[layer_base + e] > 0 && (cur_step - ghost_step[layer_base + e]) <= ghost_window;
                         int eff_mc = is_ghost ? (mc + promote_thresh) : mc;
                         if (eff_mc >= promote_thresh) {
                             int pos;
@@ -562,6 +623,47 @@ __global__ void hybrid_dispatch_kernel(
                             cand_mc[pos] = eff_mc;
                         }
                     }
+                if (vault_enabled && vault_promote_thresh > 0) {
+                    const int total_routes = M * topk;
+                    for (int r = 0; r < total_routes; ++r) {
+                        const int e = s_vault_topk_ids[r];
+                        if (e < 0 || e >= num_experts) continue;
+                        bool seen = false;
+                        for (int q = 0; q < r; ++q) {
+                            if (s_vault_topk_ids[q] == e) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (seen) continue;
+                        const int mc = ++miss_count[layer_base + e];
+                        const bool is_ghost =
+                            ghost_window > 0 && ghost_step != nullptr &&
+                            ghost_step[layer_base + e] > 0 &&
+                            (cur_step - ghost_step[layer_base + e]) <= ghost_window;
+                        const int eff_mc = is_ghost ? (mc + promote_thresh) : mc;
+                        if (eff_mc >= vault_promote_thresh) {
+                            int pos;
+                            if (s_n_promo < 4) {
+                                pos = s_n_promo++;
+                            } else if (eff_mc > cand_mc[3]) {
+                                pos = 3;
+                            } else {
+                                continue;
+                            }
+                            while (pos > 0 && cand_mc[pos - 1] < eff_mc) {
+                                s_cand_e[pos] = s_cand_e[pos - 1];
+                                s_cand_ghost[pos] = s_cand_ghost[pos - 1];
+                                cand_mc[pos] = cand_mc[pos - 1];
+                                --pos;
+                            }
+                            s_cand_e[pos] = e;
+                            s_cand_ghost[pos] = is_ghost ? 1 : 0;
+                            cand_mc[pos] = eff_mc;
+                        }
+                    }
+                }
+                }
                 if (s_n_promo > max_promote) s_n_promo = max_promote;
             }
             __syncthreads();
@@ -572,23 +674,12 @@ __global__ void hybrid_dispatch_kernel(
                 // minimum key ((uint64_t)usage[s] << 16) | s among slots that
                 // have been idle since cur_step. Empty elastic-VMM slots win
                 // automatically with usage==0 as the minimum key.
-                uint64_t my_key = 0x3FFFFFFFFFFFFFFFULL;
-                for (int s = tid; s < n_slots; s += blockDim.x) {
-                    if (last_step[s] < cur_step) {
-                        uint64_t k = ((uint64_t)usage[s] << 16) | (uint64_t)s;
-                        if (k < my_key) my_key = k;
-                    }
-                }
-                s_key[tid] = my_key;
-                __syncthreads();
-                for (int stride = 128; stride > 0; stride >>= 1) {
-                    if (tid < stride && s_key[tid] > s_key[tid + stride]) {
-                        s_key[tid] = s_key[tid + stride];
-                    }
-                    __syncthreads();
-                }
+                uint64_t best_key;
+                select_victim_slot(
+                    tid, n_slots, cur_step, layer_idx, num_experts,
+                    num_layers, layer_dist_weight, owner, usage, last_step,
+                    s_key, &best_key);
                 if (tid == 0) {
-                    const uint64_t best_key = s_key[0];
                     if (best_key != 0x3FFFFFFFFFFFFFFFULL) {
                         const int best_slot = (int)(best_key & 0xFFFFULL);
                         const int e = s_cand_e[p];
@@ -613,17 +704,112 @@ __global__ void hybrid_dispatch_kernel(
         if (tid == 0) {
             *fetch_count = actual;
         }
-    } else if (tid == 0) {
-        dev_seq[1] = 0;
-        *fetch_count = 0;
-    }
-
-    // Vault ring: only runs here when there were no misses (the miss path
-    // already rang the vault doorbell ahead of promotion).
-    if (vault_enabled && n_miss == 0) {
+    } else {
+    // Ring the vault doorbell before the eviction/promotion scan below.
+    if (vault_enabled) {
         dispatch_vault_stage(s_vault_topk_ids, s_vault_weights,
                              vmb, vault_dev_seq, x_bf16, total_x,
                              layer_idx, M, topk, n_vault);
+    }
+        const bool vault_promo_active =
+            max_promote > 0 && vault_enabled &&
+            vault_promote_thresh > 0 && n_vault > 0;
+        if (vault_promo_active) {
+            const int64_t cur_step = s_cur_step;
+            int actual = 0;
+            if (tid == 0) {
+                s_n_promo = 0;
+                s_n_gpu_hits = 0;
+                for (int m = 0; m < M; ++m) {
+                    s_n_gpu_hits += s_tok_hit_counts[m];
+                }
+                const bool braked =
+                    brake_pct > 0 && brake_pct < 100 &&
+                    s_n_active_routes > 0 &&
+                    s_n_gpu_hits * 100 >= brake_pct * s_n_active_routes;
+                int (&cand_mc)[4] = s_cand_mc;
+                if (!braked) {
+                    const int total_routes = M * topk;
+                    for (int r = 0; r < total_routes; ++r) {
+                        const int e = s_vault_topk_ids[r];
+                        if (e < 0 || e >= num_experts) continue;
+                        bool seen = false;
+                        for (int q = 0; q < r; ++q) {
+                            if (s_vault_topk_ids[q] == e) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (seen) continue;
+                        const int mc = ++miss_count[layer_base + e];
+                        const bool is_ghost =
+                            ghost_window > 0 && ghost_step != nullptr &&
+                            ghost_step[layer_base + e] > 0 &&
+                            (cur_step - ghost_step[layer_base + e]) <= ghost_window;
+                        const int eff_mc =
+                            is_ghost ? (mc + promote_thresh) : mc;
+                        if (eff_mc >= vault_promote_thresh) {
+                            int pos;
+                            if (s_n_promo < 4) {
+                                pos = s_n_promo++;
+                            } else if (eff_mc > cand_mc[3]) {
+                                pos = 3;
+                            } else {
+                                continue;
+                            }
+                            while (pos > 0 && cand_mc[pos - 1] < eff_mc) {
+                                s_cand_e[pos] = s_cand_e[pos - 1];
+                                s_cand_ghost[pos] = s_cand_ghost[pos - 1];
+                                cand_mc[pos] = cand_mc[pos - 1];
+                                --pos;
+                            }
+                            s_cand_e[pos] = e;
+                            s_cand_ghost[pos] = is_ghost ? 1 : 0;
+                            cand_mc[pos] = eff_mc;
+                        }
+                    }
+                }
+                if (s_n_promo > max_promote) s_n_promo = max_promote;
+            }
+            __syncthreads();
+            const int n_promo = s_n_promo;
+            for (int p = 0; p < n_promo; ++p) {
+                uint64_t best_key;
+                select_victim_slot(
+                    tid, n_slots, cur_step, layer_idx, num_experts,
+                    num_layers, layer_dist_weight, owner, usage, last_step,
+                    s_key, &best_key);
+                if (tid == 0) {
+                    if (best_key != 0x3FFFFFFFFFFFFFFFULL) {
+                        const int best_slot = (int)(best_key & 0xFFFFULL);
+                        const int e = s_cand_e[p];
+                        const int old_owner = owner[best_slot];
+                        if (old_owner >= 0) slot_of[old_owner] = -1;
+                        if (old_owner >= 0 && ghost_step != nullptr)
+                            ghost_step[old_owner] = cur_step;
+                        const int new_owner = layer_base + e;
+                        owner[best_slot] = new_owner;
+                        slot_of[new_owner] = best_slot;
+                        last_step[best_slot] = cur_step;
+                        usage[best_slot] =
+                            cur_step + (s_cand_ghost[p] ? max_bonus : hit_bonus);
+                        if (ghost_step != nullptr) ghost_step[new_owner] = 0;
+                        miss_count[layer_base + e] = 0;
+                        fetch_slots[actual] = best_slot;
+                        fetch_experts[actual] = e;
+                        ++actual;
+                    }
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                dev_seq[1] = 0;
+                *fetch_count = actual;
+            }
+        } else if (tid == 0) {
+            dev_seq[1] = 0;
+            *fetch_count = 0;
+        }
     }
 
     // Fused align+remap epilogue (hybrid decode only). Runs after the CPU/
@@ -944,6 +1130,16 @@ void cuda_moe_launch_dispatch(
     int max_bonus,
     void* cuda_stream
 ) {
+    const int num_layers =
+        knob_int_env("VLLM_HUMMING_NUM_LAYERS", 28);
+    const int layer_dist_weight =
+        knob_int_env("VLLM_HUMMING_LAYER_DIST_WEIGHT", 2);
+    const int brake_pct =
+        knob_int_env("VLLM_HUMMING_PROMO_BRAKE_PCT", 92);
+    const int vault_promote_thresh =
+        knob_int_env("VLLM_HUMMING_VAULT_PROMOTE_THRESH", 0);
+    const int ghost_window =
+        knob_int_env("VLLM_HUMMING_GHOST_WINDOW", 1024);
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
         (const uint16_t*)x_bf16, (const int32_t*)topk_ids, (const float*)topk_weights,
         (int32_t*)hit_topk_ids, (int32_t*)tok_hit_counts,
@@ -954,7 +1150,10 @@ void cuda_moe_launch_dispatch(
         layer_idx, num_experts, M, topk, K,
         active_n_slots_ptr, promote_thresh, max_promote,
         vault_slot_of, vault_dev_seq, vmb, ghost_step,
-        route_counts, hit_bonus, max_bonus
+        route_counts, hit_bonus, max_bonus,
+        nullptr, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr,
+            num_layers, layer_dist_weight, brake_pct,
+            vault_promote_thresh, ghost_window
     );
 }
 
@@ -980,6 +1179,16 @@ void cuda_moe_launch_dispatch_fused(
     void* align_num_tokens_padded2,
     void* cuda_stream
 ) {
+    const int num_layers =
+        knob_int_env("VLLM_HUMMING_NUM_LAYERS", 28);
+    const int layer_dist_weight =
+        knob_int_env("VLLM_HUMMING_LAYER_DIST_WEIGHT", 2);
+    const int brake_pct =
+        knob_int_env("VLLM_HUMMING_PROMO_BRAKE_PCT", 92);
+    const int vault_promote_thresh =
+        knob_int_env("VLLM_HUMMING_VAULT_PROMOTE_THRESH", 0);
+    const int ghost_window =
+        knob_int_env("VLLM_HUMMING_GHOST_WINDOW", 1024);
     assert(align_sorted_ids == nullptr || num_experts <= CPU_MOE_ALIGN_MAX_EXPERTS);
     if (align_sorted_ids != nullptr && num_experts > CPU_MOE_ALIGN_MAX_EXPERTS) {
         return;
@@ -999,7 +1208,9 @@ void cuda_moe_launch_dispatch_fused(
         (int32_t*)align_num_tokens_padded,
         moe_block_size, w2_block_size,
         (int32_t*)align_sorted_ids2, (int32_t*)align_expert_ids2,
-        (int32_t*)align_num_tokens_padded2
+        (int32_t*)align_num_tokens_padded2,
+            num_layers, layer_dist_weight, brake_pct,
+            vault_promote_thresh, ghost_window
     );
 }
 

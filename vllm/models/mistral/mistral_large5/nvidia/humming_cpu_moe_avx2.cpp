@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -866,7 +867,8 @@ static void reserve_cpu_cores(CpuMoePoolState& pool) {
     if (core_offset_env != nullptr) {
         char* end = nullptr;
         long parsed = std::strtol(core_offset_env, &end, 10);
-        if (end != core_offset_env && *end == '\0' && parsed >= 0) {
+        if (end != core_offset_env && *end == '\0' && parsed >= 0
+            && parsed <= INT_MAX) {
             core_offset = static_cast<int>(parsed);
         }
     }
@@ -879,7 +881,8 @@ static void reserve_cpu_cores(CpuMoePoolState& pool) {
     if (vault_cpu_env != nullptr && *vault_cpu_env != '\0') {
         char* end = nullptr;
         long parsed = std::strtol(vault_cpu_env, &end, 10);
-        if (end != vault_cpu_env && *end == '\0' && parsed >= 0) {
+        if (end != vault_cpu_env && *end == '\0' && parsed >= 0
+            && parsed <= INT_MAX && parsed < CPU_SETSIZE) {
             excluded.push_back(static_cast<int>(parsed));
         }
     }
