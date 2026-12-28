@@ -388,6 +388,7 @@ class HummingExpertCache:
             self._promo_ev_done_layers = [
                 torch.cuda.Event() for _ in range(n_l)
             ]
+        self._deferred_promo_layers: set[int] = set()
         self._promo_stream = torch.cuda.Stream(device=device, priority=0)
         self._promo_ev_start = torch.cuda.Event()
         self._promo_ev_done = torch.cuda.Event()
@@ -645,6 +646,8 @@ class HummingExpertCache:
                     BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
                 )
                 ev_done.record(self._promo_stream)
+            if self._defer_promo_join and self._defer_promo_now():
+                self._deferred_promo_layers.add(layer_idx)
         if self._oracle is not None and layer_idx + 1 < self.num_layers:
             v_slots = (
                 self._remote_vault.vault_slot_of_dev0
@@ -721,6 +724,9 @@ class HummingExpertCache:
                 torch.cuda.current_stream(self.device).wait_event(
                     self._promo_ev_done_layers[layer_idx]
                 )
+                self._deferred_promo_layers.discard(layer_idx)
+            if layer_idx == self.num_layers - 1:
+                self._deferred_promo_layers.clear()
         elif (
             self._cpu_moe.max_promote > 0 and self._async_promo_enabled
         ) or (self._oracle is not None and layer_idx + 1 < self.num_layers):

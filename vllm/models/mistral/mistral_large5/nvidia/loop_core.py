@@ -326,7 +326,12 @@ class Mistral5LoopCoreController(nn.Module):
             return
         for idx in range(self.start_layer, self.end_layer):
             attn = getattr(layers[idx], "self_attn", None)
-            if attn is not None and hasattr(attn, "attn") and hasattr(attn, "indexer"):
+            if (
+                attn is not None
+                and hasattr(attn, "attn")
+                and hasattr(attn, "indexer")
+                and not getattr(attn, "skip_topk", False)
+            ):
                 topk_buf = getattr(attn.attn, "topk_indices_buffer", None)
                 if topk_buf is not None:
                     cap = (
@@ -348,7 +353,12 @@ class Mistral5LoopCoreController(nn.Module):
             return
         for idx in range(self.start_layer, self.end_layer):
             attn = getattr(layers[idx], "self_attn", None)
-            if attn is not None and hasattr(attn, "attn") and hasattr(attn, "indexer"):
+            if (
+                attn is not None
+                and hasattr(attn, "attn")
+                and hasattr(attn, "indexer")
+                and not getattr(attn, "skip_topk", False)
+            ):
                 buf = self._saved_topk.get(idx)
                 topk_buf = getattr(attn.attn, "topk_indices_buffer", None)
                 if topk_buf is not None:
@@ -467,7 +477,11 @@ class Mistral5LoopCoreController(nn.Module):
                     attn.indexer._loop_pass2_readonly_kv = active
                 attn._loop_pass2_reuse_topk = (
                     self._saved_topk.get(idx)
-                    if (active and self.cfg.reuse_topk)
+                    if (
+                        active
+                        and self.cfg.reuse_topk
+                        and not getattr(attn, "skip_topk", False)
+                    )
                     else None
                 )
             mlp = getattr(layer, "mlp", None)
@@ -480,18 +494,24 @@ class Mistral5LoopCoreController(nn.Module):
                 cache = getattr(fe, "_expert_cache", None) if fe is not None else None
                 if cache is not None:
                     cache._loop_pass2_active = active
+                    c_idx = getattr(fe, "_cache_layer_idx", -1)
+                    deferred = getattr(cache, "_deferred_promo_layers", None)
+                    defer_now = getattr(cache, "_defer_promo_now", None)
                     if (
                         active
-                        and getattr(cache, "_defer_promo_join", False)
+                        and deferred is not None
+                        and c_idx in deferred
+                        and callable(defer_now)
+                        and defer_now()
                         and getattr(getattr(cache, "device", None), "type", "")
                         == "cuda"
                     ):
-                        c_idx = getattr(fe, "_cache_layer_idx", -1)
                         ev_list = getattr(cache, "_promo_ev_done_layers", None)
                         if ev_list is not None and 0 <= c_idx < len(ev_list):
                             torch.cuda.current_stream(cache.device).wait_event(
                                 ev_list[c_idx]
                             )
+                        deferred.discard(c_idx)
 
     def run_pass2(
         self,
@@ -531,8 +551,8 @@ class Mistral5LoopCoreController(nn.Module):
         self.total_pass2_runs += 1
         cur_s = pass1_exit_streams
         snaps = self._snapshot_core_gdp(layers)
-        self._set_pass2_flags(layers, True)
         try:
+            self._set_pass2_flags(layers, True)
             for _ in range(1, self.cfg.num_passes):
                 if self.cfg.mode == "gated":
                     h = self.input_gate(

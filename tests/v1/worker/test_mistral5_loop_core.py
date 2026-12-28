@@ -430,3 +430,38 @@ def test_load_weights_exempts_loop_core_parameters(monkeypatch) -> None:
     stub._packed_weights_mapper = lambda: None
     loaded = stub.load_weights([])
     assert expected.issubset(loaded)
+
+
+def test_set_pass2_flags_skips_wait_event_when_not_deferred_in_current_capture() -> (
+    None
+):
+    # Regression for BreakableCUDAGraphCapture cudaErrorInvalidValue on
+    # cuStreamWaitEvent: when _defer_promo_now() is False or c_idx is not in
+    # _deferred_promo_layers, _set_pass2_flags must NOT touch wait_event.
+    class _ForbiddenEvent:
+        def wait(self, *_a, **_kw):
+            raise AssertionError("wait_event must not be called outside FULL defer")
+
+    cache = types.SimpleNamespace(
+        _defer_promo_join=True,
+        _defer_promo_now=lambda: False,
+        _deferred_promo_layers=set(),
+        _promo_ev_done_layers=[_ForbiddenEvent()],
+        device=types.SimpleNamespace(type="cuda"),
+    )
+    fe = types.SimpleNamespace(_expert_cache=cache, _cache_layer_idx=0)
+    class _StubLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = None
+            self.mlp = types.SimpleNamespace(
+                experts=object(), _get_humming_fe=lambda: fe
+            )
+
+    layers = nn.ModuleList([_StubLayer()])
+    cfg = LoopCoreConfig(enabled=True, start_layer=0, end_layer=1, midpoint_layer=0)
+    ctrl = Mistral5LoopCoreController(cfg, hidden_size=16, num_residual_streams=2)
+    ctrl._set_pass2_flags(layers, True)
+    assert cache._loop_pass2_active is True
+    ctrl._set_pass2_flags(layers, False)
+    assert cache._loop_pass2_active is False
