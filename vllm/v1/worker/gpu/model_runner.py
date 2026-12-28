@@ -2565,6 +2565,49 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            if (
+                grammar_output is not None
+                and grammar_output.next_forced_tokens is not None
+                and self.structured_outputs_worker is not None
+                and num_spec_tokens > 0
+            ):
+                draft_logits = getattr(self.speculator, "draft_logits", None)
+                use_exact_ze = bool(
+                    getattr(self.rejection_sampler, "use_exact_ze", False)
+                )
+                can_override_losslessly = (
+                    draft_logits is None
+                    or draft_logits.onehot is not None
+                    or use_exact_ze
+                )
+                if can_override_losslessly:
+                    onehot = (
+                        draft_logits.onehot
+                        if (
+                            draft_logits is not None
+                            and draft_logits.onehot is not None
+                            and not use_exact_ze
+                        )
+                        else None
+                    )
+                    conf_probs = (
+                        self.speculator.draft_token_confidence_probs
+                        if self.adaptive_verification is not None
+                        and hasattr(
+                            self.speculator, "draft_token_confidence_probs"
+                        )
+                        else None
+                    )
+                    self.structured_outputs_worker.apply_grammar_forced_drafts(
+                        draft_tokens,
+                        input_batch,
+                        num_sampled,
+                        grammar_output.structured_output_request_ids,
+                        grammar_output.next_forced_tokens,
+                        num_spec_tokens,
+                        draft_logits_onehot=onehot,
+                        draft_confidence_probs=conf_probs,
+                    )
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits

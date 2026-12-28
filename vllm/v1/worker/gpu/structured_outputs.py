@@ -15,6 +15,9 @@ class StructuredOutputsWorker:
         # Start at one row: the pools grow to the largest batch actually seen.
         self.logits_indices = UvaBufferPool(1, torch.int32)
         self.grammar_bitmask = UvaBufferPool((1, cdiv(vocab_size, 32)), torch.int32)
+        self.forced_req_indices = UvaBufferPool(1, torch.int32)
+        self._forced_tokens_pool: UvaBufferPool | None = None
+        self._forced_tokens_width: int = 0
         self.mask_stride = mask_stride
 
     def apply_grammar_bitmask(
@@ -52,6 +55,60 @@ class StructuredOutputsWorker:
             bitmask.stride(0),
             vocab_size,
             MASK_STRIDE=self.mask_stride,
+        )
+
+    def apply_grammar_forced_drafts(
+        self,
+        draft_tokens: torch.Tensor,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        grammar_req_ids: list[str],
+        next_forced_tokens: np.ndarray,
+        num_spec_tokens: int,
+        draft_logits_onehot: torch.Tensor | None = None,
+        draft_confidence_probs: torch.Tensor | None = None,
+    ) -> None:
+        """Override proposed draft tokens with grammar-forced tokens for the
+        actual GPU-verified `num_sampled` outcome (zero CPU-GPU sync)."""
+        if not grammar_req_ids or num_spec_tokens <= 0:
+            return
+        req_id_to_idx = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
+        num_g, mask_stride, max_k = next_forced_tokens.shape
+        if num_g != len(grammar_req_ids) or max_k <= 0 or mask_stride <= 0:
+            return
+        active_k = min(num_spec_tokens, max_k, draft_tokens.shape[1])
+        if active_k <= 0:
+            return
+        req_indices = [req_id_to_idx.get(req_id, -1) for req_id in grammar_req_ids]
+        req_indices_uva = self.forced_req_indices.copy_to_uva(req_indices)
+        flat_width = mask_stride * max_k
+        if (
+            self._forced_tokens_pool is None
+            or self._forced_tokens_width != flat_width
+        ):
+            self._forced_tokens_pool = UvaBufferPool((1, flat_width), torch.int32)
+            self._forced_tokens_width = flat_width
+        flat_forced = np.ascontiguousarray(
+            next_forced_tokens.reshape(num_g, flat_width), dtype=np.int32
+        )
+        forced_uva = self._forced_tokens_pool.copy_to_uva(flat_forced)
+        _apply_grammar_forced_drafts_kernel[(num_g,)](
+            draft_tokens,
+            draft_tokens.stride(0),
+            input_batch.idx_mapping,
+            num_sampled,
+            req_indices_uva,
+            forced_uva,
+            forced_uva.stride(0),
+            draft_logits_onehot,
+            draft_logits_onehot.stride(0) if draft_logits_onehot is not None else 0,
+            draft_confidence_probs,
+            draft_confidence_probs.stride(0)
+            if draft_confidence_probs is not None
+            else 0,
+            mask_stride,
+            max_k,
+            active_k,
         )
 
 
@@ -97,3 +154,47 @@ def _apply_grammar_bitmask_kernel(
         -float("inf"),
         mask=position_is_active & bitmask & (block_offset < vocab_size),
     )
+
+
+@triton.jit
+def _apply_grammar_forced_drafts_kernel(
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    idx_mapping_ptr,
+    num_sampled_ptr,
+    req_indices_ptr,
+    forced_ptr,
+    forced_stride,
+    onehot_ptr,
+    onehot_stride,
+    conf_ptr,
+    conf_stride,
+    mask_stride,
+    forced_k_stride,
+    active_k,
+):
+    g_idx = tl.program_id(0)
+    req_idx = tl.load(req_indices_ptr + g_idx)
+    if req_idx < 0:
+        return
+    outcome_i = tl.load(num_sampled_ptr + req_idx) - 1
+    if outcome_i < 0 or outcome_i >= mask_stride:
+        return
+    req_state = -1
+    if onehot_ptr is not None:
+        req_state = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    base_off = g_idx * forced_stride + outcome_i * forced_k_stride
+    d_row = req_idx * draft_tokens_stride
+    k = 0
+    while k < active_k:
+        tok = tl.load(forced_ptr + base_off + k)
+        if tok >= 0:
+            tl.store(
+                draft_tokens_ptr + d_row + k,
+                tok.to(draft_tokens_ptr.dtype.element_ty),
+            )
+            if onehot_ptr is not None and req_state >= 0:
+                tl.store(onehot_ptr + req_state * onehot_stride + k, 1)
+            if conf_ptr is not None:
+                tl.store(conf_ptr + req_idx * conf_stride + k, 1.0)
+        k += 1
