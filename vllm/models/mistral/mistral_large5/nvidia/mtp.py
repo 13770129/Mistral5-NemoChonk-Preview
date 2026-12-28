@@ -495,6 +495,14 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
         # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
         self.draft_vocab_cap = _draft_vocab_cap()
+        if (
+            self.draft_vocab_cap == 0
+            and os.environ.get("VLLM_MTP_DRAFT_INT4_LM_HEAD", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes")
+        ):
+            self.draft_vocab_cap = min(131072, draft_hf_config.vocab_size // 2)
         if 0 < self.draft_vocab_cap < draft_hf_config.vocab_size:
             if self.draft_vocab_cap < 1256:
                 raise ValueError(
@@ -575,6 +583,27 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         self.model.set_kv_only_last_token_indices(indices)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        int4_w = getattr(self.lm_head, "_draft_int4_weight", None)
+        if int4_w is not None:
+            cap = self.draft_vocab_cap
+            expected_n = cap or getattr(
+                self.logits_processor, "vocab_size", int4_w.N
+            )
+            if expected_n <= int4_w.N:
+                from vllm.models.mistral.mistral_large5.nvidia.sm86_int4_lm_head import (  # noqa: E501
+                    int4_g128_linear,
+                )
+
+                logits = int4_g128_linear(
+                    hidden_states, int4_w, n_rows=expected_n
+                )
+                sc = self.logits_processor.soft_cap
+                if sc is not None:
+                    logits = sc * torch.tanh(logits / sc)
+                head_dtype = self.logits_processor.head_dtype
+                if head_dtype is not None and logits.dtype != head_dtype:
+                    logits = logits.to(head_dtype)
+                return logits
         split = getattr(self.lm_head, "_df12_split", None)
         if split is not None:
             fast_cap = (

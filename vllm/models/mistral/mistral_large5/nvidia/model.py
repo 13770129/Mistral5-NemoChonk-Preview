@@ -1605,6 +1605,48 @@ class MistralLarge5ForCausalLM(
             mapper=self._packed_weights_mapper(),
         )
         if (
+            os.environ.get("VLLM_MTP_DRAFT_INT4_LM_HEAD", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes")
+            and isinstance(self.lm_head, ParallelLMHead)
+            and self.lm_head.tp_size == 1
+            and self.lm_head.weight.dtype == torch.bfloat16
+            and self.lm_head.weight.shape[1] % 128 == 0
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.sm86_int4_lm_head import (  # noqa: E501
+                quantize_bf16_to_int4_g128,
+            )
+
+            w_head = self.lm_head.weight.data
+            split_env_i4 = (
+                os.environ.get("VLLM_SPLIT_VOCAB_LM_HEAD", "").strip().lower()
+            )
+            is_split_i4 = (
+                os.environ.get("VLLM_DFLOAT11_LM_HEAD") == "1"
+                and split_env_i4 in ("1", "true", "yes")
+                and torch.accelerator.device_count() >= 2
+                and w_head.shape[0] % 2 == 0
+                and (w_head.shape[0] // 2) % 8192 == 0
+            )
+            max_int4 = w_head.shape[0] // 2 if is_split_i4 else w_head.shape[0]
+            raw_cap = os.environ.get("VLLM_MTP_DRAFT_VOCAB_CAP", "").strip()
+            cap_val = int(raw_cap) if raw_cap.isdigit() else 0
+            n_int4 = (
+                min(cap_val, max_int4)
+                if cap_val > 0
+                else min(131072, max_int4)
+            )
+            if n_int4 >= 1256:
+                int4_w = quantize_bf16_to_int4_g128(w_head[:n_int4])
+                self.lm_head._draft_int4_weight = int4_w
+                logger.info(
+                    "VLLM_MTP_DRAFT_INT4_LM_HEAD=1: draft-only INT4-g128 "
+                    "lm_head [0..%d) %.1f MiB GPU0 (target stays bit-exact)",
+                    n_int4,
+                    int4_w.nbytes / (1024 * 1024),
+                )
+        if (
             os.environ.get("VLLM_DFLOAT11_LM_HEAD") == "1"
             and isinstance(self.lm_head, ParallelLMHead)
             and self.lm_head.tp_size == 1
