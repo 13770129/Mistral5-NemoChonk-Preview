@@ -868,6 +868,29 @@ class MistralLarge5Model(nn.Module, EagleModelMixin):
 
         self.sp_residual = make_sp_residual(vllm_config, self)
 
+        from vllm.models.mistral.mistral_large5.nvidia.loop_core import (
+            LoopCoreConfig,
+            Mistral5LoopCoreController,
+        )
+
+        loop_cfg = LoopCoreConfig.from_env(len(self.layer_specs))
+        if (
+            loop_cfg.enabled
+            and loop_cfg.start_layer >= self.start_layer
+            and loop_cfg.end_layer <= self.end_layer
+        ):
+            self._loop_core: Mistral5LoopCoreController | None = (
+                Mistral5LoopCoreController(
+                    loop_cfg,
+                    hidden_size=config.hidden_size,
+                    num_residual_streams=self.num_residual_streams,
+                    device=current_platform.device_type,
+                )
+            )
+            self._loop_core.preallocate_buffers(self.layers)
+        else:
+            self._loop_core = None
+
         self.make_empty_intermediate_tensors = (
             _make_empty_wide_residual_intermediate_tensors_factory(
                 config.hidden_size,
@@ -943,19 +966,50 @@ class MistralLarge5Model(nn.Module, EagleModelMixin):
 
         aux_hidden_states: list[torch.Tensor] = []
         block_input = None
-        for idx in range(self.start_layer, self.end_layer):
-            layer = self.layers[idx]
-            residual_streams, block_input = layer(
-                positions, residual_streams, block_input
-            )
-            if (
-                self.aux_hidden_state_layers
-                and (idx + 1) >= self._aux_first_local_layer
-                and (idx + 1) in self.aux_hidden_state_layers
-            ):
-                aux_hidden_states.append(
-                    self._read_aux_hidden_state(residual_streams, block_input)
+        loop_core = getattr(self, "_loop_core", None)
+        loop_active = loop_core is not None and loop_core.should_loop_batch(
+            num_tokens
+        )
+        loop_entry_streams: torch.Tensor | None = None
+        loop_mid_streams: torch.Tensor | None = None
+        if loop_active:
+            assert loop_core is not None
+            loop_core.attach_pass1_topk_capture(self.layers, num_tokens)
+        try:
+            for idx in range(self.start_layer, self.end_layer):
+                if loop_active and idx == loop_core.start_layer:
+                    loop_entry_streams = residual_streams.clone()
+                layer = self.layers[idx]
+                residual_streams, block_input = layer(
+                    positions, residual_streams, block_input
                 )
+                if loop_active and idx == loop_core.midpoint_layer:
+                    loop_mid_streams = residual_streams.clone()
+                if loop_active and idx == loop_core.end_layer - 1:
+                    assert loop_entry_streams is not None
+                    loop_core.clear_pass1_topk_capture(self.layers)
+                    residual_streams, block_input = loop_core.run_pass2(
+                        self.layers,
+                        positions,
+                        loop_entry_streams,
+                        residual_streams,
+                        block_input,
+                        pass1_mid_streams=loop_mid_streams,
+                    )
+                if (
+                    self.aux_hidden_state_layers
+                    and (idx + 1) >= self._aux_first_local_layer
+                    and (idx + 1) in self.aux_hidden_state_layers
+                ):
+                    aux_hidden_states.append(
+                        self._read_aux_hidden_state(
+                            residual_streams, block_input
+                        )
+                    )
+        finally:
+            if loop_active:
+                assert loop_core is not None
+                loop_core.clear_pass1_topk_capture(self.layers)
 
         if not get_pp_group().is_last_rank:
             if self.aux_hidden_state_layers:
@@ -1716,6 +1770,11 @@ class MistralLarge5ForCausalLM(
                     n_conv,
                     saved_bytes / (1024 * 1024),
                 )
+        if getattr(self.model, "_loop_core", None) is not None:
+            loaded.update(
+                f"model._loop_core.{name}"
+                for name, _ in self.model._loop_core.named_parameters()
+            )
         return loaded
 
 

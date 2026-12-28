@@ -713,7 +713,11 @@ class HummingExpertCache:
             )
         self._cpu_moe.join(output, num_tokens, **vault_kwargs)
         if self._defer_promo_join:
-            if layer_idx == self.num_layers - 1 or not self._defer_promo_now():
+            if (
+                layer_idx == self.num_layers - 1
+                or getattr(self, "_loop_pass2_active", False)
+                or not self._defer_promo_now()
+            ):
                 torch.cuda.current_stream(self.device).wait_event(
                     self._promo_ev_done_layers[layer_idx]
                 )

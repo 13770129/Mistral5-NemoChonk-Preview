@@ -385,14 +385,60 @@ class MistralLatentMoE(nn.Module):
         bias_space: RouterBiasSpace = getattr(config, "router_bias_space", "logit")
         score_bias: torch.Tensor | None
         routing_function: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None
+        self._loop_pass2_active: bool = False
+        self._loop_pass2_moe_spec: bool = False
+        self._loop_pass2_allow_vault: bool = False
+        self._loop_pass2_top_k: int | None = None
         if scoring_func == "sigmoid":
             score_bias = None
-            routing_function = partial(
+            base_routing = partial(
                 sigmoid_bias_routing,
                 router_biases=self.router_biases,
                 routed_scale=routed_scale,
                 bias_space=bias_space,
             )
+            if os.getenv("VLLM_MISTRAL5_LOOP_CORE", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            ):
+                def _loop_aware_routing(
+                    hidden_states: torch.Tensor,
+                    gating_output: torch.Tensor,
+                    topk: int,
+                    renormalize: bool,
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    biases = self.router_biases
+                    if self._loop_pass2_moe_spec:
+                        from vllm.models.mistral.mistral_large5.nvidia.loop_core import (  # noqa: E501
+                            get_loop_pass2_moe_spec_mask,
+                        )
+
+                        mask_out = get_loop_pass2_moe_spec_mask(self)
+                        if mask_out is not None and biases is not None:
+                            biases = biases.masked_fill(mask_out, -1e9)
+                    w, ids = sigmoid_bias_routing(
+                        hidden_states,
+                        gating_output,
+                        topk,
+                        renormalize,
+                        router_biases=biases,
+                        routed_scale=routed_scale,
+                        bias_space=bias_space,
+                    )
+                    p2k = self._loop_pass2_top_k
+                    if p2k is not None:
+                        from vllm.models.mistral.mistral_large5.nvidia.loop_core import (  # noqa: E501
+                            apply_loop_pass2_topk_cap,
+                        )
+
+                        w, ids = apply_loop_pass2_topk_cap(w, ids, p2k)
+                    return w, ids
+
+                routing_function = _loop_aware_routing
+            else:
+                routing_function = base_routing
         else:
             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
             score_bias, routing_function = self.router_biases, None
@@ -567,6 +613,12 @@ class MistralLatentMoE(nn.Module):
             routed_input = _latent_down(
                 self.routed_expert_down_proj, down_proj_input
             )
+        if getattr(self, "_loop_pass2_active", False):
+            from vllm.models.mistral.mistral_large5.nvidia.loop_core import (
+                apply_loop_pass2_moe_spec,
+            )
+
+            router_logits = apply_loop_pass2_moe_spec(router_logits, self)
         topk_weights, topk_ids = self.experts.router.select_experts(
             hidden_states=routed_input,
             router_logits=router_logits,
@@ -594,7 +646,16 @@ class MistralLatentMoE(nn.Module):
         if quantized is None and self._can_sm86_prologue(shortcut):
             fused = self._sm86_prologue(shortcut)
             if fused is not None:
-                return fused
+                routed_input, router_logits = fused
+                if getattr(self, "_loop_pass2_active", False):
+                    from vllm.models.mistral.mistral_large5.nvidia.loop_core import (
+                        apply_loop_pass2_moe_spec,
+                    )
+
+                    router_logits = apply_loop_pass2_moe_spec(
+                        router_logits, self
+                    )
+                return routed_input, router_logits
         router_logits = _router_logits(self.gate, shortcut)
         down_in: torch.Tensor | QuantizedActivation
         if quantized is not None:
@@ -609,6 +670,12 @@ class MistralLatentMoE(nn.Module):
         else:
             down_in = shortcut
         routed_input = _latent_down(self.routed_expert_down_proj, down_in)
+        if getattr(self, "_loop_pass2_active", False):
+            from vllm.models.mistral.mistral_large5.nvidia.loop_core import (
+                apply_loop_pass2_moe_spec,
+            )
+
+            router_logits = apply_loop_pass2_moe_spec(router_logits, self)
         return routed_input, router_logits
 
     def sp_routed_prologue(
@@ -722,6 +789,12 @@ class MistralLatentMoE(nn.Module):
                 routed_input = _latent_down(
                     self.routed_expert_down_proj, down_proj_input
                 )
+        if getattr(self, "_loop_pass2_active", False):
+            from vllm.models.mistral.mistral_large5.nvidia.loop_core import (
+                apply_loop_pass2_moe_spec,
+            )
+
+            router_logits = apply_loop_pass2_moe_spec(router_logits, self)
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)

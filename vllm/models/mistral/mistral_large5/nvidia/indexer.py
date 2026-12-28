@@ -723,6 +723,7 @@ class MistralLarge5Indexer(nn.Module):
         kw, _ = self.wk_weights_proj(hidden_states)
         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
 
+        readonly_kv = getattr(self, "_loop_pass2_readonly_kv", False)
         if self.use_fused_fp8:
             q_fp8, weights = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
                 q,
@@ -732,33 +733,35 @@ class MistralLarge5Indexer(nn.Module):
                 self.q_amax_floor,
                 self.topk_indices_buffer,
             )
-            assert self.k_norm.weight is not None and self.k_norm.bias is not None
-            torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
-                k,
-                self.k_norm.weight,
-                self.k_norm.bias,
-                float(self.k_norm.eps),
-                self.k_cache.kv_cache,
-                _encode_layer_name(self.k_cache.prefix),
-                self.k_amax_floor,
-            )
+            if not readonly_kv:
+                assert self.k_norm.weight is not None and self.k_norm.bias is not None
+                torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+                    k,
+                    self.k_norm.weight,
+                    self.k_norm.bias,
+                    float(self.k_norm.eps),
+                    self.k_cache.kv_cache,
+                    _encode_layer_name(self.k_cache.prefix),
+                    self.k_amax_floor,
+                )
             return self.indexer_op(hidden_states, q_fp8, None, weights)
 
         if self.use_sm80_fp8_cache:
-            assert self.k_norm.weight is not None and self.k_norm.bias is not None
-            torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
-                k,
-                self.k_norm.weight,
-                self.k_norm.bias,
-                float(self.k_norm.eps),
-                self.k_cache.kv_cache,
-                _encode_layer_name(self.k_cache.prefix),
-                self.k_amax_floor,
-            )
+            if not readonly_kv:
+                assert self.k_norm.weight is not None and self.k_norm.bias is not None
+                torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+                    k,
+                    self.k_norm.weight,
+                    self.k_norm.bias,
+                    float(self.k_norm.eps),
+                    self.k_cache.kv_cache,
+                    _encode_layer_name(self.k_cache.prefix),
+                    self.k_amax_floor,
+                )
             weights = weights * self.weights_scale
             return self.indexer_op(hidden_states, q, None, weights)
 
-        k = self.k_norm(k)
+        k_out = None if readonly_kv else self.k_norm(k)
         if self.n_heads_padded != self.n_heads:
             pad_heads = self.n_heads_padded - self.n_heads
             q = F.pad(q, (0, 0, 0, pad_heads))
@@ -766,7 +769,7 @@ class MistralLarge5Indexer(nn.Module):
 
         if not self.is_fp8:
             weights = weights * self.weights_scale
-            return self.indexer_op(hidden_states, q, k, weights)
+            return self.indexer_op(hidden_states, q, k_out, weights)
 
         q_fp8, q_scale = per_token_group_quant_fp8(
             q.reshape(-1, self.head_dim),
@@ -777,4 +780,4 @@ class MistralLarge5Indexer(nn.Module):
         q_fp8 = q_fp8.view(-1, self.n_heads_padded, self.head_dim)
         q_scale = q_scale.view(-1, self.n_heads_padded)
         weights = weights * q_scale * self.weights_scale
-        return self.indexer_op(hidden_states, q_fp8, k, weights)
+        return self.indexer_op(hidden_states, q_fp8, k_out, weights)

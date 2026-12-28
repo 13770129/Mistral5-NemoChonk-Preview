@@ -567,6 +567,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if getattr(layer, "_loop_pass2_readonly_kv", False):
+            return
         if self.is_fp8:
             write_fp8_rows(
                 key,
@@ -877,7 +879,13 @@ class MistralSparseMQAAttention(nn.Module):
                 self.indexer(indexer_input)
             attn_output = self.attn(query, key, value)
             return attn_output[:0]
-        if self.indexer is not None and not self.skip_topk:
+        pass2_reuse_topk = getattr(self, "_loop_pass2_reuse_topk", None)
+        if pass2_reuse_topk is not None:
+            n_tok = query.shape[0]
+            self.attn.topk_indices_buffer[:n_tok].copy_(
+                pass2_reuse_topk[:n_tok]
+            )
+        elif self.indexer is not None and not self.skip_topk:
             indexer_input = (
                 normed_hidden_states
                 if normed_hidden_states is not None
@@ -885,6 +893,10 @@ class MistralSparseMQAAttention(nn.Module):
             )
             assert isinstance(indexer_input, torch.Tensor)
             self.indexer(indexer_input)
+            save_topk = getattr(self, "_loop_save_topk_buf", None)
+            if save_topk is not None:
+                n_tok = query.shape[0]
+                save_topk[:n_tok].copy_(self.attn.topk_indices_buffer[:n_tok])
         attn_output = self.attn(query, key, value)
         if indices is not None:
             attn_output = attn_output[indices]
