@@ -79,6 +79,27 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.cuda_vault_launch_unpack.restype = None
 
+    lib.cuda_vault_launch_unpack_aligned.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_unpack_aligned.restype = None
+
     lib.cuda_vault_launch_remap_eids.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -435,57 +456,111 @@ class HummingRemoteVault:
         self._down_dtype, self._c_dtype = down_dtype, c_dtype
 
         self._graph_bufs = {}
+        fused_align_enabled = os.getenv(
+            "VLLM_HUMMING_VAULT_FUSED_ALIGN", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        max_m = 8
+        max_valid_m = max_m * topk
+        max_bs = max(
+            max(_pick_bs(w13_tc, m * topk) for m in range(1, max_m + 1)),
+            max(_pick_bs(w2_tc, m * topk) for m in range(1, max_m + 1)),
+        )
         with torch.cuda.device(self.vault_device):
             ext_stream = torch.cuda.ExternalStream(
                 int(self._vault_stream), device=self.vault_device)
-            for M in range(1, 9):
-                v_x = torch.zeros(
-                    (M, K), dtype=torch.bfloat16, device=self.vault_device)
-                v_topk = torch.full(
-                    (M, topk), -1, dtype=torch.int32,
-                    device=self.vault_device)
-                v_weights = torch.zeros(
-                    (M, topk), dtype=torch.float32, device=self.vault_device)
-                v_layer_idx = torch.zeros(
-                    (1,), dtype=torch.int32, device=self.vault_device)
-                v_tok_counts = torch.zeros(
-                    (M,), dtype=torch.int32, device=self.vault_device)
-                v_gate_up = torch.empty(
-                    (M * topk, N_gate), dtype=c_dtype,
-                    device=self.vault_device)
-                v_down_in = torch.empty(
-                    (M * topk, down_w), dtype=down_dtype,
-                    device=self.vault_device)
-                v_down_out = torch.empty(
-                    (M * topk, K), dtype=c_dtype, device=self.vault_device)
-                v_out = torch.zeros(
-                    (M, K), dtype=c_dtype, device=self.vault_device)
+            # Vault graphs M=1..8 execute strictly sequentially on vault_stream,
+            # so sharing one M=8 scratch pool cuts 7x duplicate GPU1 buffers.
+            v_x_max = torch.zeros(
+                (max_m, K), dtype=torch.bfloat16, device=self.vault_device)
+            v_topk_max = torch.full(
+                (max_m, topk), -1, dtype=torch.int32,
+                device=self.vault_device)
+            v_weights_max = torch.zeros(
+                (max_m, topk), dtype=torch.float32, device=self.vault_device)
+            v_layer_idx_shared = torch.zeros(
+                (1,), dtype=torch.int32, device=self.vault_device)
+            v_tok_counts_max = torch.zeros(
+                (max_m,), dtype=torch.int32, device=self.vault_device)
+            v_gate_up_max = torch.empty(
+                (max_valid_m, N_gate), dtype=c_dtype,
+                device=self.vault_device)
+            v_down_in_max = torch.empty(
+                (max_valid_m, down_w), dtype=down_dtype,
+                device=self.vault_device)
+            v_down_out_max = torch.empty(
+                (max_valid_m, K), dtype=c_dtype, device=self.vault_device)
+            v_out_max = torch.zeros(
+                (max_m, K), dtype=c_dtype, device=self.vault_device)
+            v_sorted_ids_max = torch.empty(
+                (max_valid_m * max_bs,), dtype=torch.int32,
+                device=self.vault_device)
+            v_expert_ids_max = torch.empty(
+                (max_valid_m,), dtype=torch.int32, device=self.vault_device)
+            v_num_padded_shared = torch.zeros(
+                (1,), dtype=torch.int32, device=self.vault_device)
+            self._shared_graph_pool = (
+                v_x_max, v_topk_max, v_weights_max, v_layer_idx_shared,
+                v_tok_counts_max, v_gate_up_max, v_down_in_max,
+                v_down_out_max, v_out_max, v_sorted_ids_max,
+                v_expert_ids_max, v_num_padded_shared)
+
+            for M in range(1, max_m + 1):
+                valid_m = M * topk
+                bs1 = _pick_bs(w13_tc, valid_m)
+                bs2 = _pick_bs(w2_tc, valid_m)
+                use_fused_align = (
+                    fused_align_enabled
+                    and bs1 == bs2
+                    and self.num_experts <= 1024
+                    and valid_m <= 128
+                )
+                v_x = v_x_max[:M]
+                v_topk = v_topk_max[:M]
+                v_weights = v_weights_max[:M]
+                v_layer_idx = v_layer_idx_shared
+                v_tok_counts = v_tok_counts_max[:M]
+                v_gate_up = v_gate_up_max[:valid_m]
+                v_down_in = v_down_in_max[:valid_m]
+                v_down_out = v_down_out_max[:valid_m]
+                v_out = v_out_max[:M]
+                max_pad = valid_m * bs1
+                v_sorted_ids = v_sorted_ids_max[:max_pad]
+                v_expert_ids = v_expert_ids_max[:valid_m]
+                v_num_padded = v_num_padded_shared
                 self._graph_bufs[M] = (
                     v_x, v_topk, v_weights, v_layer_idx, v_tok_counts,
                     v_gate_up, v_down_in, v_down_out, v_out)
 
-                valid_m = M * topk
-                bs1 = _pick_bs(w13_tc, valid_m)
-                bs2 = _pick_bs(w2_tc, valid_m)
-
                 def _step():
                     cur_stream = int(torch.cuda.current_stream(
                         self.vault_device).cuda_stream)
-                    self.lib.cuda_vault_launch_unpack(
-                        self.vmb_dev1, v_x.data_ptr(), v_topk.data_ptr(),
-                        v_weights.data_ptr(), v_layer_idx.data_ptr(),
-                        v_tok_counts.data_ptr(), M, topk, K,
-                        cur_stream)
-                    (sorted_ids, expert_ids, num_padded) = (
-                        moe_align_block_size(
-                            topk_ids=v_topk, block_size=bs1,
-                            num_experts=self.num_experts,
-                            ignore_invalid_experts=True)[:3])
-                    self.lib.cuda_vault_launch_remap_eids(
-                        expert_ids.data_ptr(),
-                        self.vault_slot_of_dev1.data_ptr(),
-                        v_layer_idx.data_ptr(), expert_ids.numel(),
-                        self.num_experts, cur_stream)
+                    if use_fused_align:
+                        self.lib.cuda_vault_launch_unpack_aligned(
+                            self.vmb_dev1, v_x.data_ptr(), v_topk.data_ptr(),
+                            v_weights.data_ptr(), v_layer_idx.data_ptr(),
+                            v_tok_counts.data_ptr(),
+                            self.vault_slot_of_dev1.data_ptr(),
+                            v_sorted_ids.data_ptr(), v_expert_ids.data_ptr(),
+                            v_num_padded.data_ptr(), M, topk, K,
+                            self.num_experts, bs1, max_pad, cur_stream)
+                        sorted_ids, expert_ids, num_padded = (
+                            v_sorted_ids, v_expert_ids, v_num_padded)
+                    else:
+                        self.lib.cuda_vault_launch_unpack(
+                            self.vmb_dev1, v_x.data_ptr(), v_topk.data_ptr(),
+                            v_weights.data_ptr(), v_layer_idx.data_ptr(),
+                            v_tok_counts.data_ptr(), M, topk, K,
+                            cur_stream)
+                        (sorted_ids, expert_ids, num_padded) = (
+                            moe_align_block_size(
+                                topk_ids=v_topk, block_size=bs1,
+                                num_experts=self.num_experts,
+                                ignore_invalid_experts=True)[:3])
+                        self.lib.cuda_vault_launch_remap_eids(
+                            expert_ids.data_ptr(),
+                            self.vault_slot_of_dev1.data_ptr(),
+                            v_layer_idx.data_ptr(), expert_ids.numel(),
+                            self.num_experts, cur_stream)
                     _hm.humming_forward(
                         w13_cfg, inputs=v_x, weight=self.pool_w13,
                         weight_scale=self.pool_s13, outputs=v_gate_up,

@@ -205,11 +205,12 @@ __device__ __forceinline__ void dispatch_vault_stage(
 constexpr int CPU_MOE_ALIGN_MAX_EXPERTS = 1024;
 
 // Fused moe_align_block_size (small-batch reference) + remap_expert_ids
-// epilogue. Runs on the hit-only routes inside hybrid_dispatch_kernel so
-// the hybrid decode path skips the separate alignment/remap launches.
-// Mirrors _moe_align_block_size_small_batch_expert: sorted_token_ids
-// padded with num_routes, per-expert block-rounded prefix, ascending-route
-// placement, expert_ids block-mapped through slot_of with -1 tail blocks.
+// epilogue. Runs on the hit-only routes inside hybrid_dispatch_kernel and
+// vault_unpack_and_align_kernel so decode skips separate align/remap launches.
+// Uses a 256-thread parallel warp-scan over num_experts (<=1024), active-only
+// slot_of lookups, and parallel SMEM route-rank placement (num_routes<=128)
+// to match _moe_align_block_size_small_batch_expert bit-for-bit with zero
+// serial 512-iteration thread-0 bottleneck.
 __device__ void fused_align_epilogue(
     const int32_t* __restrict__ hit_topk_ids,
     int32_t* __restrict__ sorted_ids,
@@ -220,36 +221,105 @@ __device__ void fused_align_epilogue(
     int block_size, int max_pad) {
   __shared__ int s_cnt[CPU_MOE_ALIGN_MAX_EXPERTS];
   __shared__ int s_cum[CPU_MOE_ALIGN_MAX_EXPERTS];
-  __shared__ int s_len[CPU_MOE_ALIGN_MAX_EXPERTS];
+  __shared__ int s_warp_totals[8];
+  __shared__ int32_t s_routes[128];
 
-  for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+
+  for (int e = tid; e < num_experts; e += blockDim.x) {
     s_cnt[e] = 0;
   }
-  for (int j = threadIdx.x; j < max_pad; j += blockDim.x) {
+  for (int j = tid; j < max_pad; j += blockDim.x) {
     sorted_ids[j] = num_routes;
   }
   const int max_blocks = (max_pad + block_size - 1) / block_size;
-  for (int j = threadIdx.x; j < max_blocks; j += blockDim.x) {
+  for (int j = tid; j < max_blocks; j += blockDim.x) {
     expert_ids[j] = -1;
   }
   __syncthreads();
-  for (int r = threadIdx.x; r < num_routes; r += blockDim.x) {
-    const int e = hit_topk_ids[r];
-    if (e >= 0 && e < num_experts) {
-      atomicAdd(&s_cnt[e], 1);
+
+  if (num_routes <= 128) {
+    for (int r = tid; r < num_routes; r += blockDim.x) {
+      const int e = hit_topk_ids[r];
+      s_routes[r] = e;
+      if (e >= 0 && e < num_experts) {
+        atomicAdd(&s_cnt[e], 1);
+      }
+    }
+  } else {
+    for (int r = tid; r < num_routes; r += blockDim.x) {
+      const int e = hit_topk_ids[r];
+      if (e >= 0 && e < num_experts) {
+        atomicAdd(&s_cnt[e], 1);
+      }
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    int total = 0;
-    for (int e = 0; e < num_experts; ++e) {
-      const int rounded =
-          ((s_cnt[e] + block_size - 1) / block_size) * block_size;
-      s_cum[e] = total;
-      s_len[e] = rounded;
-      total += rounded;
+
+  // Parallel exclusive prefix sum over up to 1024 experts (4 experts/thread
+  // across 256 threads = 8 warps).
+  const int base_e = tid * 4;
+  int len[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int e = base_e + k;
+    const int c = (e < num_experts) ? s_cnt[e] : 0;
+    len[k] = (c > 0) ? (((c + block_size - 1) / block_size) * block_size) : 0;
+  }
+  const int tsum = len[0] + len[1] + len[2] + len[3];
+  int scan = tsum;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, scan, off);
+    if (lane >= off) scan += n;
+  }
+  if (lane == 31) {
+    s_warp_totals[warp] = scan;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    int wv = (lane < 8) ? s_warp_totals[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, wv, off);
+      if (lane >= off) wv += n;
     }
-    *num_tokens_padded_out = total;
+    if (lane < 8) {
+      s_warp_totals[lane] = wv;
+    }
+  }
+  __syncthreads();
+  const int warp_prefix = (warp > 0) ? s_warp_totals[warp - 1] : 0;
+  const int excl = warp_prefix + scan - tsum;
+  int running = excl;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int e = base_e + k;
+    if (e < num_experts) {
+      s_cum[e] = running;
+    }
+    running += len[k];
+  }
+  if (tid == 255) {
+    *num_tokens_padded_out = s_warp_totals[7];
+  }
+  __syncthreads();
+
+  // Ascending-route placement into sorted_ids (bit-exact with small-batch ref).
+  if (num_routes <= 128) {
+    for (int r = tid; r < num_routes; r += blockDim.x) {
+      const int e = s_routes[r];
+      if (e >= 0 && e < num_experts) {
+        int rank = 0;
+        for (int j = 0; j < r; ++j) {
+          if (s_routes[j] == e) ++rank;
+        }
+        sorted_ids[s_cum[e] + rank] = r;
+      }
+    }
+  } else if (tid == 0) {
     for (int e = 0; e < num_experts; ++e) s_cnt[e] = 0;
     for (int r = 0; r < num_routes; ++r) {
       const int e = hit_topk_ids[r];
@@ -258,14 +328,21 @@ __device__ void fused_align_epilogue(
         ++s_cnt[e];
       }
     }
-    const int layer_base = layer_idx * num_experts;
-    for (int e = 0; e < num_experts; ++e) {
-      const int start = s_cum[e] / block_size;
-      const int blocks = s_len[e] / block_size;
+  }
+  __syncthreads();
+
+  // Parallel expert_ids fill + remap ONLY for active experts (cnt > 0).
+  const int safe_layer = layer_idx >= 0 ? layer_idx : 0;
+  const int layer_base = safe_layer * num_experts;
+  for (int e = tid; e < num_experts; e += blockDim.x) {
+    const int cnt = s_cnt[e];
+    if (cnt > 0) {
+      const int start_blk = s_cum[e] / block_size;
+      const int n_blks = (cnt + block_size - 1) / block_size;
       const int mapped = slot_of[layer_base + e];
       const int slot = mapped < 0 ? 0 : mapped;
-      for (int b = start; b < start + blocks; ++b) {
-        expert_ids[b] = slot;
+      for (int b = 0; b < n_blks; ++b) {
+        expert_ids[start_blk + b] = slot;
       }
     }
   }
@@ -1137,6 +1214,86 @@ __global__ void vault_unpack_kernel(
     }
 }
 
+// Single-CTA (256 threads) fused vault unpack + moe_align_block_size +
+// vault_remap_eids kernel: unpacks mailbox activations/routes/weights and
+// produces aligned sorted_ids + remapped vault expert_ids in one launch.
+__global__ void vault_unpack_and_align_kernel(
+    const RemoteVaultMailbox* __restrict__ vmb,
+    uint16_t* __restrict__ dst_x,
+    int32_t* __restrict__ dst_topk,
+    float* __restrict__ dst_weights,
+    int32_t* __restrict__ dst_layer_idx,
+    int32_t* __restrict__ dst_tok_counts,
+    const int32_t* __restrict__ vault_slot_of,
+    int32_t* __restrict__ sorted_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ num_tokens_padded_out,
+    int M, int topk, int K, int num_experts, int block_size, int max_pad
+) {
+    __shared__ int s_layer_idx;
+    const int tid = threadIdx.x;
+    const int total_x = M * K;
+    const int total_k = M * topk;
+    const bool x_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->x_bf16) |
+           reinterpret_cast<uintptr_t>(dst_x)) & 15u) == 0);
+    if (x_aligned && (total_x & 7) == 0) {
+        const int vec = total_x >> 3;
+        const uint4* src4 =
+            reinterpret_cast<const uint4*>(vmb->x_bf16);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_x);
+        for (int i = tid; i < vec; i += blockDim.x) {
+            dst4[i] = load_cv_v4_u32(
+                reinterpret_cast<const uint32_t*>(src4 + i));
+        }
+    } else {
+        for (int i = tid; i < total_x; i += blockDim.x) {
+            dst_x[i] = load_cv_u16(&vmb->x_bf16[i]);
+        }
+    }
+    const bool k_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
+           reinterpret_cast<uintptr_t>(dst_topk)) & 15u) == 0 &&
+         ((reinterpret_cast<uintptr_t>(vmb->vault_weights) |
+           reinterpret_cast<uintptr_t>(dst_weights)) & 15u) == 0);
+    if (k_aligned && (total_k & 3) == 0) {
+        const int vec = total_k >> 2;
+        for (int i = tid; i < vec; i += blockDim.x) {
+            const int off = i << 2;
+            const int4 ids =
+                load_cv_v4_s32(vmb->vault_topk_ids + off);
+            const float4 wt =
+                load_cv_v4_f32(vmb->vault_weights + off);
+            *reinterpret_cast<int4*>(dst_topk + off) = ids;
+            *reinterpret_cast<float4*>(dst_weights + off) = wt;
+        }
+    } else {
+        for (int i = tid; i < total_k; i += blockDim.x) {
+            dst_topk[i] = load_cv_i32(&vmb->vault_topk_ids[i]);
+            dst_weights[i] =
+                load_cv_f32(&vmb->vault_weights[i]);
+        }
+    }
+    if (tid == 0) {
+        const int lidx = load_cv_i32(&vmb->layer_idx);
+        *dst_layer_idx = lidx;
+        s_layer_idx = lidx;
+    }
+    __syncthreads();
+    if (tid < M) {
+        int cnt = 0;
+        const int base = tid * topk;
+        for (int k = 0; k < topk; ++k) {
+            if (dst_topk[base + k] >= 0) ++cnt;
+        }
+        dst_tok_counts[tid] = cnt;
+    }
+    fused_align_epilogue(
+        dst_topk, sorted_ids, expert_ids, num_tokens_padded_out,
+        vault_slot_of, s_layer_idx, num_experts, total_k,
+        block_size, max_pad);
+}
+
 // Single-CTA (256 threads) kernel: remaps vault expert ids to local slot
 // ids, clamping unmapped slots to 0 so padding blocks never reach GEMM.
 __global__ void vault_remap_eids_kernel(
@@ -1580,6 +1737,21 @@ void cuda_vault_launch_unpack(const void* vmb_dev1, void* dst_x,
         (const RemoteVaultMailbox*)vmb_dev1, (uint16_t*)dst_x,
         (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
         (int32_t*)dst_tok_counts, M, topk, K);
+}
+
+void cuda_vault_launch_unpack_aligned(
+    const void* vmb_dev1, void* dst_x, void* dst_topk, void* dst_weights,
+    void* dst_layer_idx, void* dst_tok_counts, const void* vault_slot_of,
+    void* sorted_ids, void* expert_ids, void* num_tokens_padded_out,
+    int M, int topk, int K, int num_experts, int block_size, int max_pad,
+    void* stream) {
+    vault_unpack_and_align_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const RemoteVaultMailbox*)vmb_dev1, (uint16_t*)dst_x,
+        (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
+        (int32_t*)dst_tok_counts, (const int32_t*)vault_slot_of,
+        (int32_t*)sorted_ids, (int32_t*)expert_ids,
+        (int32_t*)num_tokens_padded_out,
+        M, topk, K, num_experts, block_size, max_pad);
 }
 
 void cuda_vault_launch_remap_eids(void* expert_ids,
