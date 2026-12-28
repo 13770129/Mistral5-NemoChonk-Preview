@@ -396,27 +396,31 @@ class ExtensibleKVCache:
             return base_headroom
         return max(base_headroom, self._highctx_headroom_bytes)
 
-    def ensure_prefill_headroom(self, num_tokens: int) -> int:
+    def ensure_prefill_headroom(
+        self, num_tokens: int, *, force_full: bool = False
+    ) -> int:
         """Return lent prefill workspace to the allocator before a large
-        prefill batch executes, shrinking tail VMM expert slabs if needed.
+        prefill (or full-logits logprobs) batch executes, shrinking tail VMM
+        expert slabs if needed.
 
-        No-op for decode / small batches (`num_tokens <= _prefill_loan_min_tokens`)
-        so steady-state decode keeps the extra GPU-0 hot expert slots without
-        sacrificing large-prefill or 1M OOM headroom."""
+        No-op for normal decode / small batches (`num_tokens <=
+        _prefill_loan_min_tokens` and `force_full=False`) so steady-state
+        decode keeps the extra GPU-0 hot expert slots without sacrificing
+        large-prefill, `logprobs=True`, or 1M OOM headroom."""
         if (
             self._elastic_expert_cache is None
             or self._elastic_block_mapped is None
         ):
             return 0
         min_toks = getattr(self, "_prefill_loan_min_tokens", 512)
-        if num_tokens <= min_toks:
+        if not force_full and num_tokens <= min_toks:
             return 0
         prefill_h = getattr(self, "_prefill_headroom_bytes", 0)
         if prefill_h <= 0:
             return 0
         decode_h = getattr(self, "_elastic_headroom_bytes", 0)
         mid_toks = getattr(self, "_prefill_loan_mid_tokens", 2048)
-        if num_tokens <= mid_toks:
+        if not force_full and num_tokens <= mid_toks:
             req_h = min(prefill_h, max(decode_h, prefill_h // 2))
         else:
             req_h = max(decode_h, prefill_h)

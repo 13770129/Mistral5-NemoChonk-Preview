@@ -359,7 +359,11 @@ class SplitDF12LMHead:
             (self.max_rows,), dtype=torch.float32, device=self.dev0)
         self._row_max0_dev1 = torch.empty(
             (self.max_rows,), dtype=torch.float32, device=self.dev1)
+        self._row_max1_dev0 = torch.empty(
+            (self.max_rows,), dtype=torch.float32, device=self.dev0)
         self._rm_host = torch.empty(
+            (self.max_rows,), dtype=torch.float32, pin_memory=True)
+        self._rm1_host = torch.empty(
             (self.max_rows,), dtype=torch.float32, pin_memory=True)
         self._best_val0 = torch.empty(
             (self.max_rows,), dtype=self._val_dtype, device=self.dev0)
@@ -744,6 +748,7 @@ class SplitDF12LMHead:
         cur0 = torch.cuda.current_stream(self.dev0)
         ev_input = torch.cuda.Event()
         ev_rowmax0 = torch.cuda.Event()
+        ev_rowmax1 = torch.cuda.Event()
         ev_output = torch.cuda.Event()
 
         temp0, seeds0, minp0, exp0, pos0, hidden0 = self._input_views(
@@ -853,6 +858,8 @@ class SplitDF12LMHead:
                     outv1_rm[:m], self._num_blocks,
                     PADDED_BLOCKS=self._padded_blocks,
                 )
+                self._rm1_host[:m].copy_(outv1_rm[:m], non_blocking=True)
+                ev_rowmax1.record(self.stream1)
                 self.stream1.wait_event(ev_rowmax0)
                 self._row_max0_dev1[:m].copy_(
                     self._rm_host[:m], non_blocking=True
@@ -891,7 +898,30 @@ class SplitDF12LMHead:
         # torch.cuda.stream() bypasses vLLM's patched set_stream on exit.
         torch.cuda.set_stream(cur0)
 
-        if not has_min_p:
+        if has_min_p:
+            cur0.wait_event(ev_rowmax1)
+            self._row_max1_dev0[:m].copy_(
+                self._rm1_host[:m], non_blocking=True
+            )
+            _max_rows_kernel[(m,)](
+                self._row_max0[:m],
+                self._row_max1_dev0[:m],
+                self._global_max0[:m],
+            )
+            global_max0 = self._global_max0[:m]
+            _exact_ze_target_argmax_kernel[(m, self._num_blocks)](
+                self._local_argmax0[:m], self._local_argmax0.stride(0),
+                self._local_max0[:m], self._local_max0.stride(0),
+                self._logits0[:m], self._logits0.stride(0),
+                exp0[:m], temp0[:temp_len], seeds0[:seeds_len], pos0[:m],
+                minp0[:minp_len], global_max0,
+                self.half, vocab_offset=0,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                USE_FP64=use_fp64,
+                APPLY_TEMPERATURE=True,
+                HAS_MIN_P=True,
+            )
+        else:
             _exact_ze_target_argmax_kernel[(m, self._num_blocks)](
                 self._local_argmax0[:m], self._local_argmax0.stride(0),
                 self._local_max0[:m], self._local_max0.stride(0),
@@ -908,24 +938,7 @@ class SplitDF12LMHead:
         self._out_gpu0[:self._out_bytes].copy_(
             self._out_host[:self._out_bytes], non_blocking=True
         )
-        outv0_val, outv0_idx, outv0_rm = self._output_views(self._out_gpu0)
-        if has_min_p:
-            _max_rows_kernel[(m,)](
-                self._row_max0[:m], outv0_rm[:m], self._global_max0[:m]
-            )
-            global_max0 = self._global_max0[:m]
-            _exact_ze_target_argmax_kernel[(m, self._num_blocks)](
-                self._local_argmax0[:m], self._local_argmax0.stride(0),
-                self._local_max0[:m], self._local_max0.stride(0),
-                self._logits0[:m], self._logits0.stride(0),
-                exp0[:m], temp0[:temp_len], seeds0[:seeds_len], pos0[:m],
-                minp0[:minp_len], global_max0,
-                self.half, vocab_offset=0,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                USE_FP64=use_fp64,
-                APPLY_TEMPERATURE=True,
-                HAS_MIN_P=True,
-            )
+        outv0_val, outv0_idx, _ = self._output_views(self._out_gpu0)
         _combine_split_best_kernel[(m,)](
             self._local_max0[:m], self._local_max0.stride(0),
             self._local_argmax0[:m], self._local_argmax0.stride(0),

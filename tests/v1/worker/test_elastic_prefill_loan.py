@@ -121,6 +121,25 @@ def test_large_prefill_shrinks_when_still_short(monkeypatch) -> None:
     assert shrink_calls == [expected_deficit]
 
 
+def test_force_full_for_logprobs_on_small_decode_batch(monkeypatch) -> None:
+    # Small decode batch (M=4) with logprobs=True bypasses SplitDF12LMHead and
+    # materializes [M, 262144] logits, so force_full=True must request full
+    # 1.6 GiB headroom even though num_tokens <= 512.
+    total = int(23.6 * GIB)
+    free = int(1.1 * GIB)
+    cache, shrink_calls = _make_kv_cache(target_b=int(22.9 * GIB))
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda _dev: (free, total)
+    )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+
+    freed = cache.ensure_prefill_headroom(4, force_full=True)
+
+    expected_deficit = int(1.6 * GIB) - (int(22.9 * GIB) - (total - free))
+    assert freed == expected_deficit
+    assert shrink_calls == [expected_deficit]
+
+
 def test_highctx_headroom_overrides_prefill_headroom(monkeypatch) -> None:
     total = int(23.6 * GIB)
     free = int(2.7 * GIB)  # avail = 2.0 GiB > 1.6 GiB, but < 4.37 GiB highctx
