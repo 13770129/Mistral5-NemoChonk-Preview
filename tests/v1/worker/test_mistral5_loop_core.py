@@ -408,7 +408,8 @@ def test_load_weights_exempts_loop_core_parameters(monkeypatch) -> None:
     cfg = LoopCoreConfig(enabled=True, start_layer=16, end_layer=26, midpoint_layer=20)
     ctrl = Mistral5LoopCoreController(cfg, hidden_size=16, num_residual_streams=2)
     expected = {f"model._loop_core.{k}" for k, _ in ctrl.named_parameters()}
-    assert len(expected) == 13
+    # 13 base gate/bridge/router params + 10*2 WidePass2LayerAdapter params.
+    assert len(expected) == 33
 
     class _DummyLoader:
         def __init__(self, _model) -> None:
@@ -465,3 +466,126 @@ def test_set_pass2_flags_skips_wait_event_when_not_deferred_in_current_capture()
     assert cache._loop_pass2_active is True
     ctrl._set_pass2_flags(layers, False)
     assert cache._loop_pass2_active is False
+
+
+def test_w83_layer_adapters_and_router_bias_step0_and_trained() -> None:
+    torch.manual_seed(17)
+    cfg = LoopCoreConfig(
+        enabled=True,
+        start_layer=0,
+        end_layer=2,
+        midpoint_layer=0,
+        adapter_rank=8,
+        router_bias_enabled=True,
+    )
+    ctrl = Mistral5LoopCoreController(
+        cfg, hidden_size=16, num_residual_streams=2, num_experts=8
+    )
+
+    class _StubMoELayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = None
+            self.mlp = types.SimpleNamespace(
+                experts=types.SimpleNamespace(top_k=2),
+                gate=types.SimpleNamespace(out_features=8),
+                _loop_pass2_moe_spec=False,
+                _loop_pass2_allow_vault=False,
+                _loop_pass2_router_bias=None,
+                _get_humming_fe=lambda: None,
+            )
+
+        def forward(self, positions, h, block_input):
+            return h + 0.1, block_input
+
+    layers = nn.ModuleList([_StubMoELayer(), _StubMoELayer()])
+    ctrl.preallocate_buffers(layers)
+    assert set(ctrl.router_biases.keys()) == {"0", "1"}
+
+    # Step 0: layer adapter w_up == 0 and router_bias == 0 -> exact identity
+    x = torch.randn(3, 32, dtype=torch.bfloat16)
+    out_ad = ctrl.layer_adapters["0"](x, 2)
+    assert torch.equal(out_ad, x)
+
+    ctrl._set_pass2_flags(layers, True)
+    logits = torch.zeros(2, 8, dtype=torch.float32)
+    assert torch.equal(apply_loop_pass2_moe_spec(logits, layers[0].mlp), logits)
+
+    # Non-zero trained router bias & layer adapter actively steer Pass 2
+    with torch.no_grad():
+        ctrl.router_biases["0"][3] = 5.0
+        ctrl.layer_adapters["0"].w_up.weight.fill_(0.5)
+    steered = apply_loop_pass2_moe_spec(logits, layers[0].mlp)
+    assert steered[0, 3].item() == 5.0 and steered[0, 0].item() == 0.0
+    assert not torch.equal(ctrl.layer_adapters["0"](x, 2), x)
+    ctrl._set_pass2_flags(layers, False)
+    assert layers[0].mlp._loop_pass2_router_bias is None
+
+
+def test_w83_conditional_2graph_hysteresis_and_force_modes() -> None:
+    cfg = LoopCoreConfig(
+        enabled=True,
+        start_layer=0,
+        end_layer=1,
+        midpoint_layer=0,
+        conditional=True,
+        halt_threshold=0.5,
+        halt_threshold_off=0.35,
+        min_loop_rounds=2,
+        adapter_rank=4,
+    )
+    ctrl = Mistral5LoopCoreController(cfg, hidden_size=16, num_residual_streams=2)
+
+    # Below threshold -> stays Pass-1
+    assert ctrl._update_hysteresis(0.20) is False
+    # Crosses threshold -> activates Pass-2 with 2 sticky rounds
+    assert ctrl._update_hysteresis(0.60) is True
+    assert ctrl._update_hysteresis(0.10) is True  # sticky 1
+    assert ctrl._update_hysteresis(0.10) is True  # sticky 2
+    # Hysteresis band [0.35, 0.50) holds active
+    assert ctrl._update_hysteresis(0.40) is True
+    # Drops below halt_threshold_off -> returns to Pass-1
+    assert ctrl._update_hysteresis(0.30) is False
+
+    # _force_pass2_mode="pass1" skips Core layers and preserves block_input
+    class _ForbiddenLayer(nn.Module):
+        def forward(self, *args, **kwargs):
+            raise AssertionError("pass1 mode must not re-run Core layers")
+
+    layers = nn.ModuleList([_ForbiddenLayer()])
+    pos = torch.arange(4)
+    s1 = torch.randn(4, 32)
+    sentinel_bi = ("keep_me",)
+    ctrl._force_pass2_mode = "pass1"
+    out_s, out_bi = ctrl.run_pass2(layers, pos, s1, s1, sentinel_bi)
+    assert out_s is s1 and out_bi is sentinel_bi
+    assert 0.0 < float(ctrl._halt_prob_gpu.item()) < 1.0
+    ctrl._force_pass2_mode = None
+
+
+def test_w83_observe_prefill_exit_overwrites_stale_pending_seed() -> None:
+    cfg = LoopCoreConfig(
+        enabled=True,
+        start_layer=0,
+        end_layer=1,
+        midpoint_layer=0,
+        conditional=True,
+        halt_threshold=0.5,
+        halt_threshold_off=0.35,
+        min_loop_rounds=1,
+        adapter_rank=4,
+    )
+    ctrl = Mistral5LoopCoreController(cfg, hidden_size=16, num_residual_streams=2)
+    # Chunk 1 (low prob -> False) leaves _halt_d2h_pending=True.
+    with torch.no_grad():
+        ctrl.halting_router.fc2.bias.fill_(-4.0)
+    ctrl.observe_prefill_exit(torch.zeros(1, 32))
+    assert ctrl._halt_d2h_pending is True
+    assert float(ctrl._halt_prob_cpu.item()) < 0.1
+
+    # Chunk 2 (high prob -> True) must overwrite the pending seed via force=True.
+    with torch.no_grad():
+        ctrl.halting_router.fc2.bias.fill_(4.0)
+    ctrl.observe_prefill_exit(torch.zeros(1, 32))
+    assert ctrl.decide_next_pass2() is True
+    assert ctrl._last_halt_prob > 0.9

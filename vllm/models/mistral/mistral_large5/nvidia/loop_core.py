@@ -82,9 +82,13 @@ class LoopCoreConfig:
     input_gate_eta: float = 0.40
     output_gate_rank: int = 64
     loop_res_rank: int = 64
+    adapter_rank: int = 128
+    router_bias_enabled: bool = True
     halting_hidden: int = 64
     conditional: bool = False
     halt_threshold: float = 0.5
+    halt_threshold_off: float = 0.35
+    min_loop_rounds: int = 2
     reuse_topk: bool = True
     moe_spec_gpu_only: bool = True
     moe_spec_allow_vault: bool = False
@@ -113,6 +117,16 @@ class LoopCoreConfig:
         halt_thresh = max(
             0.0, min(1.0, _env_float("VLLM_MISTRAL5_LOOP_HALT_THRESH", 0.5))
         )
+        halt_thresh_off = max(
+            0.0,
+            min(
+                halt_thresh,
+                _env_float(
+                    "VLLM_MISTRAL5_LOOP_HALT_THRESH_OFF",
+                    max(0.0, halt_thresh - 0.15),
+                ),
+            ),
+        )
         return cls(
             enabled=True,
             mode=mode,
@@ -124,8 +138,12 @@ class LoopCoreConfig:
             max_decode_tokens=max(1, _env_int("VLLM_MISTRAL5_LOOP_MAX_TOKENS", 8)),
             rys_alpha=rys_alpha,
             input_gate_rank=max(8, _env_int("VLLM_MISTRAL5_LOOP_GATE_RANK", 136)),
+            adapter_rank=max(0, _env_int("VLLM_MISTRAL5_LOOP_ADAPTER_RANK", 128)),
+            router_bias_enabled=_env_flag("VLLM_MISTRAL5_LOOP_ROUTER_BIAS", "1"),
             conditional=_env_flag("VLLM_MISTRAL5_LOOP_CONDITIONAL", "0"),
             halt_threshold=halt_thresh,
+            halt_threshold_off=halt_thresh_off,
+            min_loop_rounds=max(0, _env_int("VLLM_MISTRAL5_LOOP_MIN_ROUNDS", 2)),
             reuse_topk=_env_flag("VLLM_MISTRAL5_LOOP_REUSE_TOPK", "1"),
             moe_spec_gpu_only=_env_flag("VLLM_MISTRAL5_LOOP_MOE_SPEC", "1"),
             moe_spec_allow_vault=_env_flag("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT", "0"),
@@ -223,6 +241,26 @@ class WideUpLoopOutputGate(nn.Module):
         return out.flatten(-2).to(orig_dtype)
 
 
+class WidePass2LayerAdapter(nn.Module):
+    """Per-layer Pass-2-only LOOM low-rank residual adapter over wide streams.
+
+    Zero-initialized `w_up` ensures step-0 output is bit-exact `h_streams`.
+    """
+
+    def __init__(self, hidden_size: int, rank: int = 128) -> None:
+        super().__init__()
+        self.w_down = nn.Linear(hidden_size, rank, bias=False, dtype=torch.float32)
+        self.w_up = nn.Linear(rank, hidden_size, bias=False, dtype=torch.float32)
+        nn.init.normal_(self.w_down.weight, std=0.02)
+        nn.init.zeros_(self.w_up.weight)
+
+    def forward(self, h_streams: torch.Tensor, num_streams: int) -> torch.Tensor:
+        orig_dtype = h_streams.dtype
+        h = h_streams.unflatten(-1, (num_streams, -1))
+        delta = self.w_up(F.silu(self.w_down(_rms_norm_f32(h))))
+        return (h.float() + delta).flatten(-2).to(orig_dtype)
+
+
 class WideLearnedHaltingRouter(nn.Module):
     """Lightweight `<0.2M`-param FP32 per-token halting router."""
 
@@ -251,6 +289,7 @@ class Mistral5LoopCoreController(nn.Module):
         hidden_size: int,
         num_residual_streams: int,
         device: torch.device | str | None = None,
+        num_experts: int = 512,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -259,6 +298,7 @@ class Mistral5LoopCoreController(nn.Module):
         self.midpoint_layer = cfg.midpoint_layer
         self.hidden_size = hidden_size
         self.num_residual_streams = num_residual_streams
+        self.num_experts = max(1, int(num_experts))
 
         self.input_gate = WideKnowinInputGate(
             hidden_size, rank=cfg.input_gate_rank, eta=cfg.input_gate_eta
@@ -267,25 +307,55 @@ class Mistral5LoopCoreController(nn.Module):
         self.output_gate = WideUpLoopOutputGate(
             hidden_size, rank=cfg.output_gate_rank
         )
+        self.layer_adapters = nn.ModuleDict(
+            {
+                str(idx): WidePass2LayerAdapter(hidden_size, rank=cfg.adapter_rank)
+                for idx in range(cfg.start_layer, cfg.end_layer)
+            }
+            if cfg.adapter_rank > 0
+            else {}
+        )
+        self.router_biases = nn.ParameterDict()
         self.halting_router = WideLearnedHaltingRouter(
             hidden_size, hidden_dim=cfg.halting_hidden
         )
         if device is not None:
             self.to(device)
 
-        if cfg.weights_path:
-            self.load_adapters(cfg.weights_path)
-
         # Saved per-layer Pass-1 topk indices for Core SparseMQA layers.
         self._saved_topk: dict[int, torch.Tensor] = {}
+        # 2-graph conditional dispatch override ("pass1" | "pass2" | None).
+        self._force_pass2_mode: str | None = None
+        # Async non-blocking 4-byte D2H halting state serialized on cur_s
+        # (zero cross-stream race, zero host sync).
+        param_dev = next(self.parameters()).device
+        self._halt_prob_gpu = torch.zeros(1, dtype=torch.float32, device=param_dev)
+        self._is_cuda_cond = cfg.conditional and param_dev.type == "cuda"
+        if self._is_cuda_cond:
+            self._halt_prob_cpu = torch.zeros(
+                1, dtype=torch.float32, device="cpu", pin_memory=True
+            )
+            self._halt_d2h_event: torch.cuda.Event | None = torch.cuda.Event()
+        else:
+            self._halt_prob_cpu = torch.zeros(
+                1, dtype=torch.float32, device="cpu"
+            )
+            self._halt_d2h_event = None
+        self._halt_d2h_pending: bool = False
+        self._cond_active: bool = False
+        self._cond_sticky_left: int = 0
+        self._last_halt_prob: float = 0.0
         # Counters for live telemetry / diagnostics.
         self.total_decode_calls: int = 0
         self.total_pass2_runs: int = 0
 
+        if cfg.weights_path:
+            self.load_adapters(cfg.weights_path)
+
         logger.info(
             "Mistral5LoopCoreController enabled: mode=%s core=L%d..L%d "
             "(mid=L%d) passes=%d decode_only=%s moe_spec=%s pass2_topk=%s "
-            "reuse_topk=%s conditional=%s",
+            "reuse_topk=%s conditional=%s adapter_rank=%d router_bias=%s",
             cfg.mode,
             cfg.start_layer,
             cfg.end_layer - 1,
@@ -296,6 +366,8 @@ class Mistral5LoopCoreController(nn.Module):
             cfg.pass2_top_k,
             cfg.reuse_topk,
             cfg.conditional,
+            cfg.adapter_rank,
+            cfg.router_bias_enabled,
         )
 
     def load_adapters(self, path: str) -> None:
@@ -321,7 +393,30 @@ class Mistral5LoopCoreController(nn.Module):
         return not (self.cfg.decode_only and num_tokens > self.cfg.max_decode_tokens)
 
     def preallocate_buffers(self, layers: nn.ModuleList) -> None:
-        """Eagerly allocate persistent Pass-1 topk buffers outside CUDA graph pools."""
+        """Eagerly allocate persistent Pass-1 topk buffers & Pass-2 router
+        biases outside CUDA graph pools."""
+        param_dev = next(self.parameters()).device
+        if self.cfg.router_bias_enabled:
+            for idx in range(self.start_layer, self.end_layer):
+                mlp = getattr(layers[idx], "mlp", None)
+                if mlp is not None and hasattr(mlp, "experts"):
+                    key = str(idx)
+                    if key not in self.router_biases:
+                        n_exp = getattr(
+                            getattr(mlp, "gate", None),
+                            "out_features",
+                            self.num_experts,
+                        )
+                        if not isinstance(n_exp, int) or n_exp <= 0:
+                            n_exp = self.num_experts
+                        self.router_biases[key] = nn.Parameter(
+                            torch.zeros(
+                                n_exp, dtype=torch.float32, device=param_dev
+                            )
+                        )
+            if self.cfg.weights_path:
+                # Re-apply checkpoint now that router_biases are registered.
+                self.load_adapters(self.cfg.weights_path)
         if not self.cfg.reuse_topk:
             return
         for idx in range(self.start_layer, self.end_layer):
@@ -344,6 +439,66 @@ class Mistral5LoopCoreController(nn.Module):
                         dtype=topk_buf.dtype,
                         device=topk_buf.device,
                     )
+
+    def record_halt_prob(self, exit_streams: torch.Tensor) -> None:
+        """CUDA-graph-safe halting router evaluation into `_halt_prob_gpu`."""
+        p_max = self.halting_router(
+            exit_streams, self.num_residual_streams
+        ).max()
+        self._halt_prob_gpu.copy_(p_max.reshape(1))
+
+    def observe_prefill_exit(self, last_token_streams: torch.Tensor) -> None:
+        """Seed conditional 2-graph dispatch from the final prefill token's L25
+        hidden state so Decode Round 0 immediately selects the right graph."""
+        if not self.cfg.conditional or last_token_streams.numel() == 0:
+            return
+        if (
+            last_token_streams.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        self.record_halt_prob(last_token_streams)
+        self.enqueue_halt_d2h(force=True)
+
+    def _update_hysteresis(self, prob: float) -> bool:
+        self._last_halt_prob = prob
+        if prob >= self.cfg.halt_threshold:
+            self._cond_active = True
+            self._cond_sticky_left = self.cfg.min_loop_rounds
+        elif self._cond_sticky_left > 0:
+            self._cond_sticky_left -= 1
+        elif prob < self.cfg.halt_threshold_off:
+            self._cond_active = False
+        return self._cond_active
+
+    def decide_next_pass2(self) -> bool:
+        """Non-blocking decision for 2-graph conditional replay (zero sync)."""
+        if self._halt_d2h_pending:
+            ready = (
+                self._halt_d2h_event is None
+                or self._halt_d2h_event.query()
+            )
+            if ready:
+                prob = float(self._halt_prob_cpu[0].item())
+                self._halt_d2h_pending = False
+                self._update_hysteresis(prob)
+        self.total_decode_calls += 1
+        if self._cond_active:
+            self.total_pass2_runs += 1
+        return self._cond_active
+
+    def enqueue_halt_d2h(self, *, force: bool = False) -> None:
+        """Async 4-byte D2H copy of `_halt_prob_gpu` serialized on `cur_s`."""
+        if not self.cfg.conditional or (self._halt_d2h_pending and not force):
+            return
+        if self._is_cuda_cond and self._halt_d2h_event is not None:
+            cur_s = torch.cuda.current_stream(self._halt_prob_gpu.device)
+            self._halt_prob_cpu.copy_(self._halt_prob_gpu, non_blocking=True)
+            self._halt_d2h_event.record(cur_s)
+            self._halt_d2h_pending = True
+        else:
+            self._halt_prob_cpu.copy_(self._halt_prob_gpu)
+            self._halt_d2h_pending = True
 
     def attach_pass1_topk_capture(
         self, layers: nn.ModuleList, num_tokens: int
@@ -490,6 +645,12 @@ class Mistral5LoopCoreController(nn.Module):
                 mlp._loop_pass2_moe_spec = active and self.cfg.moe_spec_gpu_only
                 mlp._loop_pass2_allow_vault = active and self.cfg.moe_spec_allow_vault
                 mlp._loop_pass2_top_k = self.cfg.pass2_top_k if active else None
+                key = str(idx)
+                mlp._loop_pass2_router_bias = (
+                    self.router_biases[key]
+                    if (active and key in self.router_biases)
+                    else None
+                )
                 fe = mlp._get_humming_fe() if hasattr(mlp, "_get_humming_fe") else None
                 cache = getattr(fe, "_expert_cache", None) if fe is not None else None
                 if cache is not None:
@@ -531,24 +692,31 @@ class Mistral5LoopCoreController(nn.Module):
         if not self.should_loop_batch(num_tokens):
             return pass1_exit_streams, pass1_next_block_input
 
-        self.total_decode_calls += 1
+        # 2-graph conditional dispatch modes (used during FULL graph capture).
+        if self._force_pass2_mode == "pass1":
+            if self.cfg.conditional:
+                self.record_halt_prob(pass1_exit_streams)
+            return pass1_exit_streams, pass1_next_block_input
 
-        # Conditional halting gate (eager decode only; skipped during capture
-        # so CUDA graphs keep static control flow).
-        if (
-            self.cfg.conditional
-            and not (
+        if self._force_pass2_mode == "pass2":
+            if self.cfg.conditional:
+                self.record_halt_prob(pass1_exit_streams)
+        else:
+            self.total_decode_calls += 1
+            # Eager conditional halting gate (skipped during CUDA graph capture
+            # where 2-graph conditional dispatch selects graph_pass1 vs graph_pass2).
+            if self.cfg.conditional and not (
                 pass1_exit_streams.is_cuda
                 and torch.cuda.is_current_stream_capturing()
-            )
-        ):
-            probs = self.halting_router(
-                pass1_exit_streams, self.num_residual_streams
-            )
-            if bool((probs < self.cfg.halt_threshold).all().item()):
-                return pass1_exit_streams, pass1_next_block_input
+            ):
+                probs = self.halting_router(
+                    pass1_exit_streams, self.num_residual_streams
+                )
+                prob_max = float(probs.max().item())
+                if not self._update_hysteresis(prob_max):
+                    return pass1_exit_streams, pass1_next_block_input
+            self.total_pass2_runs += 1
 
-        self.total_pass2_runs += 1
         cur_s = pass1_exit_streams
         snaps = self._snapshot_core_gdp(layers)
         try:
@@ -568,6 +736,14 @@ class Mistral5LoopCoreController(nn.Module):
                     h, loop_block_input = layers[idx](
                         positions, h, loop_block_input
                     )
+                    if self.cfg.mode == "gated":
+                        key = str(idx)
+                        if key in self.layer_adapters:
+                            h = self.layer_adapters[key](
+                                h, self.num_residual_streams
+                            )
+                            # Recompute next layer's input_reads from adapted h.
+                            loop_block_input = None
                     if (
                         self.cfg.mode == "gated"
                         and idx == self.midpoint_layer
@@ -646,7 +822,12 @@ def apply_loop_pass2_moe_spec(
     router_logits: torch.Tensor,
     mlp: nn.Module,
 ) -> torch.Tensor:
-    """Mask non-GPU-resident experts during Pass-2 MoE routing (MoE-Spec)."""
+    """Apply optional LOOM Pass-2 router bias and MoE-Spec GPU-residency mask."""
+    router_bias = getattr(mlp, "_loop_pass2_router_bias", None)
+    if router_bias is not None:
+        router_logits = (
+            router_logits + router_bias.to(router_logits.dtype).unsqueeze(0)
+        )
     mask_out = get_loop_pass2_moe_spec_mask(mlp)
     if mask_out is None:
         return router_logits

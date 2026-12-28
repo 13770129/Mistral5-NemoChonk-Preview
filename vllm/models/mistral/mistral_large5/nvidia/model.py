@@ -879,12 +879,18 @@ class MistralLarge5Model(nn.Module, EagleModelMixin):
             and loop_cfg.start_layer >= self.start_layer
             and loop_cfg.end_layer <= self.end_layer
         ):
+            num_routed = getattr(
+                config,
+                "num_routed_experts",
+                getattr(config, "n_routed_experts", 512),
+            )
             self._loop_core: Mistral5LoopCoreController | None = (
                 Mistral5LoopCoreController(
                     loop_cfg,
                     hidden_size=config.hidden_size,
                     num_residual_streams=self.num_residual_streams,
                     device=current_platform.device_type,
+                    num_experts=int(num_routed) if num_routed else 512,
                 )
             )
             self._loop_core.preallocate_buffers(self.layers)
@@ -970,32 +976,56 @@ class MistralLarge5Model(nn.Module, EagleModelMixin):
         loop_active = loop_core is not None and loop_core.should_loop_batch(
             num_tokens
         )
+        loop_pass1_only = (
+            loop_active
+            and getattr(loop_core, "_force_pass2_mode", None) == "pass1"
+        )
         loop_entry_streams: torch.Tensor | None = None
         loop_mid_streams: torch.Tensor | None = None
-        if loop_active:
+        if loop_active and not loop_pass1_only:
             assert loop_core is not None
             loop_core.attach_pass1_topk_capture(self.layers, num_tokens)
         try:
             for idx in range(self.start_layer, self.end_layer):
-                if loop_active and idx == loop_core.start_layer:
+                if (
+                    loop_active
+                    and not loop_pass1_only
+                    and idx == loop_core.start_layer
+                ):
                     loop_entry_streams = residual_streams.clone()
                 layer = self.layers[idx]
                 residual_streams, block_input = layer(
                     positions, residual_streams, block_input
                 )
-                if loop_active and idx == loop_core.midpoint_layer:
+                if (
+                    loop_active
+                    and not loop_pass1_only
+                    and idx == loop_core.midpoint_layer
+                ):
                     loop_mid_streams = residual_streams.clone()
                 if loop_active and idx == loop_core.end_layer - 1:
-                    assert loop_entry_streams is not None
-                    loop_core.clear_pass1_topk_capture(self.layers)
-                    residual_streams, block_input = loop_core.run_pass2(
-                        self.layers,
-                        positions,
-                        loop_entry_streams,
-                        residual_streams,
-                        block_input,
-                        pass1_mid_streams=loop_mid_streams,
-                    )
+                    if loop_pass1_only:
+                        assert loop_core is not None
+                        if loop_core.cfg.conditional:
+                            loop_core.record_halt_prob(residual_streams)
+                    else:
+                        assert loop_entry_streams is not None
+                        loop_core.clear_pass1_topk_capture(self.layers)
+                        residual_streams, block_input = loop_core.run_pass2(
+                            self.layers,
+                            positions,
+                            loop_entry_streams,
+                            residual_streams,
+                            block_input,
+                            pass1_mid_streams=loop_mid_streams,
+                        )
+                elif (
+                    loop_core is not None
+                    and not loop_active
+                    and loop_core.cfg.conditional
+                    and idx == loop_core.end_layer - 1
+                ):
+                    loop_core.observe_prefill_exit(residual_streams[-1:])
                 if (
                     self.aux_hidden_state_layers
                     and (idx + 1) >= self._aux_first_local_layer

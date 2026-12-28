@@ -683,6 +683,17 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.intermediate_tensor_rows: dict[
             BatchExecutionDescriptor, dict[str, int]
         ] = {}
+        # Optional Pass-2 FULL CUDA graphs for 2-graph conditional looping
+        # (W8-3; empty and zero-overhead when VLLM_MISTRAL5_LOOP_CORE=0).
+        self.loop_pass2_graphs: dict[
+            BatchExecutionDescriptor, torch.cuda.CUDAGraph
+        ] = {}
+        self._loop_core_ref: Any = None
+
+    def release_graphs(self) -> None:
+        self.loop_pass2_graphs.clear()
+        self._loop_core_ref = None
+        super().release_graphs()
 
     def capture(
         self,
@@ -897,13 +908,94 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        def _find_loop_core(root: nn.Module) -> Any:
+            lm = getattr(root, "language_model", None)
+            for obj in (
+                root,
+                getattr(root, "model", None),
+                lm,
+                getattr(lm, "model", None),
+            ):
+                lc = getattr(obj, "_loop_core", None)
+                if lc is not None:
+                    return lc
+            return None
+
+        loop_core = _find_loop_core(model)
+        cond_loop = (
+            loop_core is not None
+            and getattr(getattr(loop_core, "cfg", None), "enabled", False)
+            and getattr(getattr(loop_core, "cfg", None), "conditional", False)
+        )
+        if cond_loop:
+            assert loop_core is not None
+            loop_core._force_pass2_mode = "pass1"
+            try:
+                super().capture(create_forward_fn, progress_bar_desc)
+            finally:
+                loop_core._force_pass2_mode = None
+
+            pass2_descs = [
+                desc
+                for desc in self.graphs
+                if desc.cg_mode == CUDAGraphMode.FULL
+                and desc.num_ubatches == 1
+                and loop_core.should_loop_batch(desc.num_tokens)
+            ]
+            if pass2_descs:
+                loop_core._force_pass2_mode = "pass2"
+                try:
+                    with graph_capture(self.device) as context:
+                        self.capture_stream = context.stream
+                        for desc in pass2_descs:
+                            warm_fn = create_forward_fn(desc)
+                            warm_fn(CUDAGraphMode.NONE)
+                            cap_fn = create_forward_fn(desc)
+                            graph = torch.cuda.CUDAGraph()
+                            get_offloader().sync_prev_onload()
+                            with (
+                                capture_pool(self.pool, self.vllm_config) as pool,
+                                torch.cuda.graph(
+                                    graph, pool, stream=self._capture_stream(desc)
+                                ),
+                            ):
+                                cap_fn(CUDAGraphMode.FULL)
+                                get_offloader().join_after_forward()
+                            self.loop_pass2_graphs[desc] = graph
+                            compilation_counter.num_cudagraph_captured += 1
+                finally:
+                    loop_core._force_pass2_mode = None
+                self._loop_core_ref = loop_core
+                logger.info(
+                    "Captured %d Pass-2 conditional loop FULL CUDA graphs",
+                    len(self.loop_pass2_graphs),
+                )
+        else:
+            super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
-        super().run_fullgraph(desc)
+        if (
+            self._loop_core_ref is not None
+            and desc in self.loop_pass2_graphs
+        ):
+            assert desc.cg_mode == CUDAGraphMode.FULL, (
+                f"Expected FULL mode, got {desc.cg_mode}"
+            )
+            assert desc in self.graphs, f"No cudagraph for {desc}"
+            get_offloader().sync_prev_onload()
+            use_pass2 = self._loop_core_ref.decide_next_pass2()
+            graph = (
+                self.loop_pass2_graphs[desc]
+                if use_pass2
+                else self.graphs[desc]
+            )
+            graph.replay()
+            self._loop_core_ref.enqueue_halt_d2h()
+        else:
+            super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
             rows = self.intermediate_tensor_rows[desc]
