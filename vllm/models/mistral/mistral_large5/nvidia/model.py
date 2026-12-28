@@ -590,7 +590,9 @@ class MistralLarge5DecoderLayer(nn.Module):
             if scatter is not None
             else mixer_output
         )
-        if self._fw_basis is not None:
+        if self._fw_basis is not None and not getattr(
+            self, "_loop_pass2_active", False
+        ):
             if self._fw_basis.device != update.device or self._fw_basis.dtype != update.dtype:
                 self._fw_basis = self._fw_basis.to(device=update.device, dtype=update.dtype)
             update = apply_freeweights(
@@ -738,7 +740,11 @@ class MistralLarge5DecoderLayer(nn.Module):
                 if scatter is not None:
                     update = maybe_scatter_sublayer(self.mlp, update, scatter)
 
-        if self._fw_basis is not None and self.mlp is not None:
+        if (
+            self._fw_basis is not None
+            and self.mlp is not None
+            and not getattr(self, "_loop_pass2_active", False)
+        ):
             if self._fw_basis.device != update.device or self._fw_basis.dtype != update.dtype:
                 self._fw_basis = self._fw_basis.to(device=update.device, dtype=update.dtype)
             update = apply_freeweights(

@@ -25,6 +25,8 @@ def _token_request_mapping_kernel(
     query_start_loc, output, num_reqs, num_mapped, num_tokens
 ):
     token = tl.program_id(0) * 256 + tl.arange(0, 256)
+    if num_mapped is None:
+        num_mapped = tl.load(query_start_loc + num_reqs)
     req = _token_request(query_start_loc, token, num_reqs)
     tl.store(output + token, tl.where(token < num_mapped, req, 0), token < num_tokens)
 
@@ -32,13 +34,14 @@ def _token_request_mapping_kernel(
 def compute_token_to_req_indices(
     query_start_loc: torch.Tensor,
     out: torch.Tensor,
-    num_mapped_tokens: int,
+    num_mapped_tokens: int | None,
     num_tokens: int,
 ) -> torch.Tensor:
     """Map each of the first `num_tokens` tokens to its request index.
 
     Reads only the device `query_start_loc`, so it is safe to record in a
     CUDA graph. Tokens at or past `num_mapped_tokens` are mapped to 0.
+    Pass `None` to read that boundary from the device on each replay.
     """
     _token_request_mapping_kernel[((num_tokens + 255) // 256,)](
         query_start_loc,

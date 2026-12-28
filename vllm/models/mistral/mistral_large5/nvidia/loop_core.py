@@ -624,6 +624,7 @@ class Mistral5LoopCoreController(nn.Module):
     ) -> None:
         for idx in range(self.start_layer, self.end_layer):
             layer = layers[idx]
+            layer._loop_pass2_active = active
             attn = getattr(layer, "self_attn", None)
             if attn is not None and hasattr(attn, "attn") and hasattr(attn, "indexer"):
                 attn._loop_pass2_readonly_kv = active

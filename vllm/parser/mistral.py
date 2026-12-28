@@ -433,6 +433,10 @@ class MistralParser(ParserEngine):
         response_format = _mistral_response_format(request)
         # The grammar replaces response_format as the engine constraint.
         request.response_format = None
+        # The API normalizes missing tools to tool_choice="none", which
+        # mistral-common otherwise treats as a request for a grammar.
+        if not request.tools and response_format["type"] == "text":
+            return request
 
         grammar_factory = self.model_tokenizer.grammar_factory
 
