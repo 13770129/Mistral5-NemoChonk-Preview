@@ -392,6 +392,11 @@ class HummingExpertCache:
         self._promo_stream = torch.cuda.Stream(device=device, priority=0)
         self._promo_ev_start = torch.cuda.Event()
         self._promo_ev_done = torch.cuda.Event()
+        self._eager_vault_ev = torch.cuda.Event(enable_timing=False)
+        self._vault_eager_drain = (
+            os.getenv("VLLM_HUMMING_VAULT_EAGER_DRAIN", "1").strip().lower()
+            not in ("0", "false", "no")
+        )
         self._prefetch_stream = torch.cuda.Stream(device=device)
         self._prefetch_ev_start = torch.cuda.Event()
         self._prefetch_ev_done = torch.cuda.Event()
@@ -715,6 +720,27 @@ class HummingExpertCache:
                 BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
             )
         self._cpu_moe.join(output, num_tokens, **vault_kwargs)
+        if (
+            getattr(self, "_vault_eager_drain", True)
+            and self._remote_vault is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from vllm.compilation.breakable_cudagraph import (
+                BreakableCUDAGraphCapture,
+            )
+
+            if not BreakableCUDAGraphCapture.is_active():
+                ev = getattr(self, "_eager_vault_ev", None)
+                if ev is not None:
+                    # Drain GPU0 hybrid_join_kernel via non-blocking event
+                    # polling before returning to eager Python (where Triton
+                    # JIT cuModuleLoad / cudaMalloc / graph capture acquires
+                    # CUDA driver locks that can circularly deadlock with
+                    # GPU1 cuda_vault_watcher's cudaGraphLaunch). Never runs
+                    # during CUDA graph capture or replay (0 steady-state cost).
+                    ev.record(torch.cuda.current_stream(self.device))
+                    while not ev.query():
+                        time.sleep(0.00005)
         if self._defer_promo_join:
             if (
                 layer_idx == self.num_layers - 1

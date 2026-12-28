@@ -1853,7 +1853,49 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                     cudaError_t err = cudaGraphLaunch(
                         g_vault_exec[m], cuda_stream);
                     if (err == cudaSuccess) {
-                        err = cudaStreamSynchronize(cuda_stream);
+                        // Wait on host-coherent vmb->done written by the graph's
+                        // terminal vault_pack_and_signal_kernel (zero CUDA API
+                        // calls in the hot loop — avoids both blocking
+                        // cudaStreamSynchronize deadlocks and per-layer
+                        // cudaEventRecord/Query driver-lock overhead).
+                        int poll_spins = 0;
+                        while (!g_vault_stop.load(
+                            std::memory_order_relaxed)) {
+                            if (__atomic_load_n(
+                                    (const uint32_t*)&vmb->done,
+                                    __ATOMIC_ACQUIRE) == cur) {
+                                break;
+                            }
+                            if (++poll_spins < 8192) {
+#if defined(__x86_64__)
+                                _mm_pause();
+#endif
+                            } else {
+                                // Only touch CUDA runtime if GPU1 stalls
+                                // abnormally long (catch sticky errors).
+                                if ((poll_spins & 1023) == 0) {
+                                    cudaError_t q =
+                                        cudaStreamQuery(cuda_stream);
+                                    if (q != cudaSuccess &&
+                                        q != cudaErrorNotReady) {
+                                        err = q;
+                                        break;
+                                    }
+                                    if (q == cudaSuccess &&
+                                        __atomic_load_n(
+                                            (const uint32_t*)&vmb->done,
+                                            __ATOMIC_ACQUIRE) != cur) {
+                                        // Stream completed without signaling
+                                        // done; unblock GPU0 defensively.
+                                        __atomic_store_n(
+                                            (uint32_t*)&vmb->done, cur,
+                                            __ATOMIC_RELEASE);
+                                        break;
+                                    }
+                                }
+                                usleep(10);
+                            }
+                        }
                     }
                     if (err != cudaSuccess) {
                         fprintf(stderr,
@@ -2034,6 +2076,19 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                 }
 #endif
             }
+        }
+        // Bounded non-blocking drain of in-flight GPU1 work before tearing
+        // down events, swap_stream, g_vault_exec, and pinned vmb_host.
+        const auto exit_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < exit_deadline) {
+            const cudaError_t q_main = cudaStreamQuery(cuda_stream);
+            const cudaError_t q_swap =
+                own_swap_stream ? cudaStreamQuery(swap_stream) : cudaSuccess;
+            if (q_main != cudaErrorNotReady && q_swap != cudaErrorNotReady) {
+                break;
+            }
+            usleep(100);
         }
         for (int i = 0; i < VAULT_SWAP_RING_CAP; ++i) {
             if (swap_events[i] != nullptr) cudaEventDestroy(swap_events[i]);
