@@ -411,7 +411,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
-        set_offloader(create_offloader(self.vllm_config.offload_config))
+        set_offloader(
+            create_offloader(
+                self.vllm_config.offload_config, vllm_config=self.vllm_config
+            )
+        )
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -485,6 +489,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+            from vllm.models.mistral.mistral5.nvidia.humming_expert_cache import (
+                maybe_init_humming_expert_cache,
+            )
+
+            maybe_init_humming_expert_cache(self.model, self.vllm_config)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -833,6 +842,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.adaptive_verification is not None and self.draft_early_exit is not None:
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
+        if self.adaptive_verification is not None and self.sampler is not None:
+            self.adaptive_verification.sampling_states = (
+                self.sampler.sampling_states
+            )
 
         self.block_tables = BlockTables(
             block_sizes=[g.block_size for g in kv_cache_groups],
@@ -982,6 +995,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
+        is_padding: bool | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -1061,6 +1075,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 dummy_run=True,
                 skip_attn_for_dummy_run=skip_attn,
                 is_profile=is_profile,
+                is_padding=is_padding,
                 context_len=context_len,
                 num_dummy_reqs=num_reqs if requested_num_reqs else None,
                 valid_dummy_state_slots=valid_dummy_state_slots,
@@ -1342,7 +1357,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for batch in self.adaptive_verification.batches_to_profile(
                 self.cudagraph_manager.captured_token_counts()
             ):
-                self._dummy_run(**batch, skip_eplb=True)
+                self._dummy_run(**batch, skip_eplb=True, is_padding=False)
         self.adaptive_verification.set_initial_cost_curves(timings)
 
     def _remove_request(self, req_id: str) -> bool:
@@ -1850,6 +1865,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = self.model_state.select_sample_hidden_states(
                 hidden_states, input_batch
             )
+            if self.masked_token_ids is None and self.batch_sharder is None:
+                split_output = self.model_state.try_split_lm_head_sample(
+                    sample_hidden_states,
+                    input_batch,
+                    self.sampler,
+                    self.rejection_sampler,
+                    self.speculator,
+                    grammar_output=grammar_output,
+                )
+                if split_output is not None:
+                    return (
+                        split_output,
+                        split_output.num_sampled,
+                        split_output.num_rejected,
+                    )
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
@@ -1966,6 +1996,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        is_padding: bool | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
@@ -2072,6 +2103,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
+            if self.extensible_kv_cache is not None and not is_profile:
+                has_logprobs = (
+                    self.sampler is not None
+                    and input_batch.idx_mapping_np.size > 0
+                    and self.sampler.get_logprobs_dims(
+                        input_batch.idx_mapping_np
+                    )
+                    is not None
+                )
+                self.extensible_kv_cache.ensure_prefill_headroom(
+                    max(num_toks, batch_desc.num_tokens),
+                    force_full=has_logprobs,
+                )
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2128,7 +2172,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
-                is_padding=not is_profile,
+                is_padding=not is_profile if is_padding is None else is_padding,
                 # Only PCP memory profiling without MoE token gathering needs
                 # fresh prefills so each rank profiles its own token shard.
                 is_prefill=partition_profile,
@@ -2594,6 +2638,49 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            if (
+                grammar_output is not None
+                and grammar_output.next_forced_tokens is not None
+                and self.structured_outputs_worker is not None
+                and num_spec_tokens > 0
+            ):
+                draft_logits = getattr(self.speculator, "draft_logits", None)
+                use_exact_ze = bool(
+                    getattr(self.rejection_sampler, "use_exact_ze", False)
+                )
+                can_override_losslessly = (
+                    draft_logits is None
+                    or draft_logits.onehot is not None
+                    or use_exact_ze
+                )
+                if can_override_losslessly:
+                    onehot = (
+                        draft_logits.onehot
+                        if (
+                            draft_logits is not None
+                            and draft_logits.onehot is not None
+                            and not use_exact_ze
+                        )
+                        else None
+                    )
+                    conf_probs = (
+                        self.speculator.draft_token_confidence_probs
+                        if self.adaptive_verification is not None
+                        and hasattr(
+                            self.speculator, "draft_token_confidence_probs"
+                        )
+                        else None
+                    )
+                    self.structured_outputs_worker.apply_grammar_forced_drafts(
+                        draft_tokens,
+                        input_batch,
+                        num_sampled,
+                        grammar_output.structured_output_request_ids,
+                        grammar_output.next_forced_tokens,
+                        num_spec_tokens,
+                        draft_logits_onehot=onehot,
+                        draft_confidence_probs=conf_probs,
+                    )
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits

@@ -37,7 +37,7 @@ class Mistral5QuantConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 90
+        return 80
 
     @staticmethod
     def get_config_filenames() -> list[str]:

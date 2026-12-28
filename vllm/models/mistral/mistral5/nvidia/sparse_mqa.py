@@ -26,6 +26,7 @@ partial outputs (see `SparseMQAImpl._forward_dcp`).
 """
 
 import functools
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, cast
 
@@ -40,6 +41,9 @@ from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import (
+    unified_kv_cache_update,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.models.mistral.mistral5.nvidia.indexer import Mistral5Indexer
@@ -64,6 +68,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
@@ -80,6 +85,7 @@ from vllm.v1.attention.backends.utils import (
     split_prefill_chunks,
 )
 from vllm.v1.attention.ops.dcp import MLADCPManager
+from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -258,6 +264,7 @@ class SparseMQAMetadata(AttentionMetadata):
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     token_to_req: torch.Tensor
+    query_start_loc: torch.Tensor | None = None
     # FP8 cache only: tokens on the FP8 kernel come first (decodes and short
     # prefills of long contexts), then those on the workspace.
     num_fp8_tokens: int = 0
@@ -268,6 +275,11 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_update_block_table = True
 
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
+        del kv_cache_spec
+        return max_decode_query_len(vllm_config)
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -277,6 +289,9 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        # Decode metadata only needs the per-token request map refreshed; the
+        # block table and slot mapping are views of persistent runner buffers.
+        self.supports_draft_decode_metadata_update = self.dcp_size == 1
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -290,6 +305,20 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
                 vllm_config.parallel_config
             )
             self.rows_per_prefill_query = _rows_per_prefill_query(local_heads)
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        # A draft decode advances the runner's persistent query_start_loc and
+        # slot mapping buffers in place. Recompute the per-token request map
+        # from the device boundaries so the refresh is safe inside a CUDA
+        # graph without a host sync.
+        if metadata.query_start_loc is None:
+            return
+        compute_token_to_req_indices(
+            metadata.query_start_loc,
+            metadata.token_to_req,
+            num_mapped_tokens=None,
+            num_tokens=metadata.num_actual_tokens,
+        )
 
     def build(
         self,
@@ -311,6 +340,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             token_to_req=common_attn_metadata.token_to_req_indices(
                 self.token_to_req_buffer
             ),
+            query_start_loc=common_attn_metadata.query_start_loc,
         )
         # The workspace route reads whole contexts, which DCP shards.
         if not self.is_fp8 or self.dcp_size > 1:
@@ -323,17 +353,22 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         )
         query_start_loc = common_attn_metadata.query_start_loc_cpu.numpy()
         if num_prefills:
-            # Precise for prefill requests, without a device sync.
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            assert seq_lens_cpu is not None
-            prefills = slice(num_decodes, num_decodes + num_prefills)
-            num_short = num_fp8_prefills(
-                np.diff(query_start_loc[num_decodes : prefills.stop + 1]),
-                seq_lens_cpu[prefills].numpy(),
-                self.rows_per_prefill_query,
-            )
-            num_decodes += num_short
-            num_prefills -= num_short
+            if self.workspace_rows == 0:
+                # No bf16 prefill workspace: run all prefills on FP8.
+                num_decodes += num_prefills
+                num_prefills = 0
+            else:
+                # Precise for prefill requests, without a device sync.
+                seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+                assert seq_lens_cpu is not None
+                prefills = slice(num_decodes, num_decodes + num_prefills)
+                num_short = num_fp8_prefills(
+                    np.diff(query_start_loc[num_decodes : prefills.stop + 1]),
+                    seq_lens_cpu[prefills].numpy(),
+                    self.rows_per_prefill_query,
+                )
+                num_decodes += num_short
+                num_prefills -= num_short
         # Requests [0, num_decodes) now run on the FP8 kernel.
         num_fp8_tokens = int(query_start_loc[num_decodes])
         return replace(
@@ -486,12 +521,16 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             vllm_config = get_current_vllm_config()
             self.prefill_kernel = bf16_kernel
             workspace_rows = _prefill_workspace_rows(vllm_config)
-            self.workspace_spec = (
-                (workspace_rows, 1, 2 * _HEAD_SIZE),
-                torch.bfloat16,
-            )
-            # Reserve it now, so that the memory profile counts it.
-            current_workspace_manager().get_simultaneous(self.workspace_spec)
+            if workspace_rows == 0:
+                # No bf16 prefill workspace: route all prefills to FP8.
+                self.workspace_spec = None
+            else:
+                self.workspace_spec = (
+                    (workspace_rows, 1, 2 * _HEAD_SIZE),
+                    torch.bfloat16,
+                )
+                # Reserve it now, so that the memory profile counts it.
+                current_workspace_manager().get_simultaneous(self.workspace_spec)
             text_config = vllm_config.model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
                 getattr(text_config, "dsa_fp8_kv_cache_scale_floor", 0.0)
@@ -531,6 +570,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if getattr(layer, "_loop_pass2_readonly_kv", False):
+            return
         if self.is_fp8:
             write_fp8_rows(
                 key,
@@ -750,6 +791,7 @@ class MistralSparseMQAAttention(nn.Module):
         self.kv_size = self.num_kv_heads * head_dim
         self.v_size = self.num_kv_heads * v_head_dim
         self.scaling = head_dim**-0.5
+        self.skip_topk: bool = False
 
         self.o_proj = RowParallelLinear(
             total_num_heads * v_head_dim,
@@ -787,6 +829,15 @@ class MistralSparseMQAAttention(nn.Module):
         self.attn.register_buffer(
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
+        self._kv_only_dsa_skip_enabled = (
+            os.environ.get("VLLM_DSA_KV_ONLY_SKIP", "1").strip().lower()
+            not in ("0", "false", "no")
+        )
+
+    def set_kv_only_final_rows(self, indices: torch.Tensor | None) -> None:
+        """Restrict the o_proj tail to these final rows (state-carrying
+        indexer/KV-write paths still run for all rows)."""
+        self._kv_only_final_rows = indices
 
     def forward(
         self,
@@ -795,7 +846,49 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
-        if self.indexer is not None:
+        indices = getattr(self, "_kv_only_final_rows", None)
+        if indices is not None and indices.numel() == 0:
+            if (
+                getattr(self, "_kv_only_dsa_skip_enabled", True)
+                and self.indexer is not None
+            ):
+                indexer_input = (
+                    normed_hidden_states
+                    if normed_hidden_states is not None
+                    else hidden_states
+                )
+                assert isinstance(indexer_input, torch.Tensor)
+                if not self.skip_topk:
+                    self.indexer.write_k_norm_cache_only(indexer_input)
+                if (
+                    not self.attn.attn_backend.forward_includes_kv_cache_update
+                    and self.attn.kv_sharing_target_layer_name is None
+                ):
+                    unified_kv_cache_update(
+                        key.view(
+                            -1, self.attn.num_kv_heads, self.attn.head_size
+                        ),
+                        value.view(
+                            -1, self.attn.num_kv_heads, self.attn.head_size_v
+                        ),
+                        self.attn.layer_name,
+                    )
+                return query[:0]
+            if self.indexer is not None and not self.skip_topk:
+                indexer_input = (
+                    normed_hidden_states
+                    if normed_hidden_states is not None
+                    else hidden_states
+                )
+                assert isinstance(indexer_input, torch.Tensor)
+                self.indexer(indexer_input)
+            attn_output = self.attn(query, key, value)
+            return attn_output[:0]
+        pass2_reuse_topk = getattr(self, "_loop_pass2_reuse_topk", None)
+        if pass2_reuse_topk is not None:
+            n_tok = query.shape[0]
+            self.attn.topk_indices_buffer[:n_tok].copy_(pass2_reuse_topk[:n_tok])
+        elif self.indexer is not None and not self.skip_topk:
             indexer_input = (
                 normed_hidden_states
                 if normed_hidden_states is not None
@@ -803,6 +896,12 @@ class MistralSparseMQAAttention(nn.Module):
             )
             assert isinstance(indexer_input, torch.Tensor)
             self.indexer(indexer_input)
+            save_topk = getattr(self, "_loop_save_topk_buf", None)
+            if save_topk is not None:
+                n_tok = query.shape[0]
+                save_topk[:n_tok].copy_(self.attn.topk_indices_buffer[:n_tok])
         attn_output = self.attn(query, key, value)
+        if indices is not None:
+            attn_output = attn_output[indices]
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output

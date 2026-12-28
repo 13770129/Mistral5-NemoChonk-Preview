@@ -96,10 +96,18 @@ _EXPORTS: dict[str, str] = {
 
 
 def create_humming_locks(device: torch.device | str) -> torch.Tensor:
-    from humming.ops import get_stream_k_locks_numel
-
     device = torch.device(device)
-    numel = get_stream_k_locks_numel(device)
+    try:
+        from humming.ops import get_stream_k_locks_numel
+
+        numel = get_stream_k_locks_numel(device)
+    except ImportError:
+        from vllm.utils.platform_utils import num_compute_units
+
+        device_index = device.index
+        if device_index is None:
+            device_index = torch.accelerator.current_device_index()
+        numel = num_compute_units(device_index) * 8
     return torch.zeros(numel, dtype=torch.int32, device=device)
 
 

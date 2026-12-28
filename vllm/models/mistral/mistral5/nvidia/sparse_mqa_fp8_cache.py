@@ -11,7 +11,36 @@ import math
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+
+@triton.jit
+def _fp32_to_e4m3fn_u8(x: tl.tensor) -> tl.tensor:
+    """Bit-exact IEEE-754 round-to-nearest-even FP32 -> FP8 E4M3FN as uint8."""
+    bits = x.to(tl.uint32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    abs_bits = bits & 0x7FFFFFFF
+    # NaN -> 0x7F
+    is_nan = abs_bits > 0x7F800000
+    # Clamp magnitude to max finite E4M3FN (448.0 = 0x43E00000)
+    clamped = tl.minimum(abs_bits, 0x43E00000)
+    # Normal E4M3FN threshold: 2^-6 = 0x3C800000
+    is_sub = clamped < 0x3C800000
+    # Normal path: rebias exp by -120, round 23-bit mantissa to 3 bits (RNE)
+    norm_u = clamped - (120 << 23)
+    # RNE rounding bias: 0x7FFFF + lsb_bit
+    lsb = (norm_u >> 20) & 1
+    norm_rounded = (norm_u + 0x7FFFF + lsb) >> 20
+    norm_byte = tl.minimum(norm_rounded, 0x7E)
+    # Subnormal path: scale by 2^9 = 512.0, round-to-nearest-even to integer [0..8]
+    # Note: if rounds to 8, becomes smallest normal (exp=1, mant=0 -> 0x08), which
+    # matches integer 8 in E4M3FN encoding!
+    sub_f = clamped.to(tl.float32, bitcast=True) * 512.0
+    sub_int = tl.extra.cuda.libdevice.rint(sub_f).to(tl.uint32)
+    out = tl.where(is_sub, sub_int, norm_byte)
+    out = tl.where(is_nan, 0x7F, out)
+    return (sign | out).to(tl.uint8)
 
 FP8_ROW_BYTES = 528
 _HEAD_SIZE = 256
@@ -32,6 +61,7 @@ def _write_fp8_rows_kernel(
     HEAD_SIZE: tl.constexpr,
     GROUP: tl.constexpr,
     ROW_BYTES: tl.constexpr,
+    USE_U8_FP8: tl.constexpr,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
@@ -58,10 +88,14 @@ def _write_fp8_rows_kernel(
                 tl.float32, bitcast=True
             )
             quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-            quant = tl.clamp(x * quant_scale, -448.0, 448.0).to(tl.float8e4nv)
+            clamped_x = tl.clamp(x * quant_scale, -448.0, 448.0)
+            if USE_U8_FP8:
+                quant_u8 = _fp32_to_e4m3fn_u8(clamped_x)
+            else:
+                quant_u8 = clamped_x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
             tl.store(
                 row + part * HEAD_SIZE + group * GROUP + cols,
-                quant.to(tl.uint8, bitcast=True),
+                quant_u8,
             )
             tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
 
@@ -109,5 +143,6 @@ def write_fp8_rows(
         HEAD_SIZE=_HEAD_SIZE,
         GROUP=_GROUP,
         ROW_BYTES=FP8_ROW_BYTES,
+        USE_U8_FP8=not current_platform.has_device_capability((8, 9)),
         num_warps=1,
     )

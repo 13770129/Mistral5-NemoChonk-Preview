@@ -88,6 +88,7 @@ class Sampler:
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+        self.has_extra_logits_proc = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -100,10 +101,16 @@ class Sampler:
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        may_mask = self.sampling_states.masks_logits(req_idx)
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        extra_proc = self.thinking_budget_state.add_request(req_idx, sampling_params)
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+            extra_proc |= processor.add_request(req_idx, sampling_params)
+        may_mask = self.sampling_states.masks_logits(req_idx) | extra_proc
+        self.has_extra_logits_proc[req_idx] = (
+            extra_proc
+            or self.sampling_states.top_k.np[req_idx]
+            != self.sampling_states.vocab_size
+            or self.sampling_states.top_p.np[req_idx] != 1.0
+        )
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
 
@@ -345,15 +352,24 @@ class Sampler:
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
-            sampled = gumbel_sample(
-                processed_logits,
-                expanded_idx_mapping,
-                self.sampling_states.temperature.gpu,
-                self.sampling_states.seeds.gpu,
-                pos,
-                apply_temperature=False,
-                is_drafting=False,
-                use_fp64=self.use_fp64_gumbel,
-            )
+            if (
+                top_k is None
+                and top_p is None
+                and np.all(
+                    self.sampling_states.temperature.np[idx_mapping_np] == 0.0
+                )
+            ):
+                sampled = torch.argmax(processed_logits, dim=-1)
+            else:
+                processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
+                sampled = gumbel_sample(
+                    processed_logits,
+                    expanded_idx_mapping,
+                    self.sampling_states.temperature.gpu,
+                    self.sampling_states.seeds.gpu,
+                    pos,
+                    apply_temperature=False,
+                    is_drafting=False,
+                    use_fp64=self.use_fp64_gumbel,
+                )
         return sampled, processed_logits

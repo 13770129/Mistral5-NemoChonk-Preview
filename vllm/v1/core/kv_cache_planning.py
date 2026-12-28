@@ -765,7 +765,9 @@ def _get_packed_kv_cache_groups(
     per page size) and split into groups covering the same number of pattern
     repeats (picked by `_approximate_gcd` to minimize padding), so all
     groups pack into the same per-block layout. Mamba buckets are additionally
-    split to fit the block the attention buckets already need.
+    split to fit the block the attention buckets already need. Draft-only
+    buckets are split one layer per group so a draft page cannot widen the
+    block.
     Returns None when the layout is not block-outermost or all layers already
     share one page size.
     """
@@ -835,12 +837,18 @@ def _get_packed_kv_cache_groups(
             spec.manager_cls, SlidingWindowManager
         )
 
+    def is_draft_only_bucket(spec: KVCacheGroup) -> bool:
+        return all(layer_configs[n].is_draft for n in spec.kv_cache_specs)
+
     anchor_bytes = max(
         (
             widest_group_bytes(
                 page_size_layers,
                 len(spec.kv_cache_specs)
                 if is_state_bucket(spec)
+                or (
+                    is_draft_only_bucket(spec) and len(page_size_layers) == 1
+                )
                 else num_groups_for(page_size_layers, balanced),
             )
             for spec, page_size_layers, balanced in bucketed
@@ -851,6 +859,8 @@ def _get_packed_kv_cache_groups(
     groups = []
     for spec, page_size_layers, balanced in bucketed:
         num_groups = num_groups_for(page_size_layers, balanced)
+        if is_draft_only_bucket(spec) and len(page_size_layers) == 1:
+            num_groups = len(spec.kv_cache_specs)
         # Cap a state group at the states a block already fits rather than let
         # it widen the block.
         if anchor_bytes and is_state_bucket(spec):

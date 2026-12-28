@@ -5,6 +5,7 @@ import torch
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     gumbel_block_argmax,
+    gumbel_noised_argmax,
     spec_step_seed,
     tl_rand32,
 )
@@ -133,6 +134,161 @@ def _compute_global_target_argmax(
 
 
 @triton.jit
+def _exact_ze_target_argmax_kernel(
+    # [num_logits, vocab_num_blocks]
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    # [num_logits, vocab_num_blocks]
+    target_local_max_ptr,
+    target_local_max_stride,
+    # [num_logits, V]
+    target_logits_ptr,
+    target_logits_stride,
+    # [num_logits]
+    expanded_idx_mapping_ptr,
+    # [max_num_reqs]
+    temp_ptr,
+    # [max_num_reqs]
+    seeds_ptr,
+    # [num_logits]
+    pos_ptr,
+    # [max_num_reqs]
+    min_p_ptr,
+    # [num_logits]
+    row_max_ptr,
+    vocab_size,
+    vocab_offset,
+    BLOCK_SIZE: tl.constexpr,
+    USE_FP64: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr = False,
+    HAS_MIN_P: tl.constexpr = False,
+):
+    logit_idx = tl.program_id(0).to(tl.int64)
+    block_idx = tl.program_id(1)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
+    is_valid_req = req_state_idx >= 0
+    temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
+        tl.float32
+    )
+    seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req, other=0)
+    pos = tl.load(pos_ptr + logit_idx)
+
+    block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = block_offsets < vocab_size
+    target_logits = tl.load(
+        target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
+        mask=mask,
+        other=float("-inf"),
+    ).to(tl.float32)
+    if APPLY_TEMPERATURE and temp != 0.0 and temp != 1.0:
+        target_logits = target_logits / temp
+    if HAS_MIN_P:
+        mp = tl.load(
+            min_p_ptr + req_state_idx,
+            mask=is_valid_req,
+            other=0.0,
+        ).to(tl.float32)
+        if temp != 0.0 and mp > 0.0:
+            r_max = tl.load(row_max_ptr + logit_idx).to(tl.float32)
+            if APPLY_TEMPERATURE and temp != 1.0:
+                r_max = r_max / temp
+            thresh = r_max + tl.log(tl.minimum(mp, 1.0))
+            target_logits = tl.where(
+                target_logits < thresh, float("-inf"), target_logits
+            )
+    value, idx = gumbel_noised_argmax(
+        target_logits,
+        vocab_offset + block_offsets,
+        mask,
+        seed,
+        pos,
+        temp,
+        IS_DRAFTING=False,
+        USE_FP64=USE_FP64,
+        APPLY_TEMPERATURE=False,
+    )
+    tl.store(
+        target_local_argmax_ptr
+        + logit_idx * target_local_argmax_stride
+        + block_idx,
+        vocab_offset + block_idx * BLOCK_SIZE + idx,
+    )
+    if USE_FP64:
+        tl.store(
+            target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
+            value.to(tl.float64),
+        )
+    else:
+        tl.store(
+            target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
+            value.to(tl.float32),
+        )
+
+
+@triton.jit
+def _exact_ze_verify_kernel(
+    # [num_reqs, num_speculative_steps + 1]
+    sampled_ptr,
+    sampled_stride,
+    # [num_reqs]
+    num_sampled_ptr,
+    # [num_logits]
+    draft_sampled_ptr,
+    # [num_logits, vocab_num_blocks]
+    target_local_max_ptr,
+    target_local_max_stride,
+    # [num_logits, vocab_num_blocks]
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    # [num_reqs + 1]
+    cu_num_logits_ptr,
+    vocab_num_blocks,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_draft_tokens = end_idx - start_idx - 1
+
+    accepted = True
+    accepted_length = 0
+    for i in range(num_draft_tokens):
+        if accepted:
+            logit_idx = start_idx + i
+            target_tok = _compute_global_target_argmax(
+                target_local_max_ptr,
+                target_local_max_stride,
+                target_local_argmax_ptr,
+                target_local_argmax_stride,
+                logit_idx,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+            )
+            draft_tok = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
+            tl.store(sampled_ptr + req_idx * sampled_stride + i, target_tok)
+            accepted_length += 1
+            if draft_tok >= 0:
+                accepted = target_tok == draft_tok
+            else:
+                accepted = False
+    if accepted:
+        bonus_tok = _compute_global_target_argmax(
+            target_local_max_ptr,
+            target_local_max_stride,
+            target_local_argmax_ptr,
+            target_local_argmax_stride,
+            start_idx + num_draft_tokens,
+            vocab_num_blocks,
+            PADDED_VOCAB_NUM_BLOCKS,
+        )
+        tl.store(
+            sampled_ptr + req_idx * sampled_stride + num_draft_tokens, bonus_tok
+        )
+        accepted_length += 1
+    tl.store(num_sampled_ptr + req_idx, accepted_length)
+
+
+@triton.jit
 def _compute_global_logprobs_and_logsumexp(
     token,
     mask,
@@ -159,9 +315,15 @@ def _compute_global_logprobs_and_logsumexp(
     draft_local_max_stride,
     draft_local_sumexp_ptr,
     draft_local_sumexp_stride,
+    # [num_logits]
+    draft_sampled_ptr,
+    # [max_num_reqs, num_speculative_steps]
+    onehot_ptr,
+    onehot_stride,
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_ONEHOT: tl.constexpr,
 ):
     target_logit = tl.load(
         target_logits_ptr + logit_idx * target_logits_stride + token,
@@ -179,31 +341,52 @@ def _compute_global_logprobs_and_logsumexp(
     )
     target_log_prob = target_logit - target_lse
     if HAS_DRAFT_LOGITS:
-        # draft_logits is stored pre-temperature, so apply scale first.
-        draft_logit = (
-            tl.load(
-                draft_logits_ptr
-                + tl.maximum(
-                    draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
-                )
-                * draft_logits_stride_0
-                + draft_step * draft_logits_stride_1
-                + token,
-                mask=mask & (token < draft_vocab_size),
-                other=float("-inf"),
+        is_onehot = False
+        if HAS_ONEHOT:
+            flag = tl.load(
+                onehot_ptr + req_state_idx * onehot_stride + draft_step,
+                mask=req_state_idx >= 0,
+                other=0,
+            )
+            is_onehot = flag != 0
+        if is_onehot:
+            delta_tok = tl.maximum(
+                tl.load(draft_sampled_ptr + logit_idx + 1), 0
+            )
+            draft_logit = tl.where(
+                mask & (token == delta_tok), 0.0, float("-inf")
             ).to(tl.float32)
-            / draft_temp
-        )
-        draft_lse = _compute_global_logsumexp(
-            draft_local_max_ptr,
-            draft_local_max_stride,
-            draft_local_sumexp_ptr,
-            draft_local_sumexp_stride,
-            logit_idx,
-            vocab_num_blocks,
-            PADDED_VOCAB_NUM_BLOCKS,
-        )
-        draft_log_prob = draft_logit - draft_lse
+            draft_lse = 0.0
+            draft_log_prob = draft_logit
+        else:
+            # draft_logits is stored pre-temperature, so apply scale first.
+            draft_logit = (
+                tl.load(
+                    draft_logits_ptr
+                    + tl.maximum(
+                        draft_logits_row(
+                            req_state_idx, draft_logits_row_mapping_ptr
+                        ),
+                        0,
+                    )
+                    * draft_logits_stride_0
+                    + draft_step * draft_logits_stride_1
+                    + token,
+                    mask=mask & (token < draft_vocab_size),
+                    other=float("-inf"),
+                ).to(tl.float32)
+                / draft_temp
+            )
+            draft_lse = _compute_global_logsumexp(
+                draft_local_max_ptr,
+                draft_local_max_stride,
+                draft_local_sumexp_ptr,
+                draft_local_sumexp_stride,
+                logit_idx,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+            )
+            draft_log_prob = draft_logit - draft_lse
     else:
         # One-hot draft: q(token) = 1, log_q = 0.
         draft_log_prob = 0.0
@@ -249,6 +432,11 @@ def _compute_local_logits_stats_kernel(
     draft_vocab_size,
     draft_logits_row_mapping_ptr,
     # [num_logits]
+    draft_sampled_ptr,
+    # [max_num_reqs, num_speculative_steps]
+    onehot_ptr,
+    onehot_stride,
+    # [num_logits]
     expanded_idx_mapping_ptr,
     # [num_logits]
     expanded_local_pos_ptr,
@@ -258,6 +446,7 @@ def _compute_local_logits_stats_kernel(
     num_logits,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_ONEHOT: tl.constexpr,
     draft_temp_ptr,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
@@ -314,23 +503,47 @@ def _compute_local_logits_stats_kernel(
             target_sumexp,
         )
         if HAS_DRAFT_LOGITS:
-            # Get local draft max and summed exponentials. draft_logits is
-            # stored pre-temperature, so apply scale first.
-            draft_logits = (
-                tl.load(
-                    draft_logits_ptr
-                    + tl.maximum(
-                        draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
-                    )
-                    * draft_logits_stride_0
-                    + draft_step_idx * draft_logits_stride_1
-                    + block_offsets,
-                    mask=draft_mask,
-                    other=float("-inf"),
-                ).to(tl.float32)
-                / draft_temp
-            )
-            draft_max, draft_sumexp = _compute_max_and_sumexp(draft_logits)
+            is_onehot = False
+            if HAS_ONEHOT:
+                flag = tl.load(
+                    onehot_ptr
+                    + req_state_idx * onehot_stride
+                    + draft_step_idx,
+                    mask=req_state_idx >= 0,
+                    other=0,
+                )
+                is_onehot = flag != 0
+            if is_onehot:
+                # Deterministic delta row: virtual stats so the global draft
+                # LSE is 0 (one-hot at the drafted token).
+                tok = tl.maximum(
+                    tl.load(draft_sampled_ptr + logit_idx + 1), 0
+                )
+                hit = block_offsets == tok
+                any_hit = tl.max(hit.to(tl.int32), axis=0) > 0
+                draft_max = tl.where(any_hit, 0.0, float("-inf"))
+                draft_sumexp = tl.where(any_hit, 1.0, 0.0)
+            else:
+                # Get local draft max and summed exponentials. draft_logits
+                # is stored pre-temperature, so apply scale first.
+                draft_logits = (
+                    tl.load(
+                        draft_logits_ptr
+                        + tl.maximum(
+                            draft_logits_row(
+                                req_state_idx, draft_logits_row_mapping_ptr
+                            ),
+                            0,
+                        )
+                        * draft_logits_stride_0
+                        + draft_step_idx * draft_logits_stride_1
+                        + block_offsets,
+                        mask=draft_mask,
+                        other=float("-inf"),
+                    ).to(tl.float32)
+                    / draft_temp
+                )
+                draft_max, draft_sumexp = _compute_max_and_sumexp(draft_logits)
             tl.store(
                 draft_local_max_ptr + logit_idx * draft_local_max_stride + block_idx,
                 draft_max,
@@ -364,6 +577,8 @@ def _compute_cumulative_log_p_kernel(
     draft_logits_stride_1,
     draft_vocab_size,
     draft_logits_row_mapping_ptr,
+    onehot_ptr,
+    onehot_stride,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -379,6 +594,7 @@ def _compute_cumulative_log_p_kernel(
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_ONEHOT: tl.constexpr,
     draft_temp_ptr,
 ):
     req_idx = tl.program_id(0)
@@ -421,9 +637,13 @@ def _compute_cumulative_log_p_kernel(
                     draft_local_max_stride,
                     draft_local_sumexp_ptr,
                     draft_local_sumexp_stride,
+                    draft_sampled_ptr,
+                    onehot_ptr,
+                    onehot_stride,
                     vocab_num_blocks,
                     PADDED_VOCAB_NUM_BLOCKS,
                     HAS_DRAFT_LOGITS,
+                    HAS_ONEHOT,
                 )
             )
             log_ratio = log_p + (target_logprob - draft_logprob)
@@ -458,6 +678,8 @@ def _compute_local_residual_mass_kernel(
     draft_logits_stride_1,
     draft_vocab_size,
     draft_logits_row_mapping_ptr,
+    onehot_ptr,
+    onehot_stride,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -477,6 +699,7 @@ def _compute_local_residual_mass_kernel(
     vocab_num_blocks,
     BLOCK_SIZE: tl.constexpr,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    HAS_ONEHOT: tl.constexpr,
     draft_temp_ptr,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
@@ -526,9 +749,13 @@ def _compute_local_residual_mass_kernel(
         draft_local_max_stride,
         draft_local_sumexp_ptr,
         draft_local_sumexp_stride,
+        draft_sampled_ptr,
+        onehot_ptr,
+        onehot_stride,
         vocab_num_blocks,
         PADDED_VOCAB_NUM_BLOCKS,
         True,  # HAS_DRAFT_LOGITS
+        HAS_ONEHOT,
     )
 
     # Compute the residual mass: max(p_i * M_b(x|x_{<i}) - M_s(x|x_{<i}), 0)
@@ -577,6 +804,8 @@ def _rejection_kernel(
     draft_logits_stride_1,
     draft_vocab_size,
     draft_logits_row_mapping_ptr,
+    onehot_ptr,
+    onehot_stride,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -606,6 +835,7 @@ def _rejection_kernel(
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_ONEHOT: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     FLY_WINDOW_SIZE: tl.constexpr,
@@ -740,9 +970,13 @@ def _rejection_kernel(
                         draft_local_max_stride,
                         draft_local_sumexp_ptr,
                         draft_local_sumexp_stride,
+                        draft_sampled_ptr,
+                        onehot_ptr,
+                        onehot_stride,
                         vocab_num_blocks,
                         PADDED_VOCAB_NUM_BLOCKS,
                         HAS_DRAFT_LOGITS,
+                        HAS_ONEHOT,
                     )
                 )
                 if FLY_WINDOW_SIZE == 0 or pending_rejection < 0:
@@ -883,6 +1117,8 @@ def _resample_kernel(
     draft_logits_stride_1,
     draft_vocab_size,
     draft_logits_row_mapping_ptr,
+    onehot_ptr,
+    onehot_stride,
     # [num_reqs]
     draft_rejected_logsumexp_ptr,
     # [num_reqs]
@@ -912,6 +1148,7 @@ def _resample_kernel(
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_ONEHOT: tl.constexpr,
     USE_FP64: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     CONTEXT_WIDTH: tl.constexpr,
@@ -941,6 +1178,14 @@ def _resample_kernel(
         other=0,
     )
     is_valid_rejected_draft = rejected_draft_token >= 0
+    is_onehot = False
+    if HAS_ONEHOT and not is_bonus and is_valid_rejected_draft:
+        flag = tl.load(
+            onehot_ptr + req_state_idx * onehot_stride + resample_idx,
+            mask=req_state_idx >= 0,
+            other=0,
+        )
+        is_onehot = flag != 0
 
     block_idx = tl.program_id(1)
     block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -994,7 +1239,7 @@ def _resample_kernel(
         # Bonus token (no rejections) or -1 placeholder token. In either case,
         # directly use the target logits.
         residual_logits = target_logits
-    elif HAS_DRAFT_LOGITS:
+    elif HAS_DRAFT_LOGITS and not is_onehot:
         draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
         if draft_lse != draft_lse:
             # Distribution-level fallback when draft logits are NaN/invalid.
@@ -1210,6 +1455,7 @@ def rejection_sample(
     synthetic_conditional_rates: torch.Tensor | None = None,
     use_fp64: bool = False,
     use_block_verification: bool = False,
+    use_exact_ze: bool = False,
     contexts: torch.Tensor | None = None,
     watermarking: torch.Tensor | None = None,
     watermarking_skip_mask: torch.Tensor | None = None,
@@ -1219,6 +1465,8 @@ def rejection_sample(
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    apply_temperature: bool = False,
+    min_p: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     if draft_temperature is None:
@@ -1226,14 +1474,82 @@ def rejection_sample(
     assert draft_temperature.shape == temperature.shape
     draft_logits = None
     draft_logits_row_mapping = None
+    onehot = None
     if draft_logits_cache is not None:
         draft_logits = draft_logits_cache.values
         draft_logits_row_mapping = draft_logits_cache.row_mapping
+        onehot = draft_logits_cache.onehot
+    has_onehot = onehot is not None
+    onehot_stride = onehot.stride(0) if has_onehot else 0
     assert draft_logits is None or (
         draft_logits.ndim == 3 and draft_logits.stride(-1) == 1
     )
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
+
+    if (
+        use_exact_ze
+        and synthetic_conditional_rates is None
+        and fly_window_size == 0
+        and watermark_key is None
+    ):
+        # Exact zero-entropy verification: accept a draft iff it is the
+        # Gumbel-max argmax of the already-processed target logits under
+        # the shared noise stream.
+        VOCAB_BLOCK_SIZE = 8192
+        vocab_num_blocks = triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE)
+        padded_vocab_num_blocks = triton.next_power_of_2(vocab_num_blocks)
+        target_local_max = target_logits.new_empty(
+            num_logits,
+            vocab_num_blocks,
+            dtype=torch.float64 if use_fp64 else torch.float32,
+        )
+        target_local_argmax = target_logits.new_empty(
+            num_logits, vocab_num_blocks, dtype=torch.int64
+        )
+        sampled = draft_sampled.new_empty(
+            num_reqs, num_speculative_steps + 1, dtype=torch.int64
+        )
+        num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+        if min_p is not None:
+            row_max = target_logits.max(dim=-1).values.to(torch.float32)
+            min_p = min_p.contiguous()
+        else:
+            row_max = None
+        _exact_ze_target_argmax_kernel[(num_logits, vocab_num_blocks)](
+            target_local_argmax,
+            target_local_argmax.stride(0),
+            target_local_max,
+            target_local_max.stride(0),
+            target_logits,
+            target_logits.stride(0),
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            min_p,
+            row_max,
+            vocab_size,
+            vocab_offset=0,
+            BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+            USE_FP64=use_fp64,
+            APPLY_TEMPERATURE=apply_temperature,
+            HAS_MIN_P=min_p is not None,
+        )
+        _exact_ze_verify_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            draft_sampled,
+            target_local_max,
+            target_local_max.stride(0),
+            target_local_argmax,
+            target_local_argmax.stride(0),
+            cu_num_logits,
+            vocab_num_blocks,
+            PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+        )
+        return sampled, num_sampled
 
     watermark = contexts is not None
     assert watermark == (watermarking is not None) == (watermark_key is not None), (
@@ -1323,6 +1639,9 @@ def rejection_sample(
         draft_logits_stride_1,
         draft_vocab_size,
         draft_logits_row_mapping,
+        draft_sampled,
+        onehot,
+        onehot_stride,
         expanded_idx_mapping,
         expanded_local_pos,
         temperature,
@@ -1330,6 +1649,7 @@ def rejection_sample(
         num_logits,
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        HAS_ONEHOT=has_onehot,
         draft_temp_ptr=draft_temperature,
     )
 
@@ -1358,6 +1678,8 @@ def rejection_sample(
             draft_logits_stride_1,
             draft_vocab_size,
             draft_logits_row_mapping,
+            onehot,
+            onehot_stride,
             draft_local_max,
             draft_local_max.stride(0),
             draft_local_sumexp,
@@ -1368,6 +1690,7 @@ def rejection_sample(
             vocab_num_blocks,
             PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
             HAS_DRAFT_LOGITS=has_draft_logits,
+            HAS_ONEHOT=has_onehot,
             draft_temp_ptr=draft_temperature,
             num_warps=1,
         )
@@ -1395,6 +1718,8 @@ def rejection_sample(
                 draft_logits_stride_1,
                 draft_vocab_size,
                 draft_logits_row_mapping,
+                onehot,
+                onehot_stride,
                 draft_local_max,
                 draft_local_max.stride(0),
                 draft_local_sumexp,
@@ -1408,6 +1733,7 @@ def rejection_sample(
                 vocab_num_blocks,
                 BLOCK_SIZE=VOCAB_BLOCK_SIZE,
                 PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+                HAS_ONEHOT=has_onehot,
                 draft_temp_ptr=draft_temperature,
             )
         else:
@@ -1444,6 +1770,8 @@ def rejection_sample(
         draft_logits_stride_1,
         draft_vocab_size,
         draft_logits_row_mapping,
+        onehot,
+        onehot_stride,
         draft_local_max,
         draft_local_max.stride(0),
         draft_local_sumexp,
@@ -1462,6 +1790,7 @@ def rejection_sample(
         vocab_num_blocks,
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        HAS_ONEHOT=has_onehot,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
         USE_BLOCK_VERIFICATION=use_block_verification,
         FLY_WINDOW_SIZE=fly_window_size,
@@ -1494,6 +1823,8 @@ def rejection_sample(
         draft_logits_stride_1,
         draft_vocab_size,
         draft_logits_row_mapping,
+        onehot,
+        onehot_stride,
         draft_rejected_logsumexp,
         num_sampled,
         cu_num_logits,
@@ -1512,6 +1843,7 @@ def rejection_sample(
         vocab_size,
         BLOCK_SIZE=RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        HAS_ONEHOT=has_onehot,
         USE_FP64=use_fp64,
         USE_BLOCK_VERIFICATION=use_block_verification,
         CONTEXT_WIDTH=context_width,

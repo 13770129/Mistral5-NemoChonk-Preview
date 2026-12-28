@@ -4,6 +4,8 @@
 
 import copy
 import gc
+import math
+import os
 from bisect import bisect_right
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -138,6 +140,17 @@ class ExtensibleKVCache:
         # sized; None leaves it unlimited.
         self.torch_memory_limit: int | None = None
         self._released_torch_memory_limit: int | None = None
+        elastic_env = os.getenv("VLLM_HUMMING_VMM_ELASTIC", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        self._elastic_capable = bool(
+            elastic_env and layout.is_block_outermost and export_handle_types == 0
+        )
+        self._elastic_expert_cache: Any = None
+        self._elastic_block_mapped: bytearray | None = None
+        self._elastic_headroom_bytes: int = 256 << 20
         self.buffer = ExtensibleTensor(
             self.size,
             device=device,
@@ -146,6 +159,7 @@ class ExtensibleKVCache:
                 for start, end in pairwise([*self.segment_offsets, self.size])
             ],
             export_handle_types=export_handle_types,
+            per_granule=self._elastic_capable,
         )
 
     def _segments(
@@ -206,6 +220,264 @@ class ExtensibleKVCache:
             self.physical_bytes / (1 << 30),
         )
 
+    def enable_elastic_sharing(
+        self, expert_cache: Any, num_blocks: int, initial_blocks: int = 32
+    ) -> None:
+        """Hand warmup-mapped memory to the expert cache and declare the full
+        num_blocks geometry committed; later blocks map on demand."""
+        self.buffer.release_physical()
+        self.num_committed_blocks = num_blocks
+        self.buffer._committed = [num_blocks * s for s in self.segment_strides]
+        initial_blocks = min(num_blocks, max(self.min_committed_blocks, initial_blocks))
+        for seg_off, stride in zip(self.segment_offsets, self.segment_strides):
+            self.buffer.ensure_byte_range_mapped(
+                seg_off, seg_off + initial_blocks * stride, zero_new=True
+            )
+        self._elastic_block_mapped = bytearray(num_blocks)
+        self._elastic_block_mapped[:initial_blocks] = b"\x01" * initial_blocks
+        transient = max(self.reserved_headroom_bytes, self.torch_reserve_growth_bytes)
+        self._elastic_headroom_bytes = transient + (256 << 20)
+        self._full_elastic_headroom_bytes = self._elastic_headroom_bytes
+        cap_env = os.getenv("VLLM_ELASTIC_HEADROOM_GIB", "").strip()
+        try:
+            cap_gib = float(cap_env) if cap_env else 0.0
+        except ValueError:
+            cap_gib = 0.0
+        if math.isfinite(cap_gib) and cap_gib > 0:
+            self._elastic_headroom_bytes = min(
+                self._elastic_headroom_bytes, int(cap_gib * 1024**3)
+            )
+        # Full unclamped headroom (vLLM's own measured torch reservation
+        # growth + margin): the high-context budget uses this exact value,
+        # since any cap below it (e.g. VLLM_ELASTIC_HEADROOM_GIB=2.2 vs the
+        # measured 4.12 GiB 1M peak growth) OOMs single-stream 1M prefill.
+        self._highctx_headroom_bytes = 0
+        self._highctx_min_mapped_bytes = 0
+        highctx_env = os.getenv(
+            "VLLM_ELASTIC_HIGHCTX_HEADROOM_GIB", "auto"
+        ).strip()
+        try:
+            highctx_gib = (
+                float(highctx_env) if highctx_env.lower() != "auto" else None
+            )
+        except ValueError:
+            highctx_gib = None
+        if (
+            highctx_gib is not None
+            and math.isfinite(highctx_gib)
+            and highctx_gib > 0
+        ):
+            self._highctx_headroom_bytes = int(highctx_gib * 1024**3)
+        elif highctx_gib is None:
+            self._highctx_headroom_bytes = self._full_elastic_headroom_bytes
+        self._highctx_min_mapped_bytes = int(1.25 * 1024**3)
+        prefill_h_env = os.getenv(
+            "VLLM_ELASTIC_PREFILL_HEADROOM_GIB", "1.6"
+        ).strip()
+        try:
+            prefill_h_gib = float(prefill_h_env) if prefill_h_env else 0.0
+        except ValueError:
+            prefill_h_gib = 0.0
+        if math.isfinite(prefill_h_gib) and prefill_h_gib > 0:
+            self._prefill_headroom_bytes = min(
+                self._full_elastic_headroom_bytes,
+                int(prefill_h_gib * 1024**3),
+            )
+        else:
+            self._prefill_headroom_bytes = 0
+        try:
+            min_toks = int(
+                os.getenv("VLLM_ELASTIC_PREFILL_LOAN_MIN_TOKENS", "512")
+                or "512"
+            )
+        except ValueError:
+            min_toks = 512
+        self._prefill_loan_min_tokens = max(1, min_toks)
+        try:
+            mid_toks = int(
+                os.getenv("VLLM_ELASTIC_PREFILL_MID_TOKENS", "2048") or "2048"
+            )
+        except ValueError:
+            mid_toks = 2048
+        self._prefill_loan_mid_tokens = max(
+            self._prefill_loan_min_tokens, mid_toks
+        )
+        self._elastic_expert_cache = expert_cache
+
+    def should_reclaim_elastic_kv_cache(self) -> bool:
+        """Whether the elastic expert cache is below its
+        post-boot peak."""
+        expert = self._elastic_expert_cache
+        return expert is not None and getattr(
+            expert, "active_slots", 0
+        ) < getattr(expert, "_peak_active_slots", 0)
+
+    def reclaim_idle_and_expand(self) -> None:
+        """Release KV granules above the committed minimum
+        and regrow the expert cache after a burst shrunk it.
+
+        Only the engine core calls this, after the scheduler
+        drained and the prefix cache was reset, so no live
+        block table references an unmapped block. Mirrors the
+        map sequence of `enable_elastic_sharing`."""
+        expert = self._elastic_expert_cache
+        mapped = self._elastic_block_mapped
+        if mapped is None or expert is None:
+            return
+        if getattr(expert, "active_slots", 0) >= getattr(
+            expert, "_peak_active_slots", 0
+        ):
+            return
+        initial = min(
+            len(mapped), max(self.min_committed_blocks, 32)
+        )
+        if torch.accelerator.is_available():
+            torch.accelerator.synchronize()
+        self.buffer.release_physical()
+        self.buffer._committed = [
+            self.num_committed_blocks * stride
+            for stride in self.segment_strides
+        ]
+        for seg_off, stride in zip(
+            self.segment_offsets, self.segment_strides
+        ):
+            self.buffer.ensure_byte_range_mapped(
+                seg_off, seg_off + initial * stride, zero_new=True
+            )
+        mapped[:] = b"\x00" * len(mapped)
+        mapped[:initial] = b"\x01" * initial
+        torch.accelerator.empty_cache()
+        transient = max(
+            self.reserved_headroom_bytes, self.torch_reserve_growth_bytes
+        )
+        expert.elastic_grow_to_available(
+            reserve_bytes=transient + (512 << 20),
+            max_vram_target_bytes=getattr(expert, "_vram_target_b", 0),
+        )
+
+    def _effective_headroom(self, base_headroom: int,
+                            mapped_kv_bytes: int) -> int:
+        """Raise the eviction headroom once mapped KV bytes are deep enough.
+
+        The high-context watermark (free memory kept for torch's
+        context-scaled workspace growth) also activates only past the
+        threshold, so short contexts never shrink below the configured
+        expert residency."""
+        if not self._highctx_headroom_bytes:
+            return base_headroom
+        if mapped_kv_bytes <= self._highctx_min_mapped_bytes:
+            return base_headroom
+        return max(base_headroom, self._highctx_headroom_bytes)
+
+    def ensure_prefill_headroom(
+        self, num_tokens: int, *, force_full: bool = False
+    ) -> int:
+        """Return lent prefill workspace to the allocator before a large
+        prefill (or full-logits logprobs) batch executes, shrinking tail VMM
+        expert slabs if needed.
+
+        No-op for normal decode / small batches (`num_tokens <=
+        _prefill_loan_min_tokens` and `force_full=False`) so steady-state
+        decode keeps the extra GPU-0 hot expert slots without sacrificing
+        large-prefill, `logprobs=True`, or 1M OOM headroom."""
+        if (
+            self._elastic_expert_cache is None
+            or self._elastic_block_mapped is None
+        ):
+            return 0
+        min_toks = getattr(self, "_prefill_loan_min_tokens", 512)
+        if not force_full and num_tokens <= min_toks:
+            return 0
+        prefill_h = getattr(self, "_prefill_headroom_bytes", 0)
+        if prefill_h <= 0:
+            return 0
+        decode_h = getattr(self, "_elastic_headroom_bytes", 0)
+        mid_toks = getattr(self, "_prefill_loan_mid_tokens", 2048)
+        if not force_full and num_tokens <= mid_toks:
+            req_h = min(prefill_h, max(decode_h, prefill_h // 2))
+        else:
+            req_h = max(decode_h, prefill_h)
+        granule = self.buffer.granularity
+        mapped_kv_bytes = len(self.buffer._buffer._mapped_granules) * granule
+        req_h = self._effective_headroom(req_h, mapped_kv_bytes)
+        free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
+        target_b = getattr(self._elastic_expert_cache, "_vram_target_b", 0)
+        avail_b = (
+            max(0, target_b - (total_b - free_b)) if target_b > 0 else free_b
+        )
+        deficit = req_h - avail_b
+        if deficit <= 0:
+            return 0
+        torch.accelerator.empty_cache()
+        free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
+        avail_b = (
+            max(0, target_b - (total_b - free_b)) if target_b > 0 else free_b
+        )
+        deficit = req_h - avail_b
+        if deficit <= 0:
+            return 0
+        return int(self._elastic_expert_cache.shrink_to_free(int(deficit)))
+
+    def ensure_blocks_mapped(self, new_block_ids: tuple[list[int], ...]) -> None:
+        """Map not-yet-mapped blocks, shrinking the expert cache first when
+        device memory falls short."""
+        mapped = self._elastic_block_mapped
+        if mapped is None:
+            return
+        unmapped = [
+            b
+            for grp in new_block_ids
+            for b in grp
+            if 0 <= b < len(mapped) and not mapped[b]
+        ]
+        if not unmapped:
+            return
+        granule = self.buffer.granularity
+        needed_g = {
+            g
+            for b in unmapped
+            for seg_off, stride in zip(self.segment_offsets, self.segment_strides)
+            for g in range(
+                (seg_off + b * stride) // granule,
+                (seg_off + (b + 1) * stride + granule - 1) // granule,
+            )
+            if g not in self.buffer._buffer._mapped_granules
+        }
+        if needed_g:
+            needed_bytes = len(needed_g) * granule
+            free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
+            target_b = getattr(self._elastic_expert_cache, "_vram_target_b", 0)
+            avail_b = (
+                max(0, target_b - (total_b - free_b)) if target_b > 0 else free_b
+            )
+            mapped_kv_bytes = (
+                len(self.buffer._buffer._mapped_granules) * granule
+                + needed_bytes
+            )
+            headroom = self._effective_headroom(
+                self._elastic_headroom_bytes, mapped_kv_bytes)
+            deficit = (needed_bytes + headroom) - avail_b
+            if deficit > 0 and self._elastic_expert_cache is not None:
+                torch.accelerator.empty_cache()
+                free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
+                avail_b = (
+                    max(0, target_b - (total_b - free_b))
+                    if target_b > 0
+                    else free_b
+                )
+                deficit = (needed_bytes + headroom) - avail_b
+                if deficit > 0:
+                    self._elastic_expert_cache.shrink_to_free(int(deficit))
+            for b in unmapped:
+                for seg_off, stride in zip(self.segment_offsets, self.segment_strides):
+                    self.buffer.ensure_byte_range_mapped(
+                        seg_off + b * stride,
+                        seg_off + (b + 1) * stride,
+                        zero_new=True,
+                    )
+        for b in unmapped:
+            mapped[b] = 1
+
     def committed_views(
         self,
         kv_cache_config: KVCacheConfig,
@@ -264,7 +536,8 @@ class ExtensibleKVCache:
     def record_transient_peak(self) -> dict[str, Any]:
         """Fold the allocated transient since peak tracking last restarted
         into reserved_headroom_bytes; returns the allocator stats."""
-        torch.accelerator.synchronize()
+        if torch.accelerator.is_available():
+            torch.accelerator.synchronize()
         stats = torch.accelerator.memory_stats(self.buffer.device)
         peak = stats.get("allocated_bytes.all.peak", 0)
         if (tracker := active_peak_tracker.get()) is not None:
@@ -552,11 +825,31 @@ def extend_kv_cache(
             "which the extensible KV cache cannot use. Disable it with "
             "--no-enable-extensible-kv-cache."
         )
-    kv_cache.commit(
-        num_blocks,
-        defragment=registers_kv_cache_memory(runner.vllm_config),
-        shrink=True,
-    )
+    registers = registers_kv_cache_memory(runner.vllm_config)
+    expert_cache = None
+    if kv_cache._elastic_capable and not registers:
+        from vllm.models.mistral.mistral5.nvidia.humming_vmm_pool import (
+            get_elastic_cache,
+        )
+        expert_cache = get_elastic_cache(kv_cache.buffer.device.index or 0)
+    if expert_cache is not None:
+        kv_cache.enable_elastic_sharing(
+            expert_cache, num_blocks, initial_blocks=32
+        )
+        runner.block_tables._on_block_ids = kv_cache.ensure_blocks_mapped
+        transient = max(
+            kv_cache.reserved_headroom_bytes, kv_cache.torch_reserve_growth_bytes
+        )
+        expert_cache.elastic_grow_to_available(
+            reserve_bytes=transient + (512 << 20),
+            max_vram_target_bytes=getattr(expert_cache, "_vram_target_b", 0),
+        )
+    else:
+        kv_cache.commit(
+            num_blocks,
+            defragment=registers,
+            shrink=True,
+        )
     runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
     logger.info(
         "Extended KV cache to %d blocks (%.2f GiB).",
@@ -612,6 +905,13 @@ def extend_kv_cache(
         runner.kv_caches_by_layer,
         runner.output_copy_stream,
     )
+    if expert_cache is not None and runner.kv_connector is not None:
+        inner_conn = getattr(
+            runner.kv_connector, "kv_connector", runner.kv_connector
+        )
+        conn_worker = getattr(inner_conn, "connector_worker", None)
+        if conn_worker is not None and hasattr(conn_worker, "_on_gpu_block_ids"):
+            conn_worker._on_gpu_block_ids = kv_cache.ensure_blocks_mapped
 
 
 def measure_kv_cache_bytes(

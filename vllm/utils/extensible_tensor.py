@@ -39,12 +39,17 @@ class _VirtualBuffer:
     """
 
     def __init__(
-        self, max_bytes: int, device_index: int, export_handle_types: int = 0
+        self,
+        max_bytes: int,
+        device_index: int,
+        export_handle_types: int = 0,
+        per_granule: bool = False,
     ) -> None:
         self._driver = get_vmm_driver()
         self._driver.ensure_context(device_index)
         self.device_index = device_index
         self.export_handle_types = export_handle_types
+        self._per_granule = per_granule
 
         self.granularity: int = granule_size(device_index)
         self.reserved_size: int = _round_up(max(max_bytes, 1), self.granularity)
@@ -55,6 +60,8 @@ class _VirtualBuffer:
         self._mapped_granules: set[int] = set()
         # Each entry is (handle, va_offset, size) for one mapped physical chunk.
         self._handles: list[tuple[int, int, int]] = []
+        # Handle per mapped granule, when per_granule is set.
+        self._granule_handles: dict[int, int] = {}
         self._freed: bool = False
 
     @property
@@ -75,6 +82,11 @@ class _VirtualBuffer:
             return
         first = start // self.granularity
         last = (end + self.granularity - 1) // self.granularity  # exclusive
+        if self._per_granule:
+            for g in range(first, last):
+                if g not in self._mapped_granules:
+                    self._map_single_granule(g)
+            return
         run_start: int | None = None
         for g in range(first, last + 1):
             unmapped = g < last and g not in self._mapped_granules
@@ -132,17 +144,67 @@ class _VirtualBuffer:
         # Access is granted by the caller, per contiguous run.
         self._handles.append((handle, offset, size))
 
+    def _map_single_granule(self, g: int) -> None:
+        """Map one granule and grant access over its contiguous mapped run."""
+        driver = self._driver
+        driver.ensure_context(self.device_index)
+        try:
+            handle = driver.create(
+                self.granularity, self.device_index, self.export_handle_types
+            )
+        except RuntimeError:
+            torch.accelerator.empty_cache()
+            handle = driver.create(
+                self.granularity, self.device_index, self.export_handle_types
+            )
+        addr = self.base_ptr + g * self.granularity
+        try:
+            driver.map(addr, self.granularity, handle)
+        except RuntimeError:
+            driver.release(handle)
+            raise
+        self._granule_handles[g] = handle
+        self._mapped_granules.add(g)
+        self._grant_access(*self._run_bounds(g, g + 1))
+
     def release_physical(self) -> None:
         """Unmap and release all physical memory, keeping the VA reservation."""
         driver = self._driver
         driver.ensure_context(self.device_index)
-        if self._handles:
+        if self._handles or self._granule_handles:
             torch.accelerator.synchronize(self.device_index)
         for handle, offset, size in self._handles:
             driver.unmap(self.base_ptr + offset, size)
             driver.release(handle)
+        for g, handle in self._granule_handles.items():
+            driver.unmap(
+                self.base_ptr + g * self.granularity, self.granularity
+            )
+            driver.release(handle)
         self._handles = []
+        self._granule_handles.clear()
         self._mapped_granules = set()
+
+    def unmap_granules(self, granules: Sequence[int]) -> int:
+        """Unmap and release the given granules; returns how many were mapped."""
+        if not self._per_granule:
+            raise ValueError("unmap_granules requires per_granule=True.")
+        driver = self._driver
+        driver.ensure_context(self.device_index)
+        if any(g in self._mapped_granules for g in granules):
+            torch.accelerator.synchronize(self.device_index)
+        unmapped = 0
+        for g in granules:
+            if g not in self._mapped_granules:
+                continue
+            handle = self._granule_handles.pop(g)
+            driver.unmap(
+                self.base_ptr + g * self.granularity, self.granularity
+            )
+            driver.release(handle)
+            self._mapped_granules.discard(g)
+            unmapped += 1
+        return unmapped
 
     def free(self) -> None:
         if self._freed:
@@ -261,6 +323,7 @@ class ExtensibleTensor:
         num_segments: int = 1,
         segment_capacities: Sequence[int] | None = None,
         export_handle_types: int = 0,
+        per_granule: bool = False,
     ) -> None:
         if max_num_bytes < 0:
             raise ValueError("max_num_bytes must be non-negative.")
@@ -302,7 +365,7 @@ class ExtensibleTensor:
         )
         self._committed: list[int] = [0] * len(self._segment_capacities)
         self._buffer: _VirtualBuffer = _VirtualBuffer(
-            max_num_bytes, self._device_index, export_handle_types
+            max_num_bytes, self._device_index, export_handle_types, per_granule
         )
 
     def full_view(self) -> torch.Tensor:
@@ -354,6 +417,35 @@ class ExtensibleTensor:
             full = self.full_view()
             for start, end in grown:
                 full[start:end].zero_()
+
+    def ensure_byte_range_mapped(
+        self, start: int, end: int, zero_new: bool = True
+    ) -> int:
+        """Map granules covering `[start, end)`; return bytes newly mapped,
+        zeroing them if requested."""
+        if start == end:
+            return 0
+        granularity = self._buffer.granularity
+        first = start // granularity
+        last = (end + granularity - 1) // granularity
+        before = set(self._buffer._mapped_granules)
+        self._buffer.ensure_committed_range(start, end)
+        newly = set(range(first, last)) - before
+        if zero_new and newly:
+            full = self.full_view()
+            for g in newly:
+                offset = g * granularity
+                full[offset:offset + granularity].zero_()
+        return len(newly) * granularity
+
+    def unmap_byte_range(self, start: int, end: int) -> int:
+        """Unmap granules covering `[start, end)`; return granules unmapped."""
+        if start == end:
+            return 0
+        granularity = self._buffer.granularity
+        first = start // granularity
+        last = (end + granularity - 1) // granularity
+        return self._buffer.unmap_granules(range(first, last))
 
     def release_physical(self) -> None:
         """Drop all physical pages but keep the reservation and its views."""

@@ -1,0 +1,2063 @@
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstddef>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <sched.h>
+#include <unistd.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+#include "humming_cpu_moe_shared.h"
+
+static_assert(offsetof(CpuMoeMailbox, miss_toks) % 16 == 0,
+              "miss_toks must be 16B aligned");
+static_assert(offsetof(CpuMoeMailbox, miss_weights) % 16 == 0,
+              "miss_weights must be 16B aligned");
+static_assert(offsetof(RemoteVaultMailbox, vault_topk_ids) % 16 == 0,
+              "vault_topk_ids must be 16B aligned");
+static_assert(offsetof(RemoteVaultMailbox, vault_weights) % 16 == 0,
+              "vault_weights must be 16B aligned");
+
+namespace {
+
+static int parse_spin_ms_env(const char* name) {
+    const char* s = std::getenv(name);
+    if (s == nullptr) return 0;
+    char* end = nullptr;
+    long v = std::strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v <= 0) return 0;
+    if (v > 60000) v = 60000;
+    return static_cast<int>(v);
+}
+
+// System-scope release store and ld.global.cv cache-bypass loads for the
+// zero-copy CpuMoeMailbox handed off to the host (PCIe, no native system atomics).
+__device__ __forceinline__ void store_release_sys_u32(volatile uint32_t* ptr,
+                                                      uint32_t val) {
+#if __CUDA_ARCH__ >= 700
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(ptr), "r"(val)
+                 : "memory");
+#else
+    __threadfence_system();
+    *ptr = val;
+#endif
+}
+
+__device__ __forceinline__ float load_cv_f32(const float* ptr) {
+    float val;
+    asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(val) : "l"(ptr));
+    return val;
+}
+
+__device__ __forceinline__ uint32_t load_cv_u32(
+    const volatile uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.global.cv.u32 %0, [%1];"
+                 : "=r"(val)
+                 : "l"(const_cast<const uint32_t*>(ptr))
+                 : "memory");
+    return val;
+}
+
+__device__ __forceinline__ int32_t load_cv_i32(const int32_t* ptr) {
+#if __CUDA_ARCH__ >= 700
+    int32_t val;
+    asm volatile("ld.global.cv.s32 %0, [%1];" : "=r"(val) : "l"(ptr));
+    return val;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint16_t load_cv_u16(const uint16_t* ptr) {
+#if __CUDA_ARCH__ >= 700
+    uint16_t val;
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(val) : "l"(ptr));
+    return val;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ void copy_bf16_vec(
+    uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int n) {
+    const int tid = threadIdx.x;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(dst) |
+           reinterpret_cast<uintptr_t>(src)) & 15u) == 0);
+    if (aligned && (n & 7) == 0) {
+        const int vec = n >> 3;
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        for (int i = tid; i < vec; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (int i = tid; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+// 128-bit ld.global.cv vector loads for system-scope (bypass L1/L2)
+// reads of the host-mapped mailbox. Used by the vault unpack and join
+// kernels when the source/destination pointers are 16-byte aligned.
+__device__ __forceinline__ uint4 load_cv_v4_u32(
+    const uint32_t* __restrict__ ptr) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ int4 load_cv_v4_s32(
+    const int32_t* __restrict__ ptr) {
+    int4 v;
+    asm volatile("ld.global.cv.v4.s32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float4 load_cv_v4_f32(
+    const float* __restrict__ ptr) {
+    float4 v;
+    asm volatile("ld.global.cv.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+// Rings the vault doorbell with the staged vault routes. Runs once from
+// the dispatch stall (single CTA), on the miss path before the LRU
+// promotion scan; also used as the standalone vault ring when there are
+// no misses.
+__device__ __forceinline__ void dispatch_vault_stage(
+    const int32_t* __restrict__ s_topk_ids,
+    const float* __restrict__ s_weights,
+    RemoteVaultMailbox* __restrict__ vmb,
+    uint32_t* __restrict__ vault_dev_seq,
+    const uint16_t* __restrict__ x_bf16,
+    int total_x, int layer_idx, int M, int topk,
+    int n_vault) {
+    const int tid = threadIdx.x;
+    if (n_vault > 0) {
+        const int total_k = M * topk;
+        const bool k_aligned =
+            (((reinterpret_cast<uintptr_t>(s_topk_ids) |
+               reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
+               reinterpret_cast<uintptr_t>(s_weights) |
+               reinterpret_cast<uintptr_t>(vmb->vault_weights)) &
+              15u) == 0);
+        if (k_aligned && (total_k & 3) == 0) {
+            const int vec_k = total_k >> 2;
+            const int4* src4 =
+                reinterpret_cast<const int4*>(s_topk_ids);
+            int4* dst4 =
+                reinterpret_cast<int4*>(vmb->vault_topk_ids);
+            for (int i = tid; i < vec_k; i += blockDim.x) {
+                dst4[i] = src4[i];
+            }
+            const float4* srcf4 =
+                reinterpret_cast<const float4*>(s_weights);
+            float4* dstf4 =
+                reinterpret_cast<float4*>(vmb->vault_weights);
+            for (int i = tid; i < vec_k; i += blockDim.x) {
+                dstf4[i] = srcf4[i];
+            }
+        } else {
+            for (int i = tid; i < total_k; i += blockDim.x) {
+                vmb->vault_topk_ids[i] = s_topk_ids[i];
+                vmb->vault_weights[i] = s_weights[i];
+            }
+        }
+        copy_bf16_vec(vmb->x_bf16, x_bf16, total_x);
+        __syncthreads();
+        if (tid == 0) {
+            vmb->layer_idx = layer_idx;
+            vmb->M = M;
+            vmb->topk = topk;
+            vmb->n_vault_routes = n_vault;
+            uint32_t vseq = vault_dev_seq[0] + 1;
+            if (vseq == 0) vseq = 1;
+            vault_dev_seq[0] = vseq;
+            vault_dev_seq[1] = vseq;
+            __threadfence_system();
+            store_release_sys_u32(&vmb->doorbell, vseq);
+        }
+    } else if (tid == 0) {
+        vault_dev_seq[1] = 0;
+    }
+}
+
+
+// Single-CTA (256 threads) CUDA-graph-capturable hybrid dispatch kernel:
+// Classifies topk_ids against slot_of, masks misses to -1 in hit_topk_ids,
+// boosts Freq-LRU scores on hits, packs missed routes + BF16 activations into
+// pinned zero-copy CpuMoeMailbox, and rings system-coherent doorbell.
+constexpr int CPU_MOE_ALIGN_MAX_EXPERTS = 1024;
+
+// Fused moe_align_block_size (small-batch reference) + remap_expert_ids
+// epilogue. Runs on the hit-only routes inside hybrid_dispatch_kernel and
+// vault_unpack_and_align_kernel so decode skips separate align/remap launches.
+// Uses a 256-thread parallel warp-scan over num_experts (<=1024), active-only
+// slot_of lookups, and parallel SMEM route-rank placement (num_routes<=128)
+// to match _moe_align_block_size_small_batch_expert bit-for-bit with zero
+// serial 512-iteration thread-0 bottleneck.
+__device__ void fused_align_epilogue(
+    const int32_t* __restrict__ hit_topk_ids,
+    int32_t* __restrict__ sorted_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ num_tokens_padded_out,
+    const int32_t* __restrict__ slot_of,
+    int layer_idx, int num_experts, int num_routes,
+    int block_size, int max_pad) {
+  __shared__ int s_cnt[CPU_MOE_ALIGN_MAX_EXPERTS];
+  __shared__ int s_cum[CPU_MOE_ALIGN_MAX_EXPERTS];
+  __shared__ int s_warp_totals[8];
+  __shared__ int32_t s_routes[128];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+
+  for (int e = tid; e < num_experts; e += blockDim.x) {
+    s_cnt[e] = 0;
+  }
+  for (int j = tid; j < max_pad; j += blockDim.x) {
+    sorted_ids[j] = num_routes;
+  }
+  const int max_blocks = (max_pad + block_size - 1) / block_size;
+  for (int j = tid; j < max_blocks; j += blockDim.x) {
+    expert_ids[j] = -1;
+  }
+  __syncthreads();
+
+  if (num_routes <= 128) {
+    for (int r = tid; r < num_routes; r += blockDim.x) {
+      const int e = hit_topk_ids[r];
+      s_routes[r] = e;
+      if (e >= 0 && e < num_experts) {
+        atomicAdd(&s_cnt[e], 1);
+      }
+    }
+  } else {
+    for (int r = tid; r < num_routes; r += blockDim.x) {
+      const int e = hit_topk_ids[r];
+      if (e >= 0 && e < num_experts) {
+        atomicAdd(&s_cnt[e], 1);
+      }
+    }
+  }
+  __syncthreads();
+
+  // Parallel exclusive prefix sum over up to 1024 experts (4 experts/thread
+  // across 256 threads = 8 warps).
+  const int base_e = tid * 4;
+  int len[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int e = base_e + k;
+    const int c = (e < num_experts) ? s_cnt[e] : 0;
+    len[k] = (c > 0) ? (((c + block_size - 1) / block_size) * block_size) : 0;
+  }
+  const int tsum = len[0] + len[1] + len[2] + len[3];
+  int scan = tsum;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, scan, off);
+    if (lane >= off) scan += n;
+  }
+  if (lane == 31) {
+    s_warp_totals[warp] = scan;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    int wv = (lane < 8) ? s_warp_totals[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, wv, off);
+      if (lane >= off) wv += n;
+    }
+    if (lane < 8) {
+      s_warp_totals[lane] = wv;
+    }
+  }
+  __syncthreads();
+  const int warp_prefix = (warp > 0) ? s_warp_totals[warp - 1] : 0;
+  const int excl = warp_prefix + scan - tsum;
+  int running = excl;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int e = base_e + k;
+    if (e < num_experts) {
+      s_cum[e] = running;
+    }
+    running += len[k];
+  }
+  if (tid == 255) {
+    *num_tokens_padded_out = s_warp_totals[7];
+  }
+  __syncthreads();
+
+  // Ascending-route placement into sorted_ids (bit-exact with small-batch ref).
+  if (num_routes <= 128) {
+    for (int r = tid; r < num_routes; r += blockDim.x) {
+      const int e = s_routes[r];
+      if (e >= 0 && e < num_experts) {
+        int rank = 0;
+        for (int j = 0; j < r; ++j) {
+          if (s_routes[j] == e) ++rank;
+        }
+        sorted_ids[s_cum[e] + rank] = r;
+      }
+    }
+  } else if (tid == 0) {
+    for (int e = 0; e < num_experts; ++e) s_cnt[e] = 0;
+    for (int r = 0; r < num_routes; ++r) {
+      const int e = hit_topk_ids[r];
+      if (e >= 0 && e < num_experts) {
+        sorted_ids[s_cum[e] + s_cnt[e]] = r;
+        ++s_cnt[e];
+      }
+    }
+  }
+  __syncthreads();
+
+  // Parallel expert_ids fill + remap ONLY for active experts (cnt > 0).
+  const int safe_layer = layer_idx >= 0 ? layer_idx : 0;
+  const int layer_base = safe_layer * num_experts;
+  for (int e = tid; e < num_experts; e += blockDim.x) {
+    const int cnt = s_cnt[e];
+    if (cnt > 0) {
+      const int start_blk = s_cum[e] / block_size;
+      const int n_blks = (cnt + block_size - 1) / block_size;
+      const int mapped = slot_of[layer_base + e];
+      const int slot = mapped < 0 ? 0 : mapped;
+      for (int b = 0; b < n_blks; ++b) {
+        expert_ids[start_blk + b] = slot;
+      }
+    }
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ void select_victim_slot(
+    int tid, int n_slots, int64_t cur_step, int layer_idx,
+    int num_experts, int num_layers, int layer_dist_weight,
+    const int32_t* __restrict__ owner,
+    const int64_t* __restrict__ usage,
+    const int64_t* __restrict__ last_step,
+    uint64_t* key_scratch, uint64_t* best_key_out
+) {
+    uint64_t my_key = 0x3FFFFFFFFFFFFFFFULL;
+    for (int s = tid; s < n_slots; s += blockDim.x) {
+        if (last_step[s] < cur_step) {
+            int64_t score = 0;
+            if (owner[s] >= 0) {
+                const int mod_layers = num_layers > 0 ? num_layers : 28;
+                const int own_layer = owner[s] / num_experts;
+                int fwd_dist = (own_layer - layer_idx) % mod_layers;
+                if (fwd_dist < 0) fwd_dist += mod_layers;
+                const int w = layer_dist_weight > 0 ? layer_dist_weight : 0;
+                score = usage[s] - (int64_t)fwd_dist * w;
+                if (score < 1) score = 1;
+            }
+            const uint64_t k = ((uint64_t)score << 16) | (uint64_t)s;
+            if (k < my_key) my_key = k;
+        }
+    }
+    key_scratch[tid] = my_key;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride && key_scratch[tid] > key_scratch[tid + stride]) {
+            key_scratch[tid] = key_scratch[tid + stride];
+        }
+        __syncthreads();
+    }
+    *best_key_out = key_scratch[0];
+}
+
+static int knob_int_env(const char* name, int dflt) {
+    const char* s = getenv(name);
+    if (s == nullptr) return dflt;
+    char* end = nullptr;
+    const long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < 0 || v > 2147483647L) return dflt;
+    return static_cast<int>(v);
+}
+
+__global__ void hybrid_dispatch_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    int32_t* __restrict__ hit_topk_ids,
+    int32_t* __restrict__ tok_hit_counts,
+    int32_t* __restrict__ slot_of,
+    int64_t* __restrict__ usage,
+    int64_t* __restrict__ last_step,
+    int64_t* __restrict__ step_ptr,
+    uint32_t* __restrict__ dev_seq,      // [2]: [0]=monotonic seq, [1]=expected_seq (0 if no miss)
+    int64_t* __restrict__ stats,         // [3]: calls, active, misses
+    CpuMoeMailbox* __restrict__ mb,
+    int32_t* __restrict__ owner,
+    int32_t* __restrict__ miss_count,
+    int32_t* __restrict__ fetch_slots,
+    int32_t* __restrict__ fetch_experts,
+    int32_t* __restrict__ fetch_count,
+    int layer_idx, int num_experts, int M, int topk, int K,
+    const int32_t* __restrict__ active_n_slots_ptr,
+    int promote_thresh, int max_promote,
+    int32_t* __restrict__ vault_slot_of,
+    uint32_t* __restrict__ vault_dev_seq,
+    RemoteVaultMailbox* __restrict__ vmb,
+    int64_t* __restrict__ ghost_step,
+    int64_t* __restrict__ route_counts,
+    int hit_bonus,
+    int max_bonus,
+    int32_t* __restrict__ align_sorted_ids = nullptr,
+    int32_t* __restrict__ align_expert_ids = nullptr,
+    int32_t* __restrict__ align_num_tokens_padded = nullptr,
+    int moe_block_size = 0,
+    int w2_block_size = 0,
+    int32_t* __restrict__ align_sorted_ids2 = nullptr,
+    int32_t* __restrict__ align_expert_ids2 = nullptr,
+    int32_t* __restrict__ align_num_tokens_padded2 = nullptr,
+    int num_layers = 28,
+    int layer_dist_weight = 2,
+    int brake_pct = 92,
+    int vault_promote_thresh = 0,
+    int ghost_window = 1024,
+    int vault_swap_enabled = 0
+) {
+    __shared__ int s_n_miss;
+    __shared__ int s_n_vault;
+    __shared__ int64_t s_cur_step;
+    __shared__ int s_n_promo;
+    __shared__ int s_n_gpu_hits;
+    __shared__ int s_cand_e[4];
+    __shared__ uint8_t s_cand_ghost[4];
+    __shared__ uint64_t s_key[256];
+    __shared__ int s_cand_mc[4];
+
+    __shared__ int s_n_active_routes;
+    __shared__ __align__(16) int s_miss_eids[CPU_MOE_MAX_MISS];
+    __shared__ __align__(16) int s_miss_ntoks[CPU_MOE_MAX_MISS];
+    __shared__ __align__(16) int s_miss_toks[CPU_MOE_MAX_MISS][CPU_MOE_MAX_M];
+    __shared__ __align__(16) float s_miss_weights[CPU_MOE_MAX_MISS][CPU_MOE_MAX_M];
+    __shared__ __align__(16) int s_vault_topk_ids[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
+    __shared__ __align__(16) float s_vault_weights[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
+    __shared__ __align__(16) int s_hash_e[256];
+    __shared__ __align__(16) int s_hash_j[256];
+    __shared__ int s_tok_hit_counts[CPU_MOE_MAX_M];
+    const int tid = threadIdx.x;
+    const int total_x = M * K;
+    const int layer_base = layer_idx * num_experts;
+    const bool vault_enabled =
+        vmb != nullptr && vault_slot_of != nullptr && vault_dev_seq != nullptr;
+    // Per-launch dynamic slot count so CUDA-graph captures observe
+    // elastic VMM growth/shrink without recapturing.
+    const int n_slots = *active_n_slots_ptr;
+
+    if (tid == 0) {
+        // Publish any completed GPU0<->GPU1 vault swaps before classifying
+        // routes so newly swapped victims are immediately routable to Vault.
+        if (vault_enabled && vault_swap_enabled != 0 &&
+            load_cv_u32(&vmb->swap.enabled) != 0) {
+            uint32_t pub = load_cv_u32(&vmb->swap.published);
+            const uint32_t comp = load_cv_u32(&vmb->swap.completed);
+            const uint32_t orig_pub = pub;
+            while (pub != comp) {
+                const int idx = static_cast<int>(pub & VAULT_SWAP_RING_MASK);
+                const int v_slot = load_cv_i32(&vmb->swap.ring[idx].vault_slot);
+                const int swapped_owner =
+                    load_cv_i32(&vmb->swap.ring[idx].old_owner);
+                if (swapped_owner >= 0 && v_slot >= 0) {
+                    vault_slot_of[swapped_owner] = v_slot;
+                }
+                ++pub;
+            }
+            if (pub != orig_pub) {
+                store_release_sys_u32(&vmb->swap.published, pub);
+            }
+        }
+        int64_t cur_step = *step_ptr + 1;
+        if (cur_step < 2) cur_step = 2;
+        *step_ptr = cur_step;
+        s_cur_step = cur_step;
+        s_n_miss = 0;
+        s_n_vault = 0;
+        s_n_active_routes = 0;
+        mb->layer_idx = layer_idx;
+        mb->M = M;
+        mb->n_miss_experts = 0;
+    }
+    if (tid < M) s_tok_hit_counts[tid] = 0;
+    for (int i = tid; i < CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
+         i += blockDim.x) {
+        reinterpret_cast<int32_t*>(s_miss_toks)[i] = 0;
+        reinterpret_cast<float*>(s_miss_weights)[i] = 0.0f;
+    }
+    for (int i = tid; i < CPU_MOE_MAX_MISS; i += blockDim.x) {
+        s_miss_eids[i] = -1;
+        s_miss_ntoks[i] = 0;
+    }
+    for (int i = tid; i < 256; i += blockDim.x) {
+        s_hash_e[i] = -1;
+        s_hash_j[i] = -1;
+    }
+    for (int i = tid; i < CPU_MOE_MAX_M * VAULT_MAX_TOPK;
+         i += blockDim.x) {
+        s_vault_topk_ids[i] = -1;
+        s_vault_weights[i] = 0.0f;
+    }
+    __syncthreads();
+
+    const int64_t cur_step = s_cur_step;
+    const int total_routes = M * topk;
+    for (int r = tid; r < total_routes; r += blockDim.x) {
+        const int m = r / topk;
+        const int e = topk_ids[r];
+        if (e < 0 || e >= num_experts) {
+            hit_topk_ids[r] = -1;
+            if (vault_enabled) s_vault_topk_ids[r] = -1;
+            continue;
+        }
+        atomicAdd(&s_n_active_routes, 1);
+        if (route_counts != nullptr) {
+            atomicAdd(
+                reinterpret_cast<unsigned long long*>(
+                    &route_counts[layer_base + e]),
+                8ull);
+        }
+        const int s = slot_of[layer_base + e];
+        if (s >= 0) {
+            hit_topk_ids[r] = e;
+            if (vault_enabled) s_vault_topk_ids[r] = -1;
+            atomicAdd(&s_tok_hit_counts[m], 1);
+            atomicExch(&miss_count[layer_base + e], 0);
+            last_step[s] = cur_step;
+            int64_t old_val = usage[s];
+            for (;;) {
+                int64_t base_u =
+                    old_val > cur_step ? old_val : cur_step;
+                int64_t new_val = base_u + hit_bonus;
+                if (new_val > cur_step + max_bonus) {
+                    new_val = cur_step + max_bonus;
+                }
+                unsigned long long old_bits =
+                    static_cast<unsigned long long>(old_val);
+                unsigned long long new_bits =
+                    static_cast<unsigned long long>(new_val);
+                unsigned long long prev = atomicCAS(
+                    reinterpret_cast<unsigned long long*>(&usage[s]),
+                    old_bits, new_bits);
+                if (prev == old_bits) break;
+                old_val = static_cast<int64_t>(prev);
+            }
+        } else if (vault_enabled &&
+                   vault_slot_of[layer_base + e] >= 0) {
+            hit_topk_ids[r] = -1;
+            s_vault_topk_ids[r] = e;
+            s_vault_weights[r] = topk_weights[r];
+            atomicAdd(&s_n_vault, 1);
+        } else {
+            hit_topk_ids[r] = -1;
+            if (vault_enabled) s_vault_topk_ids[r] = -1;
+            // Register the miss expert in the shared linear-probe hash.
+            unsigned h =
+                (static_cast<unsigned>(e) * 2654435761u) & 255u;
+            for (int probe = 0; probe < 256; ++probe) {
+                unsigned hh = (h + probe) & 255u;
+                // Lock-free claim: CAS an empty bucket (-1 -> e).
+                const int prev = atomicCAS(&s_hash_e[hh], -1, e);
+                if (prev == e) {
+                    break;  // already registered
+                }
+                if (prev == -1) {
+                    const int slot_idx = atomicAdd(&s_n_miss, 1);
+                    s_hash_j[hh] = slot_idx;
+                    if (slot_idx < CPU_MOE_MAX_MISS) {
+                        s_miss_eids[slot_idx] = e;
+                        s_miss_ntoks[slot_idx] = 0;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // Append routes for registered miss experts (hash is now stable).
+    for (int r = tid; r < total_routes; r += blockDim.x) {
+        const int m = r / topk;
+        const int e = topk_ids[r];
+        if (e < 0 || e >= num_experts) continue;
+        if (slot_of[layer_base + e] >= 0) continue;
+        if (vault_enabled &&
+            vault_slot_of[layer_base + e] >= 0) continue;
+        unsigned h =
+            (static_cast<unsigned>(e) * 2654435761u) & 255u;
+        for (int probe = 0; probe < 256; ++probe) {
+            unsigned hh = (h + probe) & 255u;
+            if (s_hash_e[hh] == -1) break;
+            if (s_hash_e[hh] != e) continue;
+            const int slot_idx = s_hash_j[hh];
+            if (slot_idx >= 0 && slot_idx < CPU_MOE_MAX_MISS) {
+                int nt = atomicAdd(&s_miss_ntoks[slot_idx], 1);
+                if (nt < CPU_MOE_MAX_M) {
+                    s_miss_toks[slot_idx][nt] = m;
+                    s_miss_weights[slot_idx][nt] =
+                        topk_weights[r];
+                } else {
+                    atomicSub(&s_miss_ntoks[slot_idx], 1);
+                }
+            }
+            break;
+        }
+    }
+    __syncthreads();
+    if (tid < M) tok_hit_counts[tid] = s_tok_hit_counts[tid];
+    const int n_miss = s_n_miss < CPU_MOE_MAX_MISS
+                           ? s_n_miss
+                           : CPU_MOE_MAX_MISS;
+    const int n_vault = s_n_vault;
+    if (tid == 0) {
+        stats[0] += 1;
+        stats[1] += s_n_active_routes;
+        stats[2] += n_miss;
+    }
+    if (n_miss > 0) {
+        // Flush staged miss entries with coalesced vectorized stores.
+        for (int i = tid; i < CPU_MOE_MAX_MISS; i += blockDim.x) {
+            mb->miss_eids[i] = s_miss_eids[i];
+            mb->miss_ntoks[i] = s_miss_ntoks[i];
+        }
+        {
+            const int total_miss_cells =
+                CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
+            const int vec_miss = total_miss_cells >> 2;
+            const uint4* src4 =
+                reinterpret_cast<const uint4*>(s_miss_toks);
+            uint4* dst4 = reinterpret_cast<uint4*>(mb->miss_toks);
+            for (int i = tid; i < vec_miss; i += blockDim.x) {
+                dst4[i] = src4[i];
+            }
+        }
+        {
+            const int total_miss_cells =
+                CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
+            const int vec_miss = total_miss_cells >> 2;
+            const float4* srcf4 =
+                reinterpret_cast<const float4*>(s_miss_weights);
+            float4* dstf4 = reinterpret_cast<float4*>(mb->miss_weights);
+            for (int i = tid; i < vec_miss; i += blockDim.x) {
+                dstf4[i] = srcf4[i];
+            }
+        }
+        copy_bf16_vec(mb->x_bf16, x_bf16, total_x);
+        __syncthreads();
+        if (tid == 0) {
+            mb->n_miss_experts = n_miss;
+            uint32_t seq = dev_seq[0] + 1;
+            if (seq == 0) seq = 1;
+            dev_seq[0] = seq;
+            dev_seq[1] = seq;
+            __threadfence_system();
+            store_release_sys_u32(&mb->doorbell, seq);
+        }
+        // Ring the vault doorbell before the LRU promotion scan below.
+        if (vault_enabled) {
+            dispatch_vault_stage(s_vault_topk_ids, s_vault_weights,
+                                 vmb, vault_dev_seq, x_bf16, total_x,
+                                 layer_idx, M, topk, n_vault);
+        }
+    
+        // Lazy hot-miss promotion: while the CPU runs the missed routes, swap
+        // the hottest missed experts into the LRU local slots and report them
+        // via fetch_slots/fetch_experts/fetch_count for async loading.
+        const int64_t cur_step = s_cur_step;
+        int actual = 0;
+        if (max_promote > 0 && promote_thresh > 0) {
+            if (tid == 0) {
+                s_n_promo = 0;
+                s_n_gpu_hits = 0;
+                for (int m = 0; m < M; ++m) {
+                    s_n_gpu_hits += s_tok_hit_counts[m];
+                }
+                const bool braked =
+                    brake_pct > 0 && brake_pct < 100 &&
+                    s_n_active_routes > 0 &&
+                    s_n_gpu_hits * 100 >= brake_pct * s_n_active_routes;
+                int (&cand_mc)[4] = s_cand_mc;
+                if (!braked) {
+                for (int j = 0; j < n_miss; ++j) {
+                        int e = s_miss_eids[j];
+                        int mc = ++miss_count[layer_base + e];
+                        bool is_ghost = ghost_window > 0 && ghost_step != nullptr && ghost_step[layer_base + e] > 0 && (cur_step - ghost_step[layer_base + e]) <= ghost_window;
+                        int eff_mc = is_ghost ? (mc + promote_thresh) : mc;
+                        if (eff_mc >= promote_thresh) {
+                            int pos;
+                            if (s_n_promo < 4) {
+                                pos = s_n_promo++;
+                            } else if (eff_mc > cand_mc[3]) {
+                                pos = 3;
+                            } else {
+                                continue;
+                            }
+                            while (pos > 0 && cand_mc[pos - 1] < eff_mc) {
+                                s_cand_e[pos] = s_cand_e[pos - 1];
+                                s_cand_ghost[pos] = s_cand_ghost[pos - 1];
+                                cand_mc[pos] = cand_mc[pos - 1];
+                                --pos;
+                            }
+                            s_cand_e[pos] = e;
+                            s_cand_ghost[pos] = is_ghost ? 1 : 0;
+                            cand_mc[pos] = eff_mc;
+                        }
+                    }
+                if (vault_enabled && vault_promote_thresh > 0) {
+                    const int total_routes = M * topk;
+                    for (int r = 0; r < total_routes; ++r) {
+                        const int e = s_vault_topk_ids[r];
+                        if (e < 0 || e >= num_experts) continue;
+                        bool seen = false;
+                        for (int q = 0; q < r; ++q) {
+                            if (s_vault_topk_ids[q] == e) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (seen) continue;
+                        const int mc = ++miss_count[layer_base + e];
+                        const bool is_ghost =
+                            ghost_window > 0 && ghost_step != nullptr &&
+                            ghost_step[layer_base + e] > 0 &&
+                            (cur_step - ghost_step[layer_base + e]) <= ghost_window;
+                        const int eff_mc = is_ghost ? (mc + promote_thresh) : mc;
+                        if (eff_mc >= vault_promote_thresh) {
+                            int pos;
+                            if (s_n_promo < 4) {
+                                pos = s_n_promo++;
+                            } else if (eff_mc > cand_mc[3]) {
+                                pos = 3;
+                            } else {
+                                continue;
+                            }
+                            while (pos > 0 && cand_mc[pos - 1] < eff_mc) {
+                                s_cand_e[pos] = s_cand_e[pos - 1];
+                                s_cand_ghost[pos] = s_cand_ghost[pos - 1];
+                                cand_mc[pos] = cand_mc[pos - 1];
+                                --pos;
+                            }
+                            s_cand_e[pos] = e;
+                            s_cand_ghost[pos] = is_ghost ? 1 : 0;
+                            cand_mc[pos] = eff_mc;
+                        }
+                    }
+                }
+                }
+                if (s_n_promo > max_promote) s_n_promo = max_promote;
+            }
+            __syncthreads();
+
+            const int n_promo = s_n_promo;
+            for (int p = 0; p < n_promo; ++p) {
+                // 256-thread shared-memory tree reduction over slots: find the
+                // minimum key ((uint64_t)usage[s] << 16) | s among slots that
+                // have been idle since cur_step. Empty elastic-VMM slots win
+                // automatically with usage==0 as the minimum key.
+                uint64_t best_key;
+                select_victim_slot(
+                    tid, n_slots, cur_step, layer_idx, num_experts,
+                    num_layers, layer_dist_weight, owner, usage, last_step,
+                    s_key, &best_key);
+                if (tid == 0) {
+                    if (best_key != 0x3FFFFFFFFFFFFFFFULL) {
+                        const int best_slot = (int)(best_key & 0xFFFFULL);
+                        const int e = s_cand_e[p];
+                        const int old_owner = owner[best_slot];
+                        const int new_owner = layer_base + e;
+                        bool ok = true;
+                        if (vault_enabled && vault_swap_enabled != 0 &&
+                            load_cv_u32(&vmb->swap.enabled) != 0) {
+                            const int v_slot = vault_slot_of[new_owner];
+                            if (v_slot == -2) {
+                                ok = false;
+                            } else if (v_slot >= 0 && old_owner >= 0 &&
+                                old_owner != new_owner) {
+                                const int old_vslot = vault_slot_of[old_owner];
+                                if (old_vslot == -1) {
+                                    const uint32_t head =
+                                        load_cv_u32(&vmb->swap.head);
+                                    const uint32_t pub =
+                                        load_cv_u32(&vmb->swap.published);
+                                    if ((head - pub) <
+                                        static_cast<uint32_t>(
+                                            VAULT_SWAP_RING_CAP)) {
+                                        vault_slot_of[new_owner] = -1;
+                                        vault_slot_of[old_owner] = -2;
+                                        const int idx = static_cast<int>(
+                                            head & VAULT_SWAP_RING_MASK);
+                                        vmb->swap.ring[idx].vault_slot = v_slot;
+                                        vmb->swap.ring[idx].new_owner =
+                                            new_owner;
+                                        vmb->swap.ring[idx].old_owner =
+                                            old_owner;
+                                        __threadfence_system();
+                                        store_release_sys_u32(
+                                            &vmb->swap.head, head + 1);
+                                    } else {
+                                        ok = false;
+                                    }
+                                } else if (old_vslot == -2) {
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if (ok) {
+                            if (old_owner >= 0) slot_of[old_owner] = -1;
+                            if (old_owner >= 0 && ghost_step != nullptr)
+                                ghost_step[old_owner] = cur_step;
+                            owner[best_slot] = new_owner;
+                            slot_of[new_owner] = best_slot;
+                            last_step[best_slot] = cur_step;
+                            usage[best_slot] = cur_step +
+                                (s_cand_ghost[p] ? max_bonus : hit_bonus);
+                            if (ghost_step != nullptr) ghost_step[new_owner] = 0;
+                            miss_count[layer_base + e] = 0;
+                            fetch_slots[actual] = best_slot;
+                            fetch_experts[actual] = e;
+                            ++actual;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (tid == 0) {
+            *fetch_count = actual;
+        }
+    } else {
+    // Ring the vault doorbell before the eviction/promotion scan below.
+    if (vault_enabled) {
+        dispatch_vault_stage(s_vault_topk_ids, s_vault_weights,
+                             vmb, vault_dev_seq, x_bf16, total_x,
+                             layer_idx, M, topk, n_vault);
+    }
+        const bool vault_promo_active =
+            max_promote > 0 && vault_enabled &&
+            vault_promote_thresh > 0 && n_vault > 0;
+        if (vault_promo_active) {
+            const int64_t cur_step = s_cur_step;
+            int actual = 0;
+            if (tid == 0) {
+                s_n_promo = 0;
+                s_n_gpu_hits = 0;
+                for (int m = 0; m < M; ++m) {
+                    s_n_gpu_hits += s_tok_hit_counts[m];
+                }
+                const bool braked =
+                    brake_pct > 0 && brake_pct < 100 &&
+                    s_n_active_routes > 0 &&
+                    s_n_gpu_hits * 100 >= brake_pct * s_n_active_routes;
+                int (&cand_mc)[4] = s_cand_mc;
+                if (!braked) {
+                    const int total_routes = M * topk;
+                    for (int r = 0; r < total_routes; ++r) {
+                        const int e = s_vault_topk_ids[r];
+                        if (e < 0 || e >= num_experts) continue;
+                        bool seen = false;
+                        for (int q = 0; q < r; ++q) {
+                            if (s_vault_topk_ids[q] == e) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (seen) continue;
+                        const int mc = ++miss_count[layer_base + e];
+                        const bool is_ghost =
+                            ghost_window > 0 && ghost_step != nullptr &&
+                            ghost_step[layer_base + e] > 0 &&
+                            (cur_step - ghost_step[layer_base + e]) <= ghost_window;
+                        const int eff_mc =
+                            is_ghost ? (mc + promote_thresh) : mc;
+                        if (eff_mc >= vault_promote_thresh) {
+                            int pos;
+                            if (s_n_promo < 4) {
+                                pos = s_n_promo++;
+                            } else if (eff_mc > cand_mc[3]) {
+                                pos = 3;
+                            } else {
+                                continue;
+                            }
+                            while (pos > 0 && cand_mc[pos - 1] < eff_mc) {
+                                s_cand_e[pos] = s_cand_e[pos - 1];
+                                s_cand_ghost[pos] = s_cand_ghost[pos - 1];
+                                cand_mc[pos] = cand_mc[pos - 1];
+                                --pos;
+                            }
+                            s_cand_e[pos] = e;
+                            s_cand_ghost[pos] = is_ghost ? 1 : 0;
+                            cand_mc[pos] = eff_mc;
+                        }
+                    }
+                }
+                if (s_n_promo > max_promote) s_n_promo = max_promote;
+            }
+            __syncthreads();
+            const int n_promo = s_n_promo;
+            for (int p = 0; p < n_promo; ++p) {
+                uint64_t best_key;
+                select_victim_slot(
+                    tid, n_slots, cur_step, layer_idx, num_experts,
+                    num_layers, layer_dist_weight, owner, usage, last_step,
+                    s_key, &best_key);
+                if (tid == 0) {
+                    if (best_key != 0x3FFFFFFFFFFFFFFFULL) {
+                        const int best_slot = (int)(best_key & 0xFFFFULL);
+                        const int e = s_cand_e[p];
+                        const int old_owner = owner[best_slot];
+                        const int new_owner = layer_base + e;
+                        bool ok = true;
+                        if (vault_enabled && vault_swap_enabled != 0 &&
+                            load_cv_u32(&vmb->swap.enabled) != 0) {
+                            const int v_slot = vault_slot_of[new_owner];
+                            if (v_slot == -2) {
+                                ok = false;
+                            } else if (v_slot >= 0 && old_owner >= 0 &&
+                                old_owner != new_owner) {
+                                const int old_vslot = vault_slot_of[old_owner];
+                                if (old_vslot == -1) {
+                                    const uint32_t head =
+                                        load_cv_u32(&vmb->swap.head);
+                                    const uint32_t pub =
+                                        load_cv_u32(&vmb->swap.published);
+                                    if ((head - pub) <
+                                        static_cast<uint32_t>(
+                                            VAULT_SWAP_RING_CAP)) {
+                                        vault_slot_of[new_owner] = -1;
+                                        vault_slot_of[old_owner] = -2;
+                                        const int idx = static_cast<int>(
+                                            head & VAULT_SWAP_RING_MASK);
+                                        vmb->swap.ring[idx].vault_slot = v_slot;
+                                        vmb->swap.ring[idx].new_owner =
+                                            new_owner;
+                                        vmb->swap.ring[idx].old_owner =
+                                            old_owner;
+                                        __threadfence_system();
+                                        store_release_sys_u32(
+                                            &vmb->swap.head, head + 1);
+                                    } else {
+                                        ok = false;
+                                    }
+                                } else if (old_vslot == -2) {
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if (ok) {
+                            if (old_owner >= 0) slot_of[old_owner] = -1;
+                            if (old_owner >= 0 && ghost_step != nullptr)
+                                ghost_step[old_owner] = cur_step;
+                            owner[best_slot] = new_owner;
+                            slot_of[new_owner] = best_slot;
+                            last_step[best_slot] = cur_step;
+                            usage[best_slot] =
+                                cur_step + (s_cand_ghost[p] ? max_bonus : hit_bonus);
+                            if (ghost_step != nullptr) ghost_step[new_owner] = 0;
+                            miss_count[layer_base + e] = 0;
+                            fetch_slots[actual] = best_slot;
+                            fetch_experts[actual] = e;
+                            ++actual;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                dev_seq[1] = 0;
+                *fetch_count = actual;
+            }
+        } else if (tid == 0) {
+            dev_seq[1] = 0;
+            *fetch_count = 0;
+        }
+    }
+
+    // Fused align+remap epilogue (hybrid decode only). Runs after the CPU/
+    // vault doorbells ring so their async work overlaps with alignment.
+    if (align_sorted_ids != nullptr && moe_block_size > 0 &&
+        num_experts <= CPU_MOE_ALIGN_MAX_EXPERTS) {
+        const int num_routes = M * topk;
+        const int max_pad =
+            (num_routes < num_experts)
+                ? num_routes * moe_block_size
+                : ((num_routes + num_experts * (moe_block_size - 1)
+                    + moe_block_size - 1)
+                   / moe_block_size)
+                      * moe_block_size;
+        fused_align_epilogue(
+            hit_topk_ids, align_sorted_ids, align_expert_ids,
+            align_num_tokens_padded, slot_of, layer_idx, num_experts,
+            num_routes, moe_block_size, max_pad);
+        if (align_sorted_ids2 != nullptr && w2_block_size > 0 &&
+            w2_block_size != moe_block_size) {
+            const int max_pad2 =
+                (num_routes < num_experts)
+                    ? num_routes * w2_block_size
+                    : ((num_routes + num_experts * (w2_block_size - 1)
+                        + w2_block_size - 1)
+                       / w2_block_size)
+                          * w2_block_size;
+            fused_align_epilogue(
+                hit_topk_ids, align_sorted_ids2, align_expert_ids2,
+                align_num_tokens_padded2, slot_of, layer_idx, num_experts,
+                num_routes, w2_block_size, max_pad2);
+        }
+    }
+}
+
+// Single-CTA (256 threads) CUDA-graph-capturable hybrid join kernel:
+// Spins on system-coherent mailbox->done, then adds CPU FP32 partial into BF16 output
+// (overwriting output if tok_hit_counts[m] == 0 so all-miss tokens never read stale output).
+__global__ void hybrid_join_kernel(
+    __nv_bfloat16* __restrict__ output,
+    const int32_t* __restrict__ tok_hit_counts,
+    const uint32_t* __restrict__ dev_seq,
+    CpuMoeMailbox* __restrict__ mb,
+    int M, int K,
+    const uint32_t* __restrict__ vault_dev_seq,
+    RemoteVaultMailbox* __restrict__ vmb
+) {
+    __shared__ uint32_t s_expected;
+    __shared__ uint32_t s_vault_expected;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        uint32_t expected = dev_seq[1];
+        uint32_t vault_expected =
+            (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0;
+        s_expected = expected;
+        s_vault_expected = vault_expected;
+        if (expected != 0) {
+            while (load_cv_u32(&mb->done) != expected) {
+                #if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+                #endif
+            }
+        }
+        if (vault_expected != 0) {
+            while (load_cv_u32(&vmb->done) != vault_expected) {
+                #if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+                #endif
+            }
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    const uint32_t expected = s_expected;
+    const uint32_t vault_expected = s_vault_expected;
+    if (expected == 0 && vault_expected == 0) return;
+
+    const int total = M * K;
+    const uintptr_t vmb_addr = (vault_expected != 0)
+        ? reinterpret_cast<uintptr_t>(vmb->y_bf16) : 0u;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(output) |
+           reinterpret_cast<uintptr_t>(mb->y_f32) |
+           vmb_addr) & 15u) == 0);
+    if (aligned && (K & 7) == 0) {
+        const int vec = total >> 3;
+        for (int i = tid; i < vec; i += blockDim.x) {
+            const int off = i << 3;
+            const int m = off / K;
+            const uint4 out4 =
+                *reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const __nv_bfloat16*>(output) + off);
+            const float4 y0 =
+                (expected != 0)
+                    ? load_cv_v4_f32(mb->y_f32 + off)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 y1 =
+                (expected != 0)
+                    ? load_cv_v4_f32(mb->y_f32 + off + 4)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const uint4 v0 =
+                (vault_expected != 0)
+                    ? load_cv_v4_u32(
+                          reinterpret_cast<const uint32_t*>(
+                              vmb->y_bf16 + off))
+                    : make_uint4(0u, 0u, 0u, 0u);
+            const uint16_t* ot =
+                reinterpret_cast<const uint16_t*>(&out4);
+            const uint16_t* vt =
+                reinterpret_cast<const uint16_t*>(&v0);
+            float a[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                a[j] = 0.0f;
+                if (tok_hit_counts[m] > 0) {
+                    a[j] += __bfloat162float(
+                        __ushort_as_bfloat16(ot[j]));
+                }
+            }
+            if (expected != 0) {
+                a[0] += y0.x; a[1] += y0.y;
+                a[2] += y0.z; a[3] += y0.w;
+                a[4] += y1.x; a[5] += y1.y;
+                a[6] += y1.z; a[7] += y1.w;
+            }
+            if (vault_expected != 0) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    a[j] += __bfloat162float(
+                        __ushort_as_bfloat16(vt[j]));
+                }
+            }
+            __nv_bfloat16 out_bf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                out_bf[j] = __float2bfloat16(a[j]);
+            }
+            *reinterpret_cast<uint4*>(
+                reinterpret_cast<__nv_bfloat16*>(output) + off) =
+                *reinterpret_cast<const uint4*>(out_bf);
+        }
+    } else {
+        for (int i = tid; i < total; i += blockDim.x) {
+            int m = i / K;
+            float acc = 0.0f;
+            if (tok_hit_counts[m] > 0) acc += __bfloat162float(output[i]);
+            if (expected != 0) acc += load_cv_f32(&mb->y_f32[i]);
+            if (vault_expected != 0) {
+                acc += __bfloat162float(
+                    __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[i])));
+            }
+            output[i] = __float2bfloat16(acc);
+        }
+    }
+}
+
+// Single-CTA (256 threads) CUDA-graph-capturable vault unpack kernel: copies
+// BF16 activations, topk ids, and weights out of the remote vault mailbox
+// into local tensors, then records the vault layer index and per-row live
+// route counts.
+__global__ void vault_unpack_kernel(
+    const RemoteVaultMailbox* __restrict__ vmb,
+    uint16_t* __restrict__ dst_x,
+    int32_t* __restrict__ dst_topk,
+    float* __restrict__ dst_weights,
+    int32_t* __restrict__ dst_layer_idx,
+    int32_t* __restrict__ dst_tok_counts,
+    int M, int topk, int K
+) {
+    const int tid = threadIdx.x;
+    const int total_x = M * K;
+    const int total_k = M * topk;
+    const bool x_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->x_bf16) |
+           reinterpret_cast<uintptr_t>(dst_x)) & 15u) == 0);
+    if (x_aligned && (total_x & 7) == 0) {
+        const int vec = total_x >> 3;
+        const uint4* src4 =
+            reinterpret_cast<const uint4*>(vmb->x_bf16);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_x);
+        for (int i = tid; i < vec; i += blockDim.x) {
+            dst4[i] = load_cv_v4_u32(
+                reinterpret_cast<const uint32_t*>(src4 + i));
+        }
+    } else {
+        for (int i = tid; i < total_x; i += blockDim.x) {
+            dst_x[i] = load_cv_u16(&vmb->x_bf16[i]);
+        }
+    }
+    const bool k_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
+           reinterpret_cast<uintptr_t>(dst_topk)) & 15u) == 0 &&
+         ((reinterpret_cast<uintptr_t>(vmb->vault_weights) |
+           reinterpret_cast<uintptr_t>(dst_weights)) & 15u) == 0);
+    if (k_aligned && (total_k & 3) == 0) {
+        const int vec = total_k >> 2;
+        for (int i = tid; i < vec; i += blockDim.x) {
+            const int off = i << 2;
+            const int4 ids =
+                load_cv_v4_s32(vmb->vault_topk_ids + off);
+            const float4 wt =
+                load_cv_v4_f32(vmb->vault_weights + off);
+            *reinterpret_cast<int4*>(dst_topk + off) = ids;
+            *reinterpret_cast<float4*>(dst_weights + off) = wt;
+        }
+    } else {
+        for (int i = tid; i < total_k; i += blockDim.x) {
+            dst_topk[i] = load_cv_i32(&vmb->vault_topk_ids[i]);
+            dst_weights[i] =
+                load_cv_f32(&vmb->vault_weights[i]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        *dst_layer_idx = load_cv_i32(&vmb->layer_idx);
+        for (int m = 0; m < M; ++m) {
+            int cnt = 0;
+            for (int k = 0; k < topk; ++k) {
+                if (dst_topk[m * topk + k] >= 0) ++cnt;
+            }
+            dst_tok_counts[m] = cnt;
+        }
+    }
+}
+
+// Single-CTA (256 threads) fused vault unpack + moe_align_block_size +
+// vault_remap_eids kernel: unpacks mailbox activations/routes/weights and
+// produces aligned sorted_ids + remapped vault expert_ids in one launch.
+__global__ void vault_unpack_and_align_kernel(
+    const RemoteVaultMailbox* __restrict__ vmb,
+    uint16_t* __restrict__ dst_x,
+    int32_t* __restrict__ dst_topk,
+    float* __restrict__ dst_weights,
+    int32_t* __restrict__ dst_layer_idx,
+    int32_t* __restrict__ dst_tok_counts,
+    const int32_t* __restrict__ vault_slot_of,
+    int32_t* __restrict__ sorted_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ num_tokens_padded_out,
+    int M, int topk, int K, int num_experts, int block_size, int max_pad
+) {
+    __shared__ int s_layer_idx;
+    const int tid = threadIdx.x;
+    const int total_x = M * K;
+    const int total_k = M * topk;
+    const bool x_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->x_bf16) |
+           reinterpret_cast<uintptr_t>(dst_x)) & 15u) == 0);
+    if (x_aligned && (total_x & 7) == 0) {
+        const int vec = total_x >> 3;
+        const uint4* src4 =
+            reinterpret_cast<const uint4*>(vmb->x_bf16);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_x);
+        for (int i = tid; i < vec; i += blockDim.x) {
+            dst4[i] = load_cv_v4_u32(
+                reinterpret_cast<const uint32_t*>(src4 + i));
+        }
+    } else {
+        for (int i = tid; i < total_x; i += blockDim.x) {
+            dst_x[i] = load_cv_u16(&vmb->x_bf16[i]);
+        }
+    }
+    const bool k_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
+           reinterpret_cast<uintptr_t>(dst_topk)) & 15u) == 0 &&
+         ((reinterpret_cast<uintptr_t>(vmb->vault_weights) |
+           reinterpret_cast<uintptr_t>(dst_weights)) & 15u) == 0);
+    if (k_aligned && (total_k & 3) == 0) {
+        const int vec = total_k >> 2;
+        for (int i = tid; i < vec; i += blockDim.x) {
+            const int off = i << 2;
+            const int4 ids =
+                load_cv_v4_s32(vmb->vault_topk_ids + off);
+            const float4 wt =
+                load_cv_v4_f32(vmb->vault_weights + off);
+            *reinterpret_cast<int4*>(dst_topk + off) = ids;
+            *reinterpret_cast<float4*>(dst_weights + off) = wt;
+        }
+    } else {
+        for (int i = tid; i < total_k; i += blockDim.x) {
+            dst_topk[i] = load_cv_i32(&vmb->vault_topk_ids[i]);
+            dst_weights[i] =
+                load_cv_f32(&vmb->vault_weights[i]);
+        }
+    }
+    if (tid == 0) {
+        const int lidx = load_cv_i32(&vmb->layer_idx);
+        *dst_layer_idx = lidx;
+        s_layer_idx = lidx;
+    }
+    __syncthreads();
+    if (tid < M) {
+        int cnt = 0;
+        const int base = tid * topk;
+        for (int k = 0; k < topk; ++k) {
+            if (dst_topk[base + k] >= 0) ++cnt;
+        }
+        dst_tok_counts[tid] = cnt;
+    }
+    fused_align_epilogue(
+        dst_topk, sorted_ids, expert_ids, num_tokens_padded_out,
+        vault_slot_of, s_layer_idx, num_experts, total_k,
+        block_size, max_pad);
+}
+
+// Single-CTA (256 threads) kernel: remaps vault expert ids to local slot
+// ids, clamping unmapped slots to 0 so padding blocks never reach GEMM.
+__global__ void vault_remap_eids_kernel(
+    int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ vault_slot_of,
+    const int32_t* __restrict__ layer_idx_dev,
+    int num_eids, int num_experts
+) {
+    const int layer_base = (*layer_idx_dev) * num_experts;
+    for (int i = threadIdx.x; i < num_eids; i += blockDim.x) {
+        const int eid = expert_ids[i];
+        if (eid >= 0 && eid < num_experts) {
+            const int mapped = vault_slot_of[layer_base + eid];
+            expert_ids[i] = mapped >= 0 ? mapped : 0;
+        }
+    }
+}
+
+// Single-CTA (256 threads) kernel: writes vault BF16 results back into the
+// mailbox (zeroing rows without vault routes), then echoes the doorbell
+// sequence to done with system-scope release semantics.
+__global__ void vault_pack_and_signal_kernel(
+    const uint16_t* __restrict__ src_y,
+    const int32_t* __restrict__ tok_counts,
+    RemoteVaultMailbox* __restrict__ vmb,
+    int M, int K
+) {
+    const int total = M * K;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->y_bf16) |
+           reinterpret_cast<uintptr_t>(src_y)) & 15u) == 0);
+    if (aligned && (K & 7) == 0) {
+        const int vec_per_row = K >> 3;
+        const int total_vec = M * vec_per_row;
+        uint4* dst4 = reinterpret_cast<uint4*>(vmb->y_bf16);
+        const uint4* src4 = reinterpret_cast<const uint4*>(src_y);
+        for (int i = threadIdx.x; i < total_vec; i += blockDim.x) {
+            const int m = i / vec_per_row;
+            dst4[i] = (tok_counts[m] > 0) ? src4[i]
+                                          : make_uint4(0, 0, 0, 0);
+        }
+    } else {
+        for (int i = threadIdx.x; i < total; i += blockDim.x) {
+            vmb->y_bf16[i] = (tok_counts[i / K] > 0) ? src_y[i] : 0;
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (threadIdx.x == 0) {
+        const uint32_t cur = load_cv_u32(&vmb->doorbell);
+        store_release_sys_u32(&vmb->done, cur);
+    }
+}
+
+// Single-thread GPU1 kernel: atomically updates vault_slot_of_dev1 strictly
+// after the 4 async H2D weight/scale copies complete on vault_stream.
+__global__ void vault_update_slot_dev1_kernel(
+    int32_t* __restrict__ vault_slot_of_dev1,
+    int new_owner,
+    int old_owner,
+    int vault_slot
+) {
+    if (new_owner >= 0) vault_slot_of_dev1[new_owner] = -1;
+    if (old_owner >= 0) vault_slot_of_dev1[old_owner] = vault_slot;
+}
+
+// Single-thread GPU0 kernel: publishes completed swaps into vault_slot_of_dev0
+// during prefill/VMM-grow drain so GPU0 and GPU1 tables are 100% consistent.
+__global__ void vault_publish_swaps_dev0_kernel(
+    RemoteVaultMailbox* __restrict__ vmb,
+    int32_t* __restrict__ vault_slot_of_dev0
+) {
+    uint32_t pub = load_cv_u32(&vmb->swap.published);
+    const uint32_t comp = load_cv_u32(&vmb->swap.completed);
+    const uint32_t orig_pub = pub;
+    while (pub != comp) {
+        const int idx = static_cast<int>(pub & VAULT_SWAP_RING_MASK);
+        const int v_slot = load_cv_i32(&vmb->swap.ring[idx].vault_slot);
+        const int swapped_owner = load_cv_i32(&vmb->swap.ring[idx].old_owner);
+        if (swapped_owner >= 0 && v_slot >= 0) {
+            vault_slot_of_dev0[swapped_owner] = v_slot;
+        }
+        ++pub;
+    }
+    if (pub != orig_pub) {
+        store_release_sys_u32(&vmb->swap.published, pub);
+    }
+}
+
+} // namespace
+
+// Vault watcher state: one cached CUDA graph per batch size M, the polling
+// thread, and a stop flag.
+static cudaGraphExec_t g_vault_exec[CPU_MOE_MAX_M + 1] = {};
+static bool g_vault_owned[CPU_MOE_MAX_M + 1] = {};
+static std::thread g_vault_thread;
+static std::atomic<bool> g_vault_stop{false};
+static std::atomic<int> g_vault_swap_registered{0};
+
+extern "C" {
+
+CpuMoeMailbox* cuda_moe_alloc_mailbox(CpuMoeMailbox** dev_ptr_out) {
+    CpuMoeMailbox* host_ptr = nullptr;
+    cudaError_t err = cudaHostAlloc(&host_ptr, sizeof(CpuMoeMailbox), cudaHostAllocMapped);
+    if (err != cudaSuccess) return nullptr;
+    memset(host_ptr, 0, sizeof(CpuMoeMailbox));
+    cudaHostGetDevicePointer(dev_ptr_out, host_ptr, 0);
+    return host_ptr;
+}
+
+void cuda_moe_free_mailbox(CpuMoeMailbox* host_ptr) {
+    if (host_ptr) cudaFreeHost(host_ptr);
+}
+
+void cuda_moe_launch_dispatch(
+    const void* x_bf16, const void* topk_ids, const void* topk_weights,
+    void* hit_topk_ids, void* tok_hit_counts,
+    void* slot_of, void* usage, void* last_step, void* step_ptr,
+    void* dev_seq, void* stats, void* mb_dev_ptr,
+    int layer_idx, int num_experts, int M, int topk, int K,
+    void* owner, void* miss_count, void* fetch_slots, void* fetch_experts,
+    void* fetch_count, const int32_t* __restrict__ active_n_slots_ptr,
+    int promote_thresh, int max_promote,
+    int32_t* vault_slot_of, uint32_t* vault_dev_seq,
+    RemoteVaultMailbox* vmb,
+    int64_t* ghost_step,
+    int64_t* route_counts,
+    int hit_bonus,
+    int max_bonus,
+    void* cuda_stream
+) {
+    const int num_layers =
+        knob_int_env("VLLM_HUMMING_NUM_LAYERS", 28);
+    const int layer_dist_weight =
+        knob_int_env("VLLM_HUMMING_LAYER_DIST_WEIGHT", 2);
+    const int brake_pct =
+        knob_int_env("VLLM_HUMMING_PROMO_BRAKE_PCT", 92);
+    const int vault_swap_env =
+        knob_int_env("VLLM_HUMMING_VAULT_SWAP", 1);
+    const int vault_swap_active =
+        (vault_swap_env > 0 &&
+         g_vault_swap_registered.load(std::memory_order_acquire) != 0)
+            ? 1
+            : 0;
+    const int vault_promote_thresh = knob_int_env(
+        "VLLM_HUMMING_VAULT_PROMOTE_THRESH", 0);
+    const int ghost_window =
+        knob_int_env("VLLM_HUMMING_GHOST_WINDOW", 1024);
+    hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
+        (const uint16_t*)x_bf16, (const int32_t*)topk_ids, (const float*)topk_weights,
+        (int32_t*)hit_topk_ids, (int32_t*)tok_hit_counts,
+        (int32_t*)slot_of, (int64_t*)usage, (int64_t*)last_step, (int64_t*)step_ptr,
+        (uint32_t*)dev_seq, (int64_t*)stats, (CpuMoeMailbox*)mb_dev_ptr,
+        (int32_t*)owner, (int32_t*)miss_count,
+        (int32_t*)fetch_slots, (int32_t*)fetch_experts, (int32_t*)fetch_count,
+        layer_idx, num_experts, M, topk, K,
+        active_n_slots_ptr, promote_thresh, max_promote,
+        vault_slot_of, vault_dev_seq, vmb, ghost_step,
+        route_counts, hit_bonus, max_bonus,
+        nullptr, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr,
+            num_layers, layer_dist_weight, brake_pct,
+            vault_promote_thresh, ghost_window, vault_swap_active
+    );
+}
+
+void cuda_moe_launch_dispatch_fused(
+    const void* x_bf16, const void* topk_ids, const void* topk_weights,
+    void* hit_topk_ids, void* tok_hit_counts,
+    void* slot_of, void* usage, void* last_step, void* step_ptr,
+    void* dev_seq, void* stats, void* mb_dev_ptr,
+    int layer_idx, int num_experts, int M, int topk, int K,
+    void* owner, void* miss_count, void* fetch_slots, void* fetch_experts,
+    void* fetch_count, const int32_t* __restrict__ active_n_slots_ptr,
+    int promote_thresh, int max_promote,
+    int32_t* vault_slot_of, uint32_t* vault_dev_seq,
+    RemoteVaultMailbox* vmb,
+    int64_t* ghost_step,
+    int64_t* route_counts,
+    int hit_bonus,
+    int max_bonus,
+    void* align_sorted_ids, void* align_expert_ids,
+    void* align_num_tokens_padded,
+    int moe_block_size, int w2_block_size,
+    void* align_sorted_ids2, void* align_expert_ids2,
+    void* align_num_tokens_padded2,
+    void* cuda_stream
+) {
+    const int num_layers =
+        knob_int_env("VLLM_HUMMING_NUM_LAYERS", 28);
+    const int layer_dist_weight =
+        knob_int_env("VLLM_HUMMING_LAYER_DIST_WEIGHT", 2);
+    const int brake_pct =
+        knob_int_env("VLLM_HUMMING_PROMO_BRAKE_PCT", 92);
+    const int vault_swap_env =
+        knob_int_env("VLLM_HUMMING_VAULT_SWAP", 1);
+    const int vault_swap_active =
+        (vault_swap_env > 0 &&
+         g_vault_swap_registered.load(std::memory_order_acquire) != 0)
+            ? 1
+            : 0;
+    const int vault_promote_thresh = knob_int_env(
+        "VLLM_HUMMING_VAULT_PROMOTE_THRESH", 0);
+    const int ghost_window =
+        knob_int_env("VLLM_HUMMING_GHOST_WINDOW", 1024);
+    assert(align_sorted_ids == nullptr || num_experts <= CPU_MOE_ALIGN_MAX_EXPERTS);
+    if (align_sorted_ids != nullptr && num_experts > CPU_MOE_ALIGN_MAX_EXPERTS) {
+        return;
+    }
+    hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
+        (const uint16_t*)x_bf16, (const int32_t*)topk_ids, (const float*)topk_weights,
+        (int32_t*)hit_topk_ids, (int32_t*)tok_hit_counts,
+        (int32_t*)slot_of, (int64_t*)usage, (int64_t*)last_step, (int64_t*)step_ptr,
+        (uint32_t*)dev_seq, (int64_t*)stats, (CpuMoeMailbox*)mb_dev_ptr,
+        (int32_t*)owner, (int32_t*)miss_count,
+        (int32_t*)fetch_slots, (int32_t*)fetch_experts, (int32_t*)fetch_count,
+        layer_idx, num_experts, M, topk, K,
+        active_n_slots_ptr, promote_thresh, max_promote,
+        vault_slot_of, vault_dev_seq, vmb, ghost_step,
+        route_counts, hit_bonus, max_bonus,
+        (int32_t*)align_sorted_ids, (int32_t*)align_expert_ids,
+        (int32_t*)align_num_tokens_padded,
+        moe_block_size, w2_block_size,
+        (int32_t*)align_sorted_ids2, (int32_t*)align_expert_ids2,
+        (int32_t*)align_num_tokens_padded2,
+            num_layers, layer_dist_weight, brake_pct,
+            vault_promote_thresh, ghost_window, vault_swap_active
+    );
+}
+
+void cuda_moe_launch_join(
+    void* output, const void* tok_hit_counts, const void* dev_seq,
+    void* mb_dev_ptr, int M, int K,
+    const uint32_t* vault_dev_seq, RemoteVaultMailbox* vmb,
+    void* cuda_stream
+) {
+    hybrid_join_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
+        (__nv_bfloat16*)output, (const int32_t*)tok_hit_counts, (const uint32_t*)dev_seq,
+        (CpuMoeMailbox*)mb_dev_ptr, M, K,
+        vault_dev_seq, vmb
+    );
+}
+
+RemoteVaultMailbox* cuda_vault_alloc_mailbox(RemoteVaultMailbox** dev0_out,
+                                             int vault_dev,
+                                             RemoteVaultMailbox** dev1_out) {
+    *dev0_out = nullptr;
+    *dev1_out = nullptr;
+    RemoteVaultMailbox* host_ptr = nullptr;
+    cudaError_t err = cudaHostAlloc(&host_ptr, sizeof(RemoteVaultMailbox),
+                                    cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err != cudaSuccess) return nullptr;
+    memset(host_ptr, 0, sizeof(RemoteVaultMailbox));
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    err = cudaHostGetDevicePointer(dev0_out, host_ptr, 0);
+    if (err == cudaSuccess && cudaSetDevice(vault_dev) == cudaSuccess) {
+        err = cudaHostGetDevicePointer(dev1_out, host_ptr, 0);
+    }
+    cudaSetDevice(caller_device);
+    return host_ptr;
+}
+
+void cuda_vault_free_mailbox(RemoteVaultMailbox* host_ptr) {
+    g_vault_swap_registered.store(0, std::memory_order_release);
+    if (host_ptr) cudaFreeHost(host_ptr);
+}
+
+int cuda_vault_register_swap(
+    void* vmb_host,
+    int num_layers,
+    int num_experts,
+    int vault_n_slots,
+    size_t w13_slot_bytes,
+    size_t w2_slot_bytes,
+    size_t s13_slot_bytes,
+    size_t s2_slot_bytes,
+    const void* const* host_w13_ptrs,
+    const void* const* host_w2_ptrs,
+    const void* const* host_s13_ptrs,
+    const void* const* host_s2_ptrs,
+    void* pool_w13,
+    void* pool_w2,
+    void* pool_s13,
+    void* pool_s2,
+    void* vault_slot_of_dev0,
+    void* vault_slot_of_dev1
+) {
+    if (!vmb_host || num_layers <= 0 || num_layers > VAULT_SWAP_MAX_LAYERS ||
+        num_experts <= 0 || vault_n_slots <= 0 ||
+        !host_w13_ptrs || !host_w2_ptrs || !host_s13_ptrs || !host_s2_ptrs ||
+        !pool_w13 || !pool_w2 || !pool_s13 || !pool_s2 ||
+        !vault_slot_of_dev0 || !vault_slot_of_dev1) {
+        return -1;
+    }
+    RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
+    __atomic_store_n((uint32_t*)&vmb->swap.enabled, 0u, __ATOMIC_RELEASE);
+    vmb->swap.num_layers = num_layers;
+    vmb->swap.num_experts = num_experts;
+    vmb->swap.vault_n_slots = vault_n_slots;
+    vmb->swap.w13_slot_bytes = w13_slot_bytes;
+    vmb->swap.w2_slot_bytes = w2_slot_bytes;
+    vmb->swap.s13_slot_bytes = s13_slot_bytes;
+    vmb->swap.s2_slot_bytes = s2_slot_bytes;
+    for (int l = 0; l < num_layers; ++l) {
+        if (!host_w13_ptrs[l] || !host_w2_ptrs[l] ||
+            !host_s13_ptrs[l] || !host_s2_ptrs[l]) {
+            return -2;
+        }
+        vmb->swap.host_w13[l] = host_w13_ptrs[l];
+        vmb->swap.host_w2[l] = host_w2_ptrs[l];
+        vmb->swap.host_s13[l] = host_s13_ptrs[l];
+        vmb->swap.host_s2[l] = host_s2_ptrs[l];
+    }
+    vmb->swap.pool_w13 = pool_w13;
+    vmb->swap.pool_w2 = pool_w2;
+    vmb->swap.pool_s13 = pool_s13;
+    vmb->swap.pool_s2 = pool_s2;
+    vmb->swap.vault_slot_of_dev0 = (int32_t*)vault_slot_of_dev0;
+    vmb->swap.vault_slot_of_dev1 = (int32_t*)vault_slot_of_dev1;
+    __atomic_store_n((uint32_t*)&vmb->swap.head, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*)&vmb->swap.published, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*)&vmb->swap.completed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*)&vmb->swap.drain_requested, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*)&vmb->swap.enabled, 1u, __ATOMIC_RELEASE);
+    g_vault_swap_registered.store(1, std::memory_order_release);
+    return 0;
+}
+
+void cuda_vault_drain_swaps(void* vmb_host, void* vmb_dev0, void* dev0_stream,
+                            int sync_dev0) {
+    if (!vmb_host || !vmb_dev0) return;
+    RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
+    if (__atomic_load_n((const uint32_t*)&vmb->swap.enabled,
+                        __ATOMIC_ACQUIRE) == 0u) {
+        return;
+    }
+    if (sync_dev0 != 0) {
+        cudaStreamSynchronize((cudaStream_t)dev0_stream);
+    }
+    const uint32_t target =
+        __atomic_load_n((const uint32_t*)&vmb->swap.head, __ATOMIC_ACQUIRE);
+    const uint32_t cur_pub =
+        __atomic_load_n((const uint32_t*)&vmb->swap.published, __ATOMIC_ACQUIRE);
+    if (target == cur_pub) {
+        return;
+    }
+    // Wait for cuda_vault_watcher to complete all GPU1 copies up to target.
+    // Signal drain_requested so watcher bypasses quiet-window/cooldown pacing.
+    __atomic_store_n((uint32_t*)&vmb->swap.drain_requested, 1u,
+                     __ATOMIC_RELEASE);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (g_vault_thread.joinable() &&
+           !g_vault_stop.load(std::memory_order_relaxed)) {
+        const uint32_t comp = __atomic_load_n(
+            (const uint32_t*)&vmb->swap.completed, __ATOMIC_ACQUIRE);
+        if (static_cast<int32_t>(comp - target) >= 0) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            fprintf(stderr,
+                    "[HummingRemoteVault] drain_swaps timed out "
+                    "(comp=%u target=%u)\n",
+                    comp, target);
+            fflush(stderr);
+            break;
+        }
+        usleep(50);
+    }
+    __atomic_store_n((uint32_t*)&vmb->swap.drain_requested, 0u,
+                     __ATOMIC_RELEASE);
+    if (vmb->swap.vault_slot_of_dev0 != nullptr) {
+        vault_publish_swaps_dev0_kernel<<<1, 1, 0, (cudaStream_t)dev0_stream>>>(
+            (RemoteVaultMailbox*)vmb_dev0, vmb->swap.vault_slot_of_dev0);
+    }
+}
+
+void* cuda_vault_create_stream(int vault_dev) {
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    cudaStream_t stream = nullptr;
+    cudaError_t err = cudaSetDevice(vault_dev);
+    if (err == cudaSuccess) {
+        err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    }
+    cudaSetDevice(caller_device);
+    return err == cudaSuccess ? (void*)stream : nullptr;
+}
+
+void cuda_vault_destroy_stream(int vault_dev, void* stream) {
+    if (!stream) return;
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    cudaSetDevice(vault_dev);
+    cudaStreamDestroy((cudaStream_t)stream);
+    cudaSetDevice(caller_device);
+}
+
+int cuda_vault_begin_capture(int vault_dev, void* stream) {
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    cudaError_t err = cudaSetDevice(vault_dev);
+    if (err == cudaSuccess) {
+        err = cudaStreamBeginCapture((cudaStream_t)stream,
+                                     cudaStreamCaptureModeThreadLocal);
+    }
+    cudaSetDevice(caller_device);
+    return (int)err;
+}
+
+int cuda_vault_end_capture(int vault_dev, void* stream, int m_slot) {
+    int caller_device = -1;
+    cudaGetDevice(&caller_device);
+    cudaError_t err = cudaSetDevice(vault_dev);
+    cudaGraph_t graph = nullptr;
+    if (err == cudaSuccess) {
+        err = cudaStreamEndCapture((cudaStream_t)stream, &graph);
+    }
+    if (err == cudaSuccess && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        err = cudaGraphInstantiate(&g_vault_exec[m_slot], graph, nullptr,
+                                   nullptr, 0);
+    }
+    if (err == cudaSuccess && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        g_vault_owned[m_slot] = true;
+    }
+    if (graph) cudaGraphDestroy(graph);
+    cudaSetDevice(caller_device);
+    return (int)err;
+}
+
+void cuda_vault_register_exec(int m_slot, void* graph_exec) {
+    if (m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        g_vault_exec[m_slot] = (cudaGraphExec_t)graph_exec;
+        g_vault_owned[m_slot] = false;
+    }
+}
+
+void cuda_vault_launch_unpack(const void* vmb_dev1, void* dst_x,
+                              void* dst_topk, void* dst_weights,
+                              void* dst_layer_idx, void* dst_tok_counts,
+                              int M, int topk, int K, void* stream) {
+    vault_unpack_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const RemoteVaultMailbox*)vmb_dev1, (uint16_t*)dst_x,
+        (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
+        (int32_t*)dst_tok_counts, M, topk, K);
+}
+
+void cuda_vault_launch_unpack_aligned(
+    const void* vmb_dev1, void* dst_x, void* dst_topk, void* dst_weights,
+    void* dst_layer_idx, void* dst_tok_counts, const void* vault_slot_of,
+    void* sorted_ids, void* expert_ids, void* num_tokens_padded_out,
+    int M, int topk, int K, int num_experts, int block_size, int max_pad,
+    void* stream) {
+    vault_unpack_and_align_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const RemoteVaultMailbox*)vmb_dev1, (uint16_t*)dst_x,
+        (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
+        (int32_t*)dst_tok_counts, (const int32_t*)vault_slot_of,
+        (int32_t*)sorted_ids, (int32_t*)expert_ids,
+        (int32_t*)num_tokens_padded_out,
+        M, topk, K, num_experts, block_size, max_pad);
+}
+
+void cuda_vault_launch_remap_eids(void* expert_ids,
+                                  const void* vault_slot_of,
+                                  const void* layer_idx_dev, int num_eids,
+                                  int num_experts, void* stream) {
+    vault_remap_eids_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (int32_t*)expert_ids, (const int32_t*)vault_slot_of,
+        (const int32_t*)layer_idx_dev, num_eids, num_experts);
+}
+
+void cuda_vault_launch_pack_and_signal(const void* src_y,
+                                       const void* tok_counts,
+                                       void* vmb_dev1, int M, int K,
+                                       void* stream) {
+    vault_pack_and_signal_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const uint16_t*)src_y, (const int32_t*)tok_counts,
+        (RemoteVaultMailbox*)vmb_dev1, M, K);
+}
+
+void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
+    g_vault_stop.store(false, std::memory_order_relaxed);
+    RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
+    cudaStream_t cuda_stream = (cudaStream_t)stream;
+    g_vault_thread = std::thread([vmb, vault_dev, cuda_stream]() {
+        cudaSetDevice(vault_dev);
+
+        // Optional pinning of the watcher thread to a logical CPU id.
+        const char* cpu_env = std::getenv("VLLM_HUMMING_VAULT_CPU");
+        if (cpu_env != nullptr) {
+            char* end = nullptr;
+            long cpu = std::strtol(cpu_env, &end, 10);
+            if (end != cpu_env && *end == '\0' &&
+                cpu >= 0 && cpu < CPU_SETSIZE) {
+                cpu_set_t cpuset;
+                CPU_ZERO(&cpuset);
+                CPU_SET(static_cast<int>(cpu), &cpuset);
+                sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+            }
+        }
+
+        // Optional post-doorbell holdout (ms): spin (pause) after the
+        // last doorbell until spin_ms elapses, then usleep(50) and
+        // re-poll.
+        const int spin_ms = parse_spin_ms_env("VLLM_HUMMING_VAULT_SPIN_MS");
+        std::chrono::steady_clock::time_point last_active{};
+        bool spinning = false;
+        int spin_pauses = 0;
+
+        const char* dbg = std::getenv("VLLM_HUMMING_VAULT_DEBUG");
+        bool debug = dbg && dbg[0] != 0 && dbg[0] != '0';
+        int dbg_cnt = 0;
+        const int swap_quiet_us =
+            knob_int_env("VLLM_HUMMING_VAULT_SWAP_QUIET_US", 1200);
+        const int swap_cooldown_ms =
+            knob_int_env("VLLM_HUMMING_VAULT_SWAP_COOLDOWN_MS", 20);
+        uint32_t last = 0;
+        uint32_t swap_launched = 0;
+        uint32_t swap_completed = 0;
+        cudaStream_t swap_stream = nullptr;
+        if (cudaStreamCreateWithFlags(&swap_stream, cudaStreamNonBlocking) !=
+            cudaSuccess) {
+            swap_stream = cuda_stream;
+        }
+        const bool own_swap_stream = (swap_stream != cuda_stream);
+        cudaEvent_t swap_events[VAULT_SWAP_RING_CAP] = {};
+        for (int i = 0; i < VAULT_SWAP_RING_CAP; ++i) {
+            cudaEventCreateWithFlags(&swap_events[i], cudaEventDisableTiming);
+        }
+        auto last_doorbell_tp = std::chrono::steady_clock::now();
+        auto last_swap_tp =
+            last_doorbell_tp - std::chrono::milliseconds(swap_cooldown_ms);
+        int spin = 0;
+        while (!g_vault_stop.load(std::memory_order_relaxed)) {
+            const uint32_t cur = __atomic_load_n(
+                (const uint32_t*)&vmb->doorbell, __ATOMIC_ACQUIRE);
+            if (cur != last) {
+                last = cur;
+                spin = 0;
+                const auto now = std::chrono::steady_clock::now();
+                last_doorbell_tp = now;
+                if (spin_ms > 0) {
+                    last_active = now;
+                    spinning = true;
+                    spin_pauses = 0;
+                }
+                const int m = vmb->M;
+                if (debug && dbg_cnt < 8) {
+                    fprintf(stderr,
+                            "[HummingRemoteVault] doorbell=%u M=%d layer=%d "
+                            "routes=%d\n",
+                            cur, vmb->M, vmb->layer_idx,
+                            vmb->n_vault_routes);
+                    fflush(stderr);
+                    ++dbg_cnt;
+                }
+                if (m >= 0 && m <= CPU_MOE_MAX_M &&
+                    g_vault_exec[m] != nullptr) {
+                    cudaError_t err = cudaGraphLaunch(
+                        g_vault_exec[m], cuda_stream);
+                    if (err == cudaSuccess) {
+                        err = cudaStreamSynchronize(cuda_stream);
+                    }
+                    if (err != cudaSuccess) {
+                        fprintf(stderr,
+                                "[HummingRemoteVault] M=%d layer=%d failed: "
+                                "%s\n",
+                                m, vmb->layer_idx,
+                                cudaGetErrorString(err));
+                        fflush(stderr);
+                        __atomic_store_n((uint32_t*)&vmb->done, cur,
+                                         __ATOMIC_RELEASE);
+                    }
+                } else {
+                    __atomic_store_n((uint32_t*)&vmb->done, cur,
+                                     __ATOMIC_RELEASE);
+                }
+                last_doorbell_tp = std::chrono::steady_clock::now();
+                // Non-blocking poll of any swaps completed on swap_stream.
+                while (swap_completed != swap_launched) {
+                    const int idx =
+                        static_cast<int>(swap_completed & VAULT_SWAP_RING_MASK);
+                    if (cudaEventQuery(swap_events[idx]) != cudaSuccess) {
+                        break;
+                    }
+                    ++swap_completed;
+                    __atomic_store_n(
+                        (uint32_t*)&vmb->swap.completed,
+                        swap_completed, __ATOMIC_RELEASE);
+                }
+            } else {
+                // Non-blocking poll of any completed in-flight GPU1 swaps.
+                while (swap_completed != swap_launched) {
+                    const int idx =
+                        static_cast<int>(swap_completed & VAULT_SWAP_RING_MASK);
+                    if (cudaEventQuery(swap_events[idx]) != cudaSuccess) {
+                        break;
+                    }
+                    ++swap_completed;
+                    __atomic_store_n(
+                        (uint32_t*)&vmb->swap.completed,
+                        swap_completed, __ATOMIC_RELEASE);
+                }
+                // Check for newly enqueued GPU0<->GPU1 vault swaps.
+                if (__atomic_load_n((const uint32_t*)&vmb->swap.enabled,
+                                    __ATOMIC_ACQUIRE) != 0u) {
+                    const uint32_t head = __atomic_load_n(
+                        (const uint32_t*)&vmb->swap.head, __ATOMIC_ACQUIRE);
+                    if (swap_launched != head) {
+                        // Release-acquire ordering guard: GPU0 writes doorbell
+                        // BEFORE swap.head. Re-check doorbell so we NEVER
+                        // overwrite v_slot before the step that read it runs.
+                        const uint32_t cur2 = __atomic_load_n(
+                            (const uint32_t*)&vmb->doorbell, __ATOMIC_ACQUIRE);
+                        if (cur2 != last) {
+                            continue;
+                        }
+                        const bool draining =
+                            __atomic_load_n(
+                                (const uint32_t*)&vmb->swap.drain_requested,
+                                __ATOMIC_ACQUIRE) != 0u;
+                        bool allow_launch = draining;
+                        auto now = std::chrono::steady_clock::now();
+                        if (!allow_launch &&
+                            swap_launched == swap_completed) {
+                            const auto quiet_elapsed =
+                                std::chrono::duration_cast<
+                                    std::chrono::microseconds>(
+                                    now - last_doorbell_tp)
+                                    .count();
+                            const auto cd_elapsed =
+                                std::chrono::duration_cast<
+                                    std::chrono::milliseconds>(
+                                    now - last_swap_tp)
+                                    .count();
+                            if (quiet_elapsed >= swap_quiet_us &&
+                                cd_elapsed >= swap_cooldown_ms) {
+                                allow_launch = true;
+                            }
+                        }
+                        if (allow_launch) {
+                            spin = 0;
+                            const int idx = static_cast<int>(
+                                swap_launched & VAULT_SWAP_RING_MASK);
+                            const int v_slot = vmb->swap.ring[idx].vault_slot;
+                            const int new_owner = vmb->swap.ring[idx].new_owner;
+                            const int old_owner = vmb->swap.ring[idx].old_owner;
+                            const int n_l = vmb->swap.num_layers;
+                            const int n_e = vmb->swap.num_experts;
+                            const int n_slots = vmb->swap.vault_n_slots;
+                            const int total_exp = n_l * n_e;
+                            if (v_slot >= 0 && v_slot < n_slots &&
+                                old_owner >= 0 && old_owner < total_exp &&
+                                new_owner >= 0 && new_owner < total_exp) {
+                                const int v_l = old_owner / n_e;
+                                const int v_e = old_owner % n_e;
+                                const size_t w13_b = vmb->swap.w13_slot_bytes;
+                                const size_t w2_b = vmb->swap.w2_slot_bytes;
+                                const size_t s13_b = vmb->swap.s13_slot_bytes;
+                                const size_t s2_b = vmb->swap.s2_slot_bytes;
+                                const char* src_w13 =
+                                    static_cast<const char*>(
+                                        vmb->swap.host_w13[v_l])
+                                    + static_cast<size_t>(v_e) * w13_b;
+                                const char* src_w2 =
+                                    static_cast<const char*>(
+                                        vmb->swap.host_w2[v_l])
+                                    + static_cast<size_t>(v_e) * w2_b;
+                                const char* src_s13 =
+                                    static_cast<const char*>(
+                                        vmb->swap.host_s13[v_l])
+                                    + static_cast<size_t>(v_e) * s13_b;
+                                const char* src_s2 =
+                                    static_cast<const char*>(
+                                        vmb->swap.host_s2[v_l])
+                                    + static_cast<size_t>(v_e) * s2_b;
+                                char* dst_w13 =
+                                    static_cast<char*>(vmb->swap.pool_w13)
+                                    + static_cast<size_t>(v_slot) * w13_b;
+                                char* dst_w2 =
+                                    static_cast<char*>(vmb->swap.pool_w2)
+                                    + static_cast<size_t>(v_slot) * w2_b;
+                                char* dst_s13 =
+                                    static_cast<char*>(vmb->swap.pool_s13)
+                                    + static_cast<size_t>(v_slot) * s13_b;
+                                char* dst_s2 =
+                                    static_cast<char*>(vmb->swap.pool_s2)
+                                    + static_cast<size_t>(v_slot) * s2_b;
+                                cudaMemcpyAsync(dst_w13, src_w13, w13_b,
+                                                cudaMemcpyHostToDevice,
+                                                swap_stream);
+                                cudaMemcpyAsync(dst_w2, src_w2, w2_b,
+                                                cudaMemcpyHostToDevice,
+                                                swap_stream);
+                                cudaMemcpyAsync(dst_s13, src_s13, s13_b,
+                                                cudaMemcpyHostToDevice,
+                                                swap_stream);
+                                cudaMemcpyAsync(dst_s2, src_s2, s2_b,
+                                                cudaMemcpyHostToDevice,
+                                                swap_stream);
+                                vault_update_slot_dev1_kernel<<<
+                                    1, 1, 0, swap_stream>>>(
+                                    vmb->swap.vault_slot_of_dev1,
+                                    new_owner, old_owner, v_slot);
+                            }
+                            cudaEventRecord(swap_events[idx], swap_stream);
+                            ++swap_launched;
+                            last_swap_tp = now;
+                            continue;
+                        }
+                    }
+                }
+                if (spin_ms > 0) {
+                    if (spinning) {
+                        if (++spin_pauses < 64) {
+    #if defined(__x86_64__)
+                            _mm_pause();
+    #endif
+                            continue;
+                        }
+                        spin_pauses = 0;
+                        if (std::chrono::steady_clock::now() - last_active <
+                            std::chrono::milliseconds(spin_ms)) {
+    #if defined(__x86_64__)
+                            _mm_pause();
+    #endif
+                            continue;
+                        }
+                        spinning = false;
+                    }
+                    usleep(50);
+                    continue;
+                }
+                if (++spin >= 80000) {
+                    usleep(50);
+                }
+#if defined(__x86_64__)
+                else {
+                    _mm_pause();
+                }
+#endif
+            }
+        }
+        for (int i = 0; i < VAULT_SWAP_RING_CAP; ++i) {
+            if (swap_events[i] != nullptr) cudaEventDestroy(swap_events[i]);
+        }
+        if (own_swap_stream && swap_stream != nullptr) {
+            cudaStreamDestroy(swap_stream);
+        }
+    });
+}
+
+void cuda_vault_watcher_stop() {
+    g_vault_swap_registered.store(0, std::memory_order_release);
+    g_vault_stop.store(true, std::memory_order_relaxed);
+    if (g_vault_thread.joinable()) g_vault_thread.join();
+    for (int i = 0; i <= CPU_MOE_MAX_M; ++i) {
+        if (g_vault_exec[i] != nullptr) {
+            if (g_vault_owned[i]) cudaGraphExecDestroy(g_vault_exec[i]);
+            g_vault_exec[i] = nullptr;
+            g_vault_owned[i] = false;
+        }
+    }
+}
+
+} // extern C
+
+
+

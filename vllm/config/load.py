@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from pydantic import Field, field_validator
@@ -105,7 +106,10 @@ class LoadConfig:
     use_tqdm_on_load: bool = True
     """Whether to enable tqdm for showing progress bar when loading model
     weights."""
-    release_weight_page_cache: bool = False
+    release_weight_page_cache: bool = Field(
+        default_factory=lambda: os.environ.get(
+            "VLLM_FADV_DROP_CACHE", "1") == "1"
+    )
     """Drop the checkpoint files from the OS page cache once every worker of
     the engine has loaded its weights, including a speculative drafter such as
     MTP that reads the same files (`posix_fadvise(POSIX_FADV_DONTNEED)` on
@@ -113,7 +117,7 @@ class LoadConfig:
     The pages are clean and are not read again after loading, so releasing
     them returns the checkpoint's size in host memory to the node; the cost is
     a cold re-read of the files on the next start. Only local files are
-    affected. Off by default."""
+    affected. On by default; set VLLM_FADV_DROP_CACHE=0 to disable."""
     pt_load_map_location: str | dict[str, str] = "cpu"
     """
     The map location for loading pytorch checkpoint, to support loading

@@ -194,7 +194,9 @@ class XgrammarBackend(StructuredOutputBackend):
             matcher=xgr.GrammarMatcher(
                 ctx,
                 override_stop_tokens=list(stop_token_ids) if stop_token_ids else None,
-                max_rollback_tokens=self.num_speculative_tokens,
+                # 2*K accommodates simultaneous speculative verification (<=K)
+                # and forced-draft lookahead probing (<=K) without evicting base state.
+                max_rollback_tokens=2 * self.num_speculative_tokens,
             ),
             vocab_size=self.vocab_size,
             ctx=ctx,

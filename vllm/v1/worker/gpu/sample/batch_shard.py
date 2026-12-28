@@ -433,9 +433,15 @@ def _shard_grammar_output(
     bitmask = grammar_output.grammar_bitmask
     blocks = bitmask.reshape(len(grammar_req_ids), -1, bitmask.shape[-1])
     local_bitmask = blocks[keep].reshape(-1, bitmask.shape[-1])
+    local_forced = (
+        grammar_output.next_forced_tokens[keep]
+        if grammar_output.next_forced_tokens is not None
+        else None
+    )
     return GrammarOutput(
         structured_output_request_ids=local_ids,
         grammar_bitmask=local_bitmask,
+        next_forced_tokens=local_forced,
     )
 
 

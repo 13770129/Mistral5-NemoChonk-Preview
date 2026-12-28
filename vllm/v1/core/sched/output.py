@@ -417,3 +417,7 @@ class GrammarOutput:
     structured_output_request_ids: list[str]
     # Bitmask ordered as structured_output_request_ids.
     grammar_bitmask: "npt.NDArray[np.int32]"
+    # Optional deterministic-span forced draft tokens per (grammar_idx,
+    # accepted_count, spec_step), shape [num_grammar_reqs, mask_stride, K],
+    # -1 where not forced.
+    next_forced_tokens: "npt.NDArray[np.int32] | None" = None

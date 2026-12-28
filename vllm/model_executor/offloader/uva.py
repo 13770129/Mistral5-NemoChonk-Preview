@@ -11,7 +11,11 @@ from torch.func import functional_call
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
+from vllm.model_executor.offloader.base import (
+    BaseOffloader,
+    copy_to_pinned_cpu_tensor,
+    should_pin_memory,
+)
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import format_gib
@@ -43,10 +47,12 @@ class UVAOffloader(BaseOffloader):
         self,
         cpu_offload_max_bytes: int,
         cpu_offload_params: set[str] | None = None,
+        cpu_offload_exclude_params: set[str] | None = None,
     ):
         self.cpu_offload_max_bytes = cpu_offload_max_bytes
         self.cpu_offload_bytes = 0
         self.cpu_offload_params = cpu_offload_params or set()
+        self.cpu_offload_exclude_params = cpu_offload_exclude_params or set()
 
         self.pin_memory = should_pin_memory()
         self.uva_offloading = (
@@ -75,6 +81,11 @@ class UVAOffloader(BaseOffloader):
         """Whether `cpu_offload_params` selects the parameter `param_name`."""
         # Dots match full segments only: "experts.w2_weight" matches
         # "mlp.experts.w2_weight" but not "mlp.experts.w2_weight_scale".
+        if self.cpu_offload_exclude_params and any(
+            f".{param}." in f".{param_name}."
+            for param in self.cpu_offload_exclude_params
+        ):
+            return False
         return not self.cpu_offload_params or any(
             f".{param}." in f".{param_name}." for param in self.cpu_offload_params
         )
@@ -118,15 +129,18 @@ class UVAOffloader(BaseOffloader):
                 )
                 continue
 
-            cpu_data = p.data.to(device="cpu")
-            if self.pin_memory:
-                cpu_data = cpu_data.pin_memory()
+            cpu_data, backing = copy_to_pinned_cpu_tensor(
+                p.data, pin_memory=self.pin_memory
+            )
 
             if not self.uva_offloading:
                 p.data = cpu_data
+                if backing is not None:
+                    p._vllm_uva_backing = backing
             else:
                 p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
+                p._vllm_uva_backing = backing if backing is not None else None
 
             self.cpu_offload_bytes += p.data.numel() * p.data.element_size()
             offloaded_parameters = True

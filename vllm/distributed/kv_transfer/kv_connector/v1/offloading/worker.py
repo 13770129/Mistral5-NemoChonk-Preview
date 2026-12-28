@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -100,6 +101,7 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        self._on_gpu_block_ids: Callable[[tuple[list[int], ...]], None] | None = None
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -258,8 +260,39 @@ class OffloadingConnectorWorker:
             for job in deferred:
                 self._submit_store(job)
 
+    def _ensure_gpu_blocks_mapped(self, spec: GPULoadStoreSpec) -> None:
+        if self._on_gpu_block_ids is None:
+            return
+        block_ids = spec.block_ids
+        ids = (
+            block_ids.tolist() if hasattr(block_ids, "tolist") else list(block_ids)
+        )
+        if ids:
+            self._on_gpu_block_ids((ids,))
+
+    def drain_pending_stores(self) -> None:
+        """Flush deferred store jobs and wait for all in-flight transfers.
+
+        Called before elastic KV reclaim unmaps physical GPU KV granules so no
+        deferred or async offload transfer ever addresses unmapped KV blocks.
+        """
+        if self.worker is None:
+            return
+        store_handler = getattr(self.worker, "_store_handler", None)
+        pending_ids: set[int] = set(
+            getattr(store_handler, "_job_transfers", {}).keys()
+        )
+        pending_ids.update(self._load_jobs.keys())
+        deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
+        for job in deferred:
+            self._submit_store(job)
+            pending_ids.add(job.job_id)
+        if pending_ids:
+            self.worker.wait(pending_ids)
+
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
+        self._ensure_gpu_blocks_mapped(job.src_spec)
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
         if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
@@ -275,6 +308,7 @@ class OffloadingConnectorWorker:
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
+            self._ensure_gpu_blocks_mapped(entry.dst_spec)
             load = _LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
             self._load_jobs[job_id] = load
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)

@@ -348,15 +348,28 @@ class CudaGraphManager:
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
+                batch_num_reqs = min(num_tokens, self.max_num_reqs)
                 token_keyed_descs.append(
                     BatchExecutionDescriptor(
                         cg_mode=decode_mode,
                         num_tokens=num_tokens,
-                        num_reqs=min(num_tokens, self.max_num_reqs),
+                        num_reqs=batch_num_reqs,
                         max_query_len=self.decode_query_len,
                         num_active_loras=num_active_loras,
                     )
                 )
+                if num_tokens <= self.decode_query_len and batch_num_reqs != 1:
+                    # Single-request varlen decode graph: avoids padding a
+                    # one-request batch up to the batch-size-B graph.
+                    token_keyed_descs.append(
+                        BatchExecutionDescriptor(
+                            cg_mode=decode_mode,
+                            num_tokens=num_tokens,
+                            num_reqs=1,
+                            max_query_len=self.decode_query_len,
+                            num_active_loras=num_active_loras,
+                        )
+                    )
         elif capture_decode:
             # Attention backends size CUDA graph buffers and pick graph-compatible
             # paths by the recorded max (e.g. FA3 max_num_splits, FlashInfer's
@@ -444,7 +457,9 @@ class CudaGraphManager:
                 ]
                 current_range_start = 0
                 for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
-                    matching = list(group)
+                    matching = sorted(
+                        group, key=lambda d: (d.num_reqs is None, d.num_reqs or 0)
+                    )
                     for i in range(current_range_start, num_tokens + 1):
                         key = (i, num_active_loras)
                         self._candidates.setdefault(key, []).extend(matching)
@@ -696,6 +711,23 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.intermediate_tensor_rows: dict[
             BatchExecutionDescriptor, dict[str, int]
         ] = {}
+        # Optional Pass-2 FULL CUDA graphs for 2-graph conditional looping
+        # (W8-3; empty and zero-overhead when VLLM_MISTRAL5_LOOP_CORE=0).
+        self.loop_pass2_graphs: dict[
+            BatchExecutionDescriptor, torch.cuda.CUDAGraph
+        ] = {}
+        self.loop_pass2_graph_outputs: dict[
+            BatchExecutionDescriptor, tuple[torch.Tensor, list[torch.Tensor]]
+        ] = {}
+        self._loop_core_ref: Any = None
+        self._capturing_loop_pass2: bool = False
+
+    def release_graphs(self) -> None:
+        self.loop_pass2_graphs.clear()
+        self.loop_pass2_graph_outputs.clear()
+        self.graph_outputs.clear()
+        self._loop_core_ref = None
+        super().release_graphs()
 
     def capture(
         self,
@@ -761,7 +793,12 @@ class ModelCudaGraphManager(CudaGraphManager):
                 if own_outputs and torch.cuda.is_current_stream_capturing():
                     # Keep the graph's own output tensors: stable across
                     # replays, and no copy into the shared buffers is recorded.
-                    self.graph_outputs[desc] = (hidden_states, list(aux_hidden_states))
+                    target_outputs = (
+                        self.loop_pass2_graph_outputs
+                        if self._capturing_loop_pass2
+                        else self.graph_outputs
+                    )
+                    target_outputs[desc] = (hidden_states, list(aux_hidden_states))
                     return
                 if self.hidden_states is None:
                     self.hidden_states = persistent_like(hidden_states)
@@ -916,13 +953,92 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        def _find_loop_core(root: nn.Module) -> Any:
+            lm = getattr(root, "language_model", None)
+            for obj in (
+                root,
+                getattr(root, "model", None),
+                lm,
+                getattr(lm, "model", None),
+            ):
+                lc = getattr(obj, "_loop_core", None)
+                if lc is not None:
+                    return lc
+            return None
+
+        loop_core = _find_loop_core(model)
+        cond_loop = (
+            loop_core is not None
+            and getattr(getattr(loop_core, "cfg", None), "enabled", False)
+            and getattr(getattr(loop_core, "cfg", None), "conditional", False)
+        )
+        if cond_loop:
+            assert loop_core is not None
+            loop_core._force_pass2_mode = "pass1"
+            try:
+                super().capture(create_forward_fn, progress_bar_desc)
+            finally:
+                loop_core._force_pass2_mode = None
+
+            pass2_descs = [
+                desc
+                for desc in self.graphs
+                if desc.cg_mode == CUDAGraphMode.FULL
+                and desc.num_ubatches == 1
+                and loop_core.should_loop_batch(desc.num_tokens)
+            ]
+            if pass2_descs:
+                loop_core._force_pass2_mode = "pass2"
+                self._capturing_loop_pass2 = True
+                try:
+                    with graph_capture(self.device) as context:
+                        self.capture_stream = context.stream
+                        for desc in pass2_descs:
+                            warm_fn = create_forward_fn(desc)
+                            warm_fn(CUDAGraphMode.NONE)
+                            cap_fn = create_forward_fn(desc)
+                            graph = torch.cuda.CUDAGraph()
+                            get_offloader().sync_prev_onload()
+                            with (
+                                capture_pool(self.pool, self.vllm_config) as pool,
+                                torch.cuda.graph(
+                                    graph, pool, stream=self._capture_stream(desc)
+                                ),
+                            ):
+                                cap_fn(CUDAGraphMode.FULL)
+                                get_offloader().join_after_forward()
+                            self.loop_pass2_graphs[desc] = graph
+                            compilation_counter.num_cudagraph_captured += 1
+                finally:
+                    self._capturing_loop_pass2 = False
+                    loop_core._force_pass2_mode = None
+                self._loop_core_ref = loop_core
+                logger.info(
+                    "Captured %d Pass-2 conditional loop FULL CUDA graphs",
+                    len(self.loop_pass2_graphs),
+                )
+        else:
+            super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
-        super().run_fullgraph(desc)
+        use_pass2 = False
+        if self._loop_core_ref is not None and desc in self.loop_pass2_graphs:
+            assert desc.cg_mode == CUDAGraphMode.FULL, (
+                f"Expected FULL mode, got {desc.cg_mode}"
+            )
+            assert desc in self.graphs, f"No cudagraph for {desc}"
+            get_offloader().sync_prev_onload()
+            use_pass2 = self._loop_core_ref.decide_next_pass2()
+            graph = (
+                self.loop_pass2_graphs[desc] if use_pass2 else self.graphs[desc]
+            )
+            graph.replay()
+            self._loop_core_ref.enqueue_halt_d2h()
+        else:
+            super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
             rows = self.intermediate_tensor_rows[desc]
@@ -930,8 +1046,13 @@ class ModelCudaGraphManager(CudaGraphManager):
                 {k: v[: rows[k]] for k, v in self.intermediate_tensors.tensors.items()}
             )
 
-        if desc in self.graph_outputs:
-            hidden_states, aux_hidden_states = self.graph_outputs[desc]
+        graph_outputs = (
+            self.loop_pass2_graph_outputs
+            if use_pass2 and desc in self.loop_pass2_graph_outputs
+            else self.graph_outputs
+        )
+        if desc in graph_outputs:
+            hidden_states, aux_hidden_states = graph_outputs[desc]
             hidden_states = hidden_states[: desc.num_tokens]
             if not self.use_aux_hidden_state_outputs:
                 return hidden_states

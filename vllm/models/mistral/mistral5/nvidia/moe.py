@@ -2,17 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Latent shortcut MoE with clamped squared-ReLU activation for Mistral 5."""
 
+import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
-from typing import Literal, assert_never
+from typing import Any, Literal, assert_never
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from transformers import PreTrainedConfig
 
 from vllm import ir
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     _AR_RESIDUAL_RMS_NORM,
     _can_use_flashinfer,
@@ -21,6 +24,7 @@ from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
     RoutedScaleMode,
 )
 from vllm.model_executor.layers.fused_moe.router.base_router import (
@@ -29,9 +33,18 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
+from vllm.models.mistral.mistral5.nvidia.sm86_gemv import (
+    fused_rmsnorm_up_proj,
+    fused_rmsnorm_up_proj_df12,
+    fused_routed_prologue,
+    fused_routed_prologue_df12,
+    sm86_gemv_enabled,
+)
 from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral5.nvidia.wide_residual import WideResidualReadout
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -233,6 +246,54 @@ direct_register_custom_op(
 )
 
 
+def _router_logits(gate: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    w = getattr(gate, "weight", None)
+    if w is not None and w.dtype == torch.bfloat16:
+        return F.linear(
+            x.to(torch.float32), w.to(torch.float32), getattr(gate, "bias", None)
+        )
+    logits, _ = gate(x)
+    return logits
+
+
+def _latent_down(
+    lin: nn.Module, x: torch.Tensor | QuantizedActivation
+) -> torch.Tensor:
+    df12 = getattr(lin, "_df12_weight", None)
+    if df12 is not None:
+        assert isinstance(x, torch.Tensor)
+        from vllm.models.mistral.mistral5.nvidia.sm86_df12 import (
+            df12_linear,
+        )
+
+        return df12_linear(x, df12)
+    out, _ = lin(x)
+    return out
+
+
+def _latent_up(lin: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    df12 = getattr(lin, "_df12_weight", None)
+    if df12 is not None:
+        assert isinstance(x, torch.Tensor)
+        from vllm.models.mistral.mistral5.nvidia.sm86_df12 import (
+            df12_linear,
+        )
+
+        return df12_linear(x, df12)
+    out, _ = lin(x)
+    return out
+
+
+@dataclass
+class _HummingAutoMoEConfig(FusedMoEConfig):
+    """Select the Humming backend by default for MXFP4 Mistral 5 on SM80/SM90."""
+
+    def __post_init__(self) -> None:
+        if self.moe_backend == "auto":
+            self.moe_backend = "humming"
+        super().__post_init__()
+
+
 class MistralLatentMoE(nn.Module):
     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
 
@@ -250,6 +311,7 @@ class MistralLatentMoE(nn.Module):
         quant_config = vllm_config.quant_config
         hidden_size = config.hidden_size
         latent_size = config.moe_latent_size
+        self.latent_size = latent_size
         num_experts = config.n_routed_experts
         num_shared = config.n_shared_experts
         clamp_scale = config.activation_tanh_clamp_scale
@@ -296,14 +358,63 @@ class MistralLatentMoE(nn.Module):
         bias_space: RouterBiasSpace = getattr(config, "router_bias_space", "logit")
         score_bias: torch.Tensor | None
         routing_function: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None
+        self._loop_pass2_active: bool = False
+        self._loop_pass2_moe_spec: bool = False
+        self._loop_pass2_allow_vault: bool = False
+        self._loop_pass2_top_k: int | None = None
         if scoring_func == "sigmoid":
             score_bias = None
-            routing_function = partial(
+            base_routing = partial(
                 sigmoid_bias_routing,
                 router_biases=self.router_biases,
                 routed_scale=routed_scale,
                 bias_space=bias_space,
             )
+            if os.getenv("VLLM_MISTRAL5_LOOP_CORE", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            ):
+
+                def _loop_aware_routing(
+                    hidden_states: torch.Tensor,
+                    gating_output: torch.Tensor,
+                    topk: int,
+                    renormalize: bool,
+                    is_padding: torch.Tensor | None = None,
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    biases = self.router_biases
+                    if self._loop_pass2_moe_spec:
+                        from vllm.models.mistral.mistral5.nvidia.loop_core import (  # noqa: E501
+                            get_loop_pass2_moe_spec_mask,
+                        )
+
+                        mask_out = get_loop_pass2_moe_spec_mask(self)
+                        if mask_out is not None and biases is not None:
+                            biases = biases.masked_fill(mask_out, -1e9)
+                    w, ids = sigmoid_bias_routing(
+                        hidden_states,
+                        gating_output,
+                        topk,
+                        renormalize,
+                        router_biases=biases,
+                        routed_scale=routed_scale,
+                        bias_space=bias_space,
+                        is_padding=is_padding,
+                    )
+                    p2k = self._loop_pass2_top_k
+                    if p2k is not None:
+                        from vllm.models.mistral.mistral5.nvidia.loop_core import (  # noqa: E501
+                            apply_loop_pass2_topk_cap,
+                        )
+
+                        w, ids = apply_loop_pass2_topk_cap(w, ids, p2k)
+                    return w, ids
+
+                routing_function = _loop_aware_routing
+            else:
+                routing_function = base_routing
         else:
             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
             score_bias, routing_function = self.router_biases, None
@@ -314,6 +425,14 @@ class MistralLatentMoE(nn.Module):
             and not parallel_config.enable_expert_parallel
             and not parallel_config.use_sequence_parallel_moe
             and bool(vllm_config.compilation_config.pass_config.fuse_allreduce_rms)
+        )
+        use_humming_auto = (
+            quant_config is not None
+            and current_platform.is_cuda()
+            and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(80)
+            )
         )
         self.experts = FusedMoEFactory(
             num_experts=num_experts,
@@ -333,6 +452,7 @@ class MistralLatentMoE(nn.Module):
             routed_scale_mode=RoutedScaleMode.ROUTER,
             router_logits_dtype=torch.float32,
             reduce_results=not self.fuse_routed_ar_norm,
+            moe_config_cls=_HummingAutoMoEConfig if use_humming_auto else None,
         )
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
@@ -342,6 +462,287 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results,
         )
+        self._early_cpu_doorbell_enabled = os.getenv(
+            "VLLM_HUMMING_CPU_EARLY_DOORBELL", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self._cached_humming_fe: Any = False
+        self._sm86_gemv_enabled = sm86_gemv_enabled()
+
+    def _get_humming_fe(self):
+        """Resolve the humming fused-experts module, caching once its cache exists."""
+        if self._cached_humming_fe is not False:
+            return self._cached_humming_fe
+        qm = getattr(self.experts.routed_experts, "quant_method", None)
+        mk = getattr(qm, "moe_kernel", None) if qm is not None else None
+        fe = getattr(mk, "fused_experts", None) if mk is not None else None
+        if getattr(fe, "_expert_cache", None) is not None:
+            self._cached_humming_fe = fe
+        return fe
+
+    def _can_sm86_prologue(self, x: torch.Tensor) -> bool:
+        down = self.routed_expert_down_proj
+        return (
+            self._sm86_gemv_enabled
+            and isinstance(x, torch.Tensor)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= 8
+            and x.shape[1] % 8 == 0
+            and getattr(self.gate, "bias", None) is None
+            and getattr(down, "bias", None) is None
+            and hasattr(self.gate, "weight")
+            and self.gate.weight.dtype in (torch.float32, torch.bfloat16)
+            and hasattr(down, "weight")
+            and (
+                getattr(down, "_df12_weight", None) is not None
+                or down.weight.dtype == torch.bfloat16
+            )
+        )
+
+    def _can_sm86_epilogue(self, x: torch.Tensor) -> bool:
+        up = self.routed_expert_up_proj
+        return (
+            self._sm86_gemv_enabled
+            and isinstance(x, torch.Tensor)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= 8
+            and x.shape[1] % 8 == 0
+            and x.shape[1] <= 1024
+            and getattr(up, "bias", None) is None
+            and hasattr(up, "weight")
+            and (
+                getattr(up, "_df12_weight", None) is not None
+                or up.weight.dtype == torch.bfloat16
+            )
+            and self.routed_expert_norm.weight.dtype == torch.bfloat16
+        )
+
+    def _sm86_prologue(self, x: torch.Tensor):
+        df12_down = getattr(self.routed_expert_down_proj, "_df12_weight", None)
+        if df12_down is not None and df12_down.exp_base >= 0:
+            return fused_routed_prologue_df12(
+                x,
+                df12_down,
+                self.gate.weight,
+                self.gate.weight.dtype == torch.bfloat16,
+            )
+        if (
+            df12_down is None
+            and self.gate.weight.dtype == torch.float32
+            and self.routed_expert_down_proj.weight.dtype == torch.bfloat16
+        ):
+            return fused_routed_prologue(
+                x,
+                self.routed_expert_down_proj.weight,
+                self.gate.weight,
+            )
+        return None
+
+    def _sm86_epilogue(self, x: torch.Tensor):
+        df12_up = getattr(self.routed_expert_up_proj, "_df12_weight", None)
+        if df12_up is not None and df12_up.exp_base >= 0:
+            return fused_rmsnorm_up_proj_df12(
+                x,
+                self.routed_expert_norm.weight,
+                df12_up,
+                self.routed_expert_norm.variance_epsilon,
+            )
+        if (
+            df12_up is None
+            and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
+        ):
+            return fused_rmsnorm_up_proj(
+                x,
+                self.routed_expert_norm.weight,
+                self.routed_expert_up_proj.weight,
+                self.routed_expert_norm.variance_epsilon,
+            )
+        return None
+
+    def maybe_early_cpu_doorbell(
+        self,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Pre-run gate/down-proj so CPU expert-cache misses overlap shared experts."""
+        if not self._early_cpu_doorbell_enabled:
+            return None
+        fe = self._get_humming_fe()
+        cache = getattr(fe, "_expert_cache", None) if fe is not None else None
+        num_tokens = router_input.shape[0]
+        if (
+            cache is None
+            or not cache.can_hybrid_decode(num_tokens, self.latent_size)
+            or fe._uses_post_gemm2_hook(num_tokens)
+        ):
+            return None
+        if getattr(self.experts.routed_experts.quant_method, "is_monolithic", False):
+            return None
+        if down_proj_input is router_input and self._can_sm86_prologue(router_input):
+            fused = self._sm86_prologue(router_input)
+            if fused is not None:
+                routed_input, router_logits = fused
+            else:
+                router_logits = _router_logits(self.gate, router_input)
+                routed_input = _latent_down(
+                    self.routed_expert_down_proj, router_input
+                )
+        else:
+            router_logits = _router_logits(self.gate, router_input)
+            routed_input = _latent_down(
+                self.routed_expert_down_proj, down_proj_input
+            )
+        if getattr(self, "_loop_pass2_active", False):
+            from vllm.models.mistral.mistral5.nvidia.loop_core import (
+                apply_loop_pass2_moe_spec,
+            )
+
+            router_logits = apply_loop_pass2_moe_spec(router_logits, self)
+        topk_weights, topk_ids = self.experts.router.select_experts(
+            hidden_states=routed_input,
+            router_logits=router_logits,
+            topk_indices_dtype=self.experts._quant_method.topk_indices_dtype,
+        )
+        valid_shape_m = fe.estimate_local_valid_shape_m(topk_ids)
+        moe_block_size, w2_block_size = fe._moe_block_sizes(valid_shape_m)
+        hit_topk_ids = cache.prepare_layer_hybrid(
+            fe._cache_layer_idx,
+            routed_input,
+            topk_ids,
+            topk_weights,
+            moe_block_size=moe_block_size,
+            w2_block_size=w2_block_size,
+        )
+        fe._pre_dispatched_hit_topk_ids = hit_topk_ids
+        return routed_input, router_logits
+
+    def routed_prologue(
+        self,
+        shortcut: torch.Tensor,
+        quantized: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute `(routed_input, router_logits)` from the normed shortcut."""
+        if quantized is None and self._can_sm86_prologue(shortcut):
+            fused = self._sm86_prologue(shortcut)
+            if fused is not None:
+                routed_input, router_logits = fused
+                if getattr(self, "_loop_pass2_active", False):
+                    from vllm.models.mistral.mistral5.nvidia.loop_core import (
+                        apply_loop_pass2_moe_spec,
+                    )
+
+                    router_logits = apply_loop_pass2_moe_spec(router_logits, self)
+                return routed_input, router_logits
+        router_logits = _router_logits(self.gate, shortcut)
+        down_in: torch.Tensor | QuantizedActivation
+        if quantized is not None:
+            data, scale = quantized
+            down_in = QuantizedActivation(
+                data=data,
+                scale=scale,
+                orig_dtype=shortcut.dtype,
+                orig_shape=shortcut.shape,
+                quant_key=kMxfp8Dynamic,
+            )
+        else:
+            down_in = shortcut
+        routed_input = _latent_down(self.routed_expert_down_proj, down_in)
+        if getattr(self, "_loop_pass2_active", False):
+            from vllm.models.mistral.mistral5.nvidia.loop_core import (
+                apply_loop_pass2_moe_spec,
+            )
+
+            router_logits = apply_loop_pass2_moe_spec(router_logits, self)
+        return routed_input, router_logits
+
+    def sp_routed_prologue(
+        self,
+        local_shortcut: torch.Tensor,
+        gather: Callable[[torch.Tensor], torch.Tensor],
+        local_moe: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute `(routed_input, router_logits)` on an SP-residual step."""
+        if local_moe:
+            router_logits = local_router_logits(self.gate, local_shortcut)
+            routed_input = _latent_down(self.routed_expert_down_proj, local_shortcut)
+            return gather(routed_input), router_logits
+        shortcut = gather(local_shortcut)
+        router_logits = _router_logits(self.gate, shortcut)
+        routed_input = _latent_down(self.routed_expert_down_proj, shortcut)
+        return routed_input, router_logits
+
+    def routed_epilogue(
+        self, routed_output: torch.Tensor, reduced: bool
+    ) -> torch.Tensor:
+        """All-reduce if needed, apply latent norm, and project back to hidden_size."""
+        if not reduced:
+            routed_output = tensor_model_parallel_all_reduce(routed_output)
+        if self._can_sm86_epilogue(routed_output):
+            fused_up = self._sm86_epilogue(routed_output)
+            if fused_up is None:
+                fused_up = _latent_up(
+                    self.routed_expert_up_proj,
+                    self.routed_expert_norm(routed_output),
+                )
+            routed_output = fused_up
+        else:
+            routed_output = self.routed_expert_norm(routed_output)
+            routed_output = _latent_up(self.routed_expert_up_proj, routed_output)
+        return routed_output
+
+    def _run_shared_experts(
+        self, ffn_input: torch.Tensor | QuantizedActivation
+    ) -> torch.Tensor:
+        q = isinstance(ffn_input, QuantizedActivation)
+        n = ffn_input.data.shape[0] if q else ffn_input.shape[0]
+        if n <= 4096:
+            return self.shared_experts(ffn_input)
+        out = []
+        for i in range(0, n, 4096):
+            j = min(n, i + 4096)
+            if q:
+                sub = QuantizedActivation(
+                    data=ffn_input.data[i:j],
+                    scale=ffn_input.scale[i:j],
+                    orig_dtype=ffn_input.orig_dtype,
+                    orig_shape=(j - i, *ffn_input.orig_shape[1:]),
+                    quant_key=ffn_input.quant_key,
+                )
+            else:
+                sub = ffn_input[i:j]
+            out.append(self.shared_experts(sub))
+        return torch.cat(out, dim=0)
+
+    def _apply_routed_epilogue(
+        self,
+        routed_output: torch.Tensor,
+        scatter: Callable[[torch.Tensor], torch.Tensor] | None,
+    ) -> torch.Tensor:
+        if scatter is not None:
+            routed_output = scatter(routed_output)
+            if self._can_sm86_epilogue(routed_output):
+                fused_up = self._sm86_epilogue(routed_output)
+                if fused_up is not None:
+                    return fused_up
+            routed_output = self.routed_expert_norm(routed_output)
+            return _latent_up(self.routed_expert_up_proj, routed_output)
+        if self.fuse_routed_ar_norm:
+            routed_output = torch.ops.vllm.mistral5_allreduce_rms_norm(
+                routed_output,
+                torch.zeros_like(routed_output),
+                self.routed_expert_norm.weight,
+                self.routed_expert_norm.variance_epsilon,
+            )
+            return _latent_up(self.routed_expert_up_proj, routed_output)
+        if self._can_sm86_epilogue(routed_output):
+            fused_up = self._sm86_epilogue(routed_output)
+            if fused_up is not None:
+                return fused_up
+        routed_output = self.routed_expert_norm(routed_output)
+        return _latent_up(self.routed_expert_up_proj, routed_output)
 
     def forward(
         self,
@@ -349,28 +750,44 @@ class MistralLatentMoE(nn.Module):
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
         *,
+        early_routed: tuple[torch.Tensor, torch.Tensor] | None = None,
         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if early_routed is not None:
+            shared_output = self._run_shared_experts(ffn_input)
+            routed_input, router_logits = early_routed
+            routed_output = self.experts(routed_input, router_logits)
+            routed_output = self._apply_routed_epilogue(routed_output, scatter)
+            return routed_output, shared_output
         if gather_routed is not None:
             router_logits = local_router_logits(self.gate, router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+            routed_input = _latent_down(self.routed_expert_down_proj, down_proj_input)
             routed_input = gather_routed(routed_input)
         else:
-            router_logits, _ = self.gate(router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
-        routed_output = self.experts(routed_input, router_logits)
-        if scatter is not None:
-            routed_output = self.routed_expert_norm(scatter(routed_output))
-        elif self.fuse_routed_ar_norm:
-            routed_output = torch.ops.vllm.mistral5_allreduce_rms_norm(
-                routed_output,
-                torch.zeros_like(routed_output),
-                self.routed_expert_norm.weight,
-                self.routed_expert_norm.variance_epsilon,
+            if down_proj_input is router_input and self._can_sm86_prologue(
+                router_input
+            ):
+                fused = self._sm86_prologue(router_input)
+                if fused is not None:
+                    routed_input, router_logits = fused
+                else:
+                    router_logits = _router_logits(self.gate, router_input)
+                    routed_input = _latent_down(
+                        self.routed_expert_down_proj, router_input
+                    )
+            else:
+                router_logits = _router_logits(self.gate, router_input)
+                routed_input = _latent_down(
+                    self.routed_expert_down_proj, down_proj_input
+                )
+        if getattr(self, "_loop_pass2_active", False):
+            from vllm.models.mistral.mistral5.nvidia.loop_core import (
+                apply_loop_pass2_moe_spec,
             )
-        else:
-            routed_output = self.routed_expert_norm(routed_output)
-        routed_output, _ = self.routed_expert_up_proj(routed_output)
-        shared_output = self.shared_experts(ffn_input)
+
+            router_logits = apply_loop_pass2_moe_spec(router_logits, self)
+        routed_output = self.experts(routed_input, router_logits)
+        routed_output = self._apply_routed_epilogue(routed_output, scatter)
+        shared_output = self._run_shared_experts(ffn_input)
         return routed_output, shared_output

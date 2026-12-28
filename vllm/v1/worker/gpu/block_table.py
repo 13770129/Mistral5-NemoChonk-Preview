@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 import torch
 
@@ -49,6 +49,7 @@ class BlockTables:
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
     ):
+        self._on_block_ids: Callable[[tuple[Sequence[int], ...]], None] | None = None
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
         self.max_num_batched_tokens = max_num_batched_tokens
@@ -60,6 +61,9 @@ class BlockTables:
 
         self.num_kv_cache_groups = len(self.block_sizes)
         assert len(max_num_blocks_per_group) == self.num_kv_cache_groups
+        # Bumped whenever a row of the group's table is written, so consumers
+        # can tell whether a batch's rows still hold what they last read.
+        self.md_group_versions = [0] * self.num_kv_cache_groups
         if slot_mapping_enabled is None:
             slot_mapping_enabled = [True] * self.num_kv_cache_groups
         assert len(slot_mapping_enabled) == self.num_kv_cache_groups
@@ -142,6 +146,8 @@ class BlockTables:
         new_block_ids: tuple[Sequence[int], ...],
         overwrite: bool,
     ) -> None:
+        if self._on_block_ids is not None:
+            self._on_block_ids(new_block_ids)
         for i in range(self.num_kv_cache_groups):
             start = self.num_blocks.np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]
@@ -157,6 +163,8 @@ class BlockTables:
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
             self._num_blocks_dirty = True
+            if overwrite or block_ids:
+                self.md_group_versions[i] += 1
 
     def apply_staged_writes(self) -> None:
         if self.num_kv_cache_groups == 0:

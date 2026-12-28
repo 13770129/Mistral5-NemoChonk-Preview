@@ -4,6 +4,7 @@
 
 import json
 import math
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -93,6 +94,14 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+def _layer_major_prefill_enabled() -> bool:
+    return os.getenv("VLLM_HUMMING_LAYER_MAJOR_PREFILL", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def _is_humming_quant_method() -> bool:
@@ -261,6 +270,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             layer.w2_weight_scale,
         )
 
+    supports_chunked_large_m = False
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -277,6 +288,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.num_experts = moe_config.num_local_experts
         self.global_num_experts = moe_config.num_experts
         self.quant_config = humming_quant_config
+        self._expert_cache: Any = None
+        self._cache_layer_idx: int = -1
+        self._pre_dispatched_hit_topk_ids: torch.Tensor | None = None
         self.init_humming_moe()
 
         if self.is_batched():
@@ -447,7 +461,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             self.humming_configs[sublayer_name],
             inputs=inputs,
             weight=weight,
-            weight_scale=getattr(self.quant_config, f"w{index}_scale"),
+            weight_scale=(
+                self._expert_cache.pool_s13
+                if sublayer_name == "w13"
+                else self._expert_cache.pool_s2
+            )
+            if self._expert_cache is not None
+            else getattr(self.quant_config, f"w{index}_scale"),
             zero_point=getattr(self.quant_config, f"w{index}_zp"),
             bias=getattr(self.quant_config, f"w{index}_bias"),
             weight_scale_2=getattr(self.quant_config, f"g{index}_alphas"),
@@ -649,7 +669,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
         assert meta1.num_experts == meta2.num_experts
 
-        num_experts = meta1.num_experts
+        num_experts = (
+            self.num_experts
+            if self._expert_cache is not None
+            else meta1.num_experts
+        )
         top_k = topk_ids.size(1)
         assert w1.size(0) == num_experts
         assert w2.size(0) == num_experts
@@ -664,7 +688,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
         intermediate_dim = meta2.shape_k - meta2.pad_shape_k
         hidden_dim = meta1.shape_k - meta1.pad_shape_k
-        return meta1.num_experts, num_tokens, intermediate_dim, hidden_dim, top_k
+        return num_experts, num_tokens, intermediate_dim, hidden_dim, top_k
 
     def get_buffer_metas(self, M: int, topk: int, activation: MoEActivation):
         num_experts = self.num_experts
@@ -767,6 +791,22 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        if (
+            not self.is_batched()
+            and M > 4096
+            and global_num_experts == local_num_experts
+            and getattr(self, "_lora_context", None) is None
+            and not self._uses_post_gemm2_hook(M)
+            and (
+                self._expert_cache is not None
+                or (
+                    self.supports_chunked_large_m
+                    and _layer_major_prefill_enabled()
+                )
+            )
+        ):
+            ws1, ws2, _ = self._workspace_shapes(4096, topk, activation)
+            return (ws1, ws2, (M, self._hidden_dim))
         return self._workspace_shapes(M, topk, activation)
 
     def prepare_buffers(
@@ -840,6 +880,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
 
 class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
+    supports_chunked_large_m = True
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -858,26 +900,34 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
 
         return HummingGemmType.INDEXED
 
-    def prepare_humming_moe_kwargs(
-        self,
-        topk_ids: torch.Tensor,
-        expert_map: torch.Tensor | None,
-        expert_tokens_meta: mk.ExpertTokensMetadata | None,
-    ) -> tuple[dict[str, Any], dict[str, Any], torch.Tensor | None]:
-        valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
-
+    def _moe_block_sizes(self, valid_shape_m: int) -> tuple[int, int]:
         moe_block_size = None
         for min_shape_m, max_shape_m, config in self.w13_tuning_config:
             if valid_shape_m > min_shape_m and valid_shape_m <= max_shape_m:
                 moe_block_size = config["block_shape"][0]
                 break
-
         if moe_block_size is None:
             logger.warning_once(
                 "No tuning config found for shape %s, using default block_size=64",
                 valid_shape_m,
             )
             moe_block_size = 64
+        w2_block_size = 64
+        for lower, upper, config in self.w2_tuning_config:
+            if lower < valid_shape_m <= upper:
+                w2_block_size = config["block_shape"][0]
+                break
+        return moe_block_size, w2_block_size
+
+    def prepare_humming_moe_kwargs(
+        self,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        fused_alignment: tuple | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], torch.Tensor | None]:
+        valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
+        moe_block_size, w2_block_size = self._moe_block_sizes(valid_shape_m)
 
         use_scatter = False
         if expert_map is not None:
@@ -896,7 +946,10 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             if expert_tokens_meta is not None
             else None
         )
-        if (
+        if fused_alignment is not None:
+            sorted_ids, expert_ids, num_tokens_padded = fused_alignment[:3]
+            scatter_idx = None
+        elif (
             current_platform.is_cuda()
             and rank_expert_offset is not None
             and psum is not None
@@ -938,24 +991,23 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
         moe_kwargs1.update(moe_common_kwargs)
         moe_kwargs2.update(moe_common_kwargs)
 
-        w2_block_size = 64
-        for lower, upper, config in self.w2_tuning_config:
-            if lower < valid_shape_m <= upper:
-                w2_block_size = config["block_shape"][0]
-                break
         if w2_block_size != moe_block_size:
-            sorted_ids2, expert_ids2, num_tokens_padded2 = moe_align_block_size(
-                topk_ids=topk_ids,
-                block_size=w2_block_size,
-                num_experts=self.global_num_experts,
-                expert_map=expert_map,
-                ignore_invalid_experts=True,
-            )
+            if fused_alignment is None:
+                sorted_ids2, expert_ids2, num_tokens_padded2 = moe_align_block_size(
+                    topk_ids=topk_ids,
+                    block_size=w2_block_size,
+                    num_experts=self.global_num_experts,
+                    expert_map=expert_map,
+                    ignore_invalid_experts=True,
+                )
+            else:
+                sorted_ids2, expert_ids2, num_tokens_padded2 = fused_alignment[3:6]
             moe_kwargs2.update(
                 sorted_ids=sorted_ids2,
                 expert_ids=expert_ids2,
                 num_tokens_padded=num_tokens_padded2,
             )
+        self._w2_block_size = w2_block_size
 
         return moe_kwargs1, moe_kwargs2, scatter_idx
 
@@ -991,6 +1043,159 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
 
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
         num_tokens, top_k = topk_ids.shape
+        M = num_tokens
+
+        use_hybrid_cpu = (
+            lora_context is None
+            and self._expert_cache is not None
+            and expert_map is None
+            and not self._uses_post_gemm2_hook(M)
+            and self._expert_cache.can_hybrid_decode(
+                M, hidden_states.size(-1)
+            )
+        )
+        use_vault_prefill = (
+            not use_hybrid_cpu
+            and lora_context is None
+            and self._expert_cache is not None
+            and expert_map is None
+            and not self._uses_post_gemm2_hook(M)
+            and self._expert_cache.can_vault_prefill(M)
+        )
+        fused_alignment = None
+        if use_hybrid_cpu:
+            if self._pre_dispatched_hit_topk_ids is not None:
+                topk_ids = self._pre_dispatched_hit_topk_ids
+                self._pre_dispatched_hit_topk_ids = None
+            else:
+                valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
+                moe_block_size, w2_block_size = self._moe_block_sizes(
+                    valid_shape_m
+                )
+                topk_ids = self._expert_cache.prepare_layer_hybrid(
+                    self._cache_layer_idx,
+                    hidden_states,
+                    topk_ids,
+                    topk_weights,
+                    moe_block_size=moe_block_size,
+                    w2_block_size=w2_block_size,
+                )
+            fused_alignment = self._expert_cache.take_fused_alignment()
+        elif use_vault_prefill:
+            topk_ids = self._expert_cache.prepare_layer_prefill_with_vault(
+                self._cache_layer_idx, hidden_states, topk_ids, topk_weights
+            )
+        else:
+            self._pre_dispatched_hit_topk_ids = None
+            if self._expert_cache is not None:
+                self._expert_cache.prepare_layer(self._cache_layer_idx, topk_ids)
+
+        if (
+            not use_hybrid_cpu
+            and lora_context is None
+            and (
+                self._expert_cache is not None
+                or _layer_major_prefill_enabled()
+            )
+            and expert_map is None
+            and not self._uses_post_gemm2_hook(M)
+            and M > 4096
+        ):
+            # Chunked prefill: reuse the 4096-token workspaces per block.
+            if self._expert_cache is not None:
+                self._expert_cache.maybe_prefetch_next_layer(
+                    self._cache_layer_idx, M
+                )
+            if use_vault_prefill:
+                output.zero_()
+            for s in range(0, M, 4096):
+                e = min(M, s + 4096)
+                sub_bufs = self.prepare_buffers(
+                    workspace13,
+                    workspace2,
+                    e - s,
+                    top_k,
+                    activation,
+                )
+                moe_kwargs1, moe_kwargs2, scatter_idx = (
+                    self.prepare_humming_moe_kwargs(
+                        topk_ids=topk_ids[s:e],
+                        expert_map=None,
+                        expert_tokens_meta=None,
+                    )
+                )
+                if self._expert_cache is not None:
+                    e1 = moe_kwargs1["expert_ids"]
+                    e2 = moe_kwargs2["expert_ids"]
+                    re1 = self._expert_cache.remap_expert_ids(
+                        self._cache_layer_idx, e1
+                    )
+                    moe_kwargs1["expert_ids"] = re1
+                    moe_kwargs2["expert_ids"] = (
+                        re1
+                        if e2 is e1
+                        else self._expert_cache.remap_expert_ids(
+                            self._cache_layer_idx, e2
+                        )
+                    )
+                    sub_w1 = self._expert_cache.pool_w13
+                    sub_w2 = self._expert_cache.pool_w2
+                else:
+                    sub_w1, sub_w2 = w1, w2
+                inputs, input_scale, input_scale_2 = self.process_input(
+                    "w13",
+                    inputs=hidden_states[s:e],
+                    input_scale=(
+                        a1q_scale[s:e]
+                        if a1q_scale is not None
+                        else None
+                    ),
+                    quanted_input=sub_bufs.get(
+                        "quanted_gate_up_input", None
+                    ),
+                )
+                self.humming_forward(
+                    "w13",
+                    inputs=inputs,
+                    weight=sub_w1,
+                    input_scale=input_scale,
+                    input_scale_2=input_scale_2,
+                    outputs=sub_bufs["gate_up_output"],
+                    **moe_kwargs1,
+                )
+                inputs, input_scale, input_scale_2 = self.process_input(
+                    "w2",
+                    inputs=sub_bufs["gate_up_output"],
+                    quanted_input=sub_bufs["quanted_down_input"],
+                    activation=activation,
+                    scatter_idx=scatter_idx,
+                )
+                self.humming_forward(
+                    "w2",
+                    inputs=inputs,
+                    weight=sub_w2,
+                    input_scale=input_scale,
+                    input_scale_2=input_scale_2,
+                    outputs=sub_bufs["down_output"].view(
+                        -1, hidden_states.size(-1)
+                    ),
+                    **moe_kwargs2,
+                )
+                moe_fused_mul_sum(
+                    inputs=sub_bufs["down_output"].view(
+                        e - s, top_k, -1
+                    ),
+                    topk_weights=topk_weights[s:e],
+                    topk_ids=topk_ids[s:e],
+                    expert_map=None,
+                    outputs=output[s:e],
+                )
+            if use_vault_prefill:
+                self._expert_cache.finish_layer_prefill_with_vault(
+                    output, M
+                )
+            return
+
         buffers = self.prepare_buffers(
             workspace13,
             workspace2,
@@ -1003,7 +1208,31 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             topk_ids=topk_ids,
             expert_map=expert_map,
             expert_tokens_meta=expert_tokens_meta,
+            fused_alignment=fused_alignment,
         )
+
+        if self._expert_cache is not None:
+            if fused_alignment is None:
+                e1 = moe_kwargs1["expert_ids"]
+                e2 = moe_kwargs2["expert_ids"]
+                re1 = self._expert_cache.remap_expert_ids(
+                    self._cache_layer_idx, e1
+                )
+                moe_kwargs1["expert_ids"] = re1
+                moe_kwargs2["expert_ids"] = (
+                    re1
+                    if e2 is e1
+                    else self._expert_cache.remap_expert_ids(
+                        self._cache_layer_idx, e2
+                    )
+                )
+            w1 = self._expert_cache.pool_w13
+            w2 = self._expert_cache.pool_w2
+
+        if not use_hybrid_cpu and self._expert_cache is not None:
+            self._expert_cache.maybe_prefetch_next_layer(
+                self._cache_layer_idx, M
+            )
 
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",
@@ -1052,15 +1281,47 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
         )
 
         down_output = buffers["down_output"].view(num_tokens, top_k, -1)
-        self.humming_forward(
-            "w2",
-            inputs=inputs,
-            weight=w2,
-            input_scale=input_scale,
-            input_scale_2=input_scale_2,
-            outputs=down_output.view(-1, hidden_states.size(-1)),
-            **moe_kwargs2,
-        )
+        w2_out = down_output.view(-1, hidden_states.size(-1))
+        sparse_w2_done = False
+        w2_hcfg = self.humming_configs.get("w2")
+        if (
+            use_hybrid_cpu
+            and lora_context is None
+            and input_scale is None
+            and input_scale_2 is None
+            and self._expert_cache is not None
+        ):
+            from vllm.models.mistral.mistral5.nvidia.sm86_sparse_w2 import (
+                is_mxfp4_w2_config,
+                sparse_w2_forward,
+            )
+
+            w2_block_size = getattr(self, "_w2_block_size", 0)
+            sparse_w2_done = (
+                is_mxfp4_w2_config(w2_hcfg, self.quant_config)
+                and w2_block_size > 0
+                and sparse_w2_forward(
+                    inputs,
+                    moe_kwargs2["sorted_ids"],
+                    moe_kwargs2["expert_ids"],
+                    moe_kwargs2["num_tokens_padded"],
+                    w2,
+                    self._expert_cache.pool_s2,
+                    w2_out,
+                    M * top_k,
+                    w2_block_size,
+                )
+            )
+        if not sparse_w2_done:
+            self.humming_forward(
+                "w2",
+                inputs=inputs,
+                weight=w2,
+                input_scale=input_scale,
+                input_scale_2=input_scale_2,
+                outputs=w2_out,
+                **moe_kwargs2,
+            )
 
         if lora_context is not None:
             sorted_ids, expert_ids, num_tokens_padded, token_lora_mapping = lora_meta
@@ -1085,7 +1346,7 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
         if expert_tokens_meta and expert_tokens_meta.psum_recv_per_rank is not None:
             valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
 
-        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+        if self._uses_post_gemm2_hook(M):
             if valid_tokens is not None:
                 raise NotImplementedError(
                     "post_gemm2_hook does not support deferred-globalization dispatch."
@@ -1098,6 +1359,9 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             )
             return
 
+        if use_vault_prefill:
+            output.zero_()
+
         moe_fused_mul_sum(
             inputs=down_output,
             topk_weights=topk_weights,
@@ -1106,6 +1370,14 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             outputs=output,
             num_valid_tokens=valid_tokens,
         )
+
+        if use_vault_prefill:
+            self._expert_cache.finish_layer_prefill_with_vault(output, M)
+
+        if use_hybrid_cpu:
+            self._expert_cache.finish_layer_hybrid(
+                self._cache_layer_idx, output, M
+            )
 
 
 class HummingGroupedExperts(HummingExpertsBase):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
+import os
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
@@ -49,6 +50,32 @@ _CONSTRAINED_FROM_START = ConstraintBounds(0, 0)
 _NO_SPEC_TOKENS = ConstraintBounds(1, 1)
 
 
+def _single_allowed_token(row_u32: "npt.NDArray[np.uint32]", vocab_size: int) -> int:
+    """Return the sole allowed token id if exactly one bit in [0, vocab_size)
+    is set in `row_u32`, otherwise -1."""
+    if vocab_size <= 0:
+        return -1
+    full_words = vocab_size >> 5
+    tail_bits = vocab_size & 31
+    nz = np.flatnonzero(row_u32[:full_words])
+    tail_word = (
+        int(row_u32[full_words]) & ((1 << tail_bits) - 1)
+        if tail_bits and full_words < row_u32.shape[0]
+        else 0
+    )
+    if tail_word:
+        if nz.size != 0 or (tail_word & (tail_word - 1)) != 0:
+            return -1
+        return (full_words << 5) + (tail_word.bit_length() - 1)
+    if nz.size != 1:
+        return -1
+    word_idx = int(nz[0])
+    word = int(row_u32[word_idx])
+    if word == 0 or (word & (word - 1)) != 0:
+        return -1
+    return (word_idx << 5) + (word.bit_length() - 1)
+
+
 class StructuredOutputManager:
     """Engine-level manager for structured output requests."""
 
@@ -72,7 +99,14 @@ class StructuredOutputManager:
         )
 
         self._grammar_bitmask: torch.Tensor | None = None
+        self._forced_probe_bitmask: torch.Tensor | None = None
         self._full_mask = torch.tensor(-1, dtype=torch.int32)
+        self._grammar_forced_drafts_enabled = (
+            os.environ.get("VLLM_GRAMMAR_FORCED_DRAFTS", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no")
+        )
 
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
         self.fill_bitmask_parallel_threshold = 128
@@ -108,6 +142,14 @@ class StructuredOutputManager:
                 self.reasoner_cls = ReasoningParserManager.get_reasoning_parser(
                     reasoning_parser
                 )
+
+            if (
+                self.reasoner_cls is not None
+                and getattr(self.tokenizer, "is_tekken", False)
+                and getattr(self.tokenizer, "supports_grammar", False)
+            ):
+                # Prime guidance LLTokenizer; cold first-request build ~1.2s.
+                self.tokenizer.llg_tokenizer  # noqa: B018
 
         self.enable_in_reasoning = (
             self.vllm_config.structured_outputs_config.enable_in_reasoning
@@ -356,25 +398,60 @@ class StructuredOutputManager:
         structured_output_request_ids: list[str],
         scheduled_spec_decode_tokens: dict[str, list[int]],
     ) -> "npt.NDArray[np.int32] | None":
-        # Prepare the structured output bitmask for this batch.
+        bitmask, _ = self.grammar_bitmask_with_forced(
+            requests,
+            structured_output_request_ids,
+            scheduled_spec_decode_tokens,
+            collect_forced=False,
+        )
+        return bitmask
+
+    def grammar_bitmask_with_forced(
+        self,
+        requests: dict[str, "Request"],
+        structured_output_request_ids: list[str],
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+        *,
+        collect_forced: bool = True,
+    ) -> tuple["npt.NDArray[np.int32] | None", "npt.NDArray[np.int32] | None"]:
+        # Prepare the structured output bitmask for this batch, and optionally
+        # extract deterministic-span forced next draft tokens for every
+        # possible verification outcome i in [0, mask_stride).
         if not structured_output_request_ids:
-            return None
+            return None, None
 
         # Covers both speculative decoding and diffusion LLMs (canvas_length).
         # Must match the worker's mask stride (decode_query_len).
         max_num_spec_tokens = self.vllm_config.num_spec_tokens_for_verification
         is_diffusion = self.vllm_config.model_config.is_diffusion
         mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
+        vocab_size = self.vllm_config.model_config.get_vocab_size()
 
         if self._grammar_bitmask is None:
             max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
-            vocab_size = self.vllm_config.model_config.get_vocab_size()
 
             # Allocate a bitmask for each token needing to be checked:
             # one for each speculative position, and one more for the
             # bonus token / non-speculative token.
             self._grammar_bitmask = allocate_token_bitmask(
                 max_batch_size * (1 + max_num_spec_tokens), vocab_size
+            )
+
+        probe_forced = (
+            collect_forced
+            and self._grammar_forced_drafts_enabled
+            and max_num_spec_tokens > 0
+            and not is_diffusion
+        )
+        next_forced: npt.NDArray[np.int32] | None = None
+        any_forced = False
+        if probe_forced:
+            if self._forced_probe_bitmask is None:
+                self._forced_probe_bitmask = allocate_token_bitmask(1, vocab_size)
+            next_forced = np.full(
+                (len(structured_output_request_ids), mask_stride, max_num_spec_tokens),
+                -1,
+                dtype=np.int32,
             )
 
         # Generate a batched bitmask for all structured output requests.
@@ -450,28 +527,81 @@ class StructuredOutputManager:
 
                 state_advancements = 0
                 padding_or_grammar_invalid = False
-                for i, token in enumerate(tokens_to_mask):
-                    if padding_or_grammar_invalid:
-                        self._fill_bitmasks(((grammar, base_index + i, False, ()),))
-                        continue
+                try:
+                    for i, token in enumerate(tokens_to_mask):
+                        if padding_or_grammar_invalid:
+                            self._fill_bitmasks(
+                                ((grammar, base_index + i, False, ()),)
+                            )
+                            continue
 
-                    apply_bitmask = i >= constraint_start
-                    row_masked = masked_ids if i < constraint_start else ()
-                    self._fill_bitmasks(
-                        ((grammar, base_index + i, apply_bitmask, row_masked),)
-                    )
-                    if token == -1:
-                        padding_or_grammar_invalid = True
-                    elif i >= grammar_start:
-                        if not grammar.is_terminated() and grammar.accept_tokens(
-                            req_id, [token]
+                        apply_bitmask = i >= constraint_start
+                        row_masked = masked_ids if i < constraint_start else ()
+                        self._fill_bitmasks(
+                            ((grammar, base_index + i, apply_bitmask, row_masked),)
+                        )
+                        if (
+                            probe_forced
+                            and next_forced is not None
+                            and apply_bitmask
+                            and i < mask_stride
+                            and not grammar.is_terminated()
                         ):
-                            state_advancements += 1
-                        else:
+                            assert self._forced_probe_bitmask is not None
+                            row_u32 = (
+                                self._grammar_bitmask[base_index + i]
+                                .numpy()
+                                .view(np.uint32)
+                            )
+                            forced_bonus = _single_allowed_token(
+                                row_u32, vocab_size
+                            )
+                            if forced_bonus >= 0:
+                                extra_adv = 0
+                                try:
+                                    if grammar.accept_tokens(
+                                        req_id, [forced_bonus]
+                                    ):
+                                        extra_adv = 1
+                                        for k in range(max_num_spec_tokens):
+                                            if grammar.is_terminated():
+                                                break
+                                            grammar.fill_bitmask(
+                                                self._forced_probe_bitmask, 0
+                                            )
+                                            probe_u32 = (
+                                                self._forced_probe_bitmask[0]
+                                                .numpy()
+                                                .view(np.uint32)
+                                            )
+                                            ftok = _single_allowed_token(
+                                                probe_u32, vocab_size
+                                            )
+                                            if ftok < 0:
+                                                break
+                                            next_forced[grammar_idx, i, k] = ftok
+                                            any_forced = True
+                                            if k + 1 < max_num_spec_tokens:
+                                                if not grammar.accept_tokens(
+                                                    req_id, [ftok]
+                                                ):
+                                                    break
+                                                extra_adv += 1
+                                finally:
+                                    if extra_adv > 0:
+                                        grammar.rollback(extra_adv)
+                        if token == -1:
                             padding_or_grammar_invalid = True
-
-                if state_advancements > 0:
-                    grammar.rollback(state_advancements)
+                        elif i >= grammar_start:
+                            if not grammar.is_terminated() and grammar.accept_tokens(
+                                req_id, [token]
+                            ):
+                                state_advancements += 1
+                            else:
+                                padding_or_grammar_invalid = True
+                finally:
+                    if state_advancements > 0:
+                        grammar.rollback(state_advancements)
 
         bitmask_tensor = self._grammar_bitmask
         num_masks = len(structured_output_request_ids) * mask_stride
@@ -481,7 +611,7 @@ class StructuredOutputManager:
         # After finishing with the structured-output grammar operations, we
         # convert to np.ndarray because that is much more efficient for
         # serialization and deserialization when sending this to GPU workers.
-        return bitmask_tensor.numpy()
+        return bitmask_tensor.numpy(), (next_forced if any_forced else None)
 
     def accept_tokens(self, request: "Request", new_token_ids: list[int]) -> bool:
         """Advance grammar with accepted tokens. Returns False on rejection."""

@@ -28,6 +28,9 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
+    _fp32_to_e4m3fn_u8,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
@@ -69,13 +72,21 @@ def _max_prefill_buffer_size(
     max_model_len = vllm_config.model_config.max_model_len
     factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
     assert factor is not None, "sparse_mla_prefill_workspace_factor must be set"
+    # A single over-budget request is passed through whole, so the workspace
+    # has to hold the longest one no matter how tight the ratio gets.
+    if current_platform.is_cuda() and not current_platform.has_device_capability(
+        (8, 9)
+    ):
+        # SM80 runs the BF16 indexer fallback, which gathers keys into
+        # transient per-chunk buffers and never touches the FP8 gather
+        # workspace that `SparseAttnIndexer` reserves at profile time from
+        # this bound; keep just the whole-longest-request floor there.
+        return max_model_len
     hf_text_config = vllm_config.model_config.hf_text_config
     if getattr(hf_text_config, "kv_lora_rank", None) is None:
         return max_model_len * (576 * 2 // 132) * factor
     latent_bytes = (hf_text_config.kv_lora_rank + hf_text_config.qk_rope_head_dim) * 2
     entry_bytes = cache_head_dim * cache_dtype.itemsize
-    # A single over-budget request is passed through whole, so the workspace has
-    # to hold the longest one no matter how tight the ratio gets.
     return max_model_len * max(1, (latent_bytes // entry_bytes) * factor)
 
 
@@ -272,13 +283,18 @@ def _fp8_quant_and_cache_write(
     MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    USE_U8_FP8: tl.constexpr = False,
 ) -> None:
     vals = vals.to(tl.float32)
     scale, quant_scale = _ue8m0_scale_from_amax(
         tl.max(tl.abs(vals)), amax_floor, FP8_MAX
     )
-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-    k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX).to(fp8_dtype)
+    clamped = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX)
+    if USE_U8_FP8:
+        k_fp8 = _fp32_to_e4m3fn_u8(clamped)
+    else:
+        fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+        k_fp8 = clamped.to(fp8_dtype)
 
     slot_idx = slot_idx.to(tl.int64)
     block_idx = slot_idx // cache_block_size
@@ -315,6 +331,7 @@ def _fused_indexer_k_norm_cache_kernel(
     INDEXER_CACHE_MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    USE_U8_FP8: tl.constexpr = False,
 ) -> None:
     tok_idx = tl.program_id(0).to(tl.int64)
     slot_idx = tl.load(
@@ -358,6 +375,7 @@ def _fused_indexer_k_norm_cache_kernel(
         INDEXER_CACHE_MX_SCALE,
         FP8_MAX,
         USE_FNUZ,
+        USE_U8_FP8,
     )
 
 
@@ -390,11 +408,19 @@ def _mistral5_indexer_k_norm_cache_write(
     assert indexer_k_cache.shape[2] == head_dim + 4
 
     use_mx_scale = mqa_logits_use_mx_scales()
-    cache_fp8_ptr = (
-        indexer_k_cache.view(current_platform.fp8_dtype())
-        if indexer_k_cache.dtype == torch.uint8
-        else indexer_k_cache
+    use_u8_fp8 = current_platform.is_cuda() and not current_platform.has_device_capability(
+        (8, 9)
     )
+    if use_u8_fp8:
+        cache_fp8_ptr = indexer_k_cache.view(torch.uint8)
+        fp8_max = 448.0
+    else:
+        cache_fp8_ptr = (
+            indexer_k_cache.view(current_platform.fp8_dtype())
+            if indexer_k_cache.dtype == torch.uint8
+            else indexer_k_cache
+        )
+        fp8_max = float(get_fp8_min_max()[1])
     cache_scale_view = indexer_k_cache.view(torch.uint8).view(
         torch.int32 if use_mx_scale else torch.float32
     )
@@ -414,8 +440,9 @@ def _mistral5_indexer_k_norm_cache_write(
         INDEX_K_DIM=head_dim,
         INDEX_K_BLOCK_SIZE=triton.next_power_of_2(head_dim),
         INDEXER_CACHE_MX_SCALE=use_mx_scale,
-        FP8_MAX=float(get_fp8_min_max()[1]),
+        FP8_MAX=fp8_max,
         USE_FNUZ=current_platform.is_fp8_fnuz(),
+        USE_U8_FP8=use_u8_fp8,
         num_warps=1,
     )
 
@@ -459,7 +486,9 @@ direct_register_custom_op(
 def indexer_cache_row(config: PreTrainedConfig) -> tuple[int, torch.dtype]:
     """Elements per token of the indexer key cache and their dtype."""
     head_dim = config.index_head_dim
-    if getattr(config, "dsa_fp8_indexer", True):
+    if getattr(config, "dsa_fp8_indexer", True) and current_platform.has_device_capability(
+        (8, 0)
+    ):
         return head_dim + head_dim // 128 * 4, torch.uint8
     return head_dim, torch.bfloat16
 
@@ -585,7 +614,9 @@ class Mistral5Indexer(nn.Module):
         self.n_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
         self.topk_tokens = config.index_topk
-        self.is_fp8 = getattr(config, "dsa_fp8_indexer", True)
+        self.is_fp8 = bool(
+            getattr(config, "dsa_fp8_indexer", True)
+        ) and current_platform.has_device_capability((8, 9))
         self.n_heads_padded = (
             _padded_indexer_num_heads(self.n_heads) if self.is_fp8 else self.n_heads
         )
@@ -630,6 +661,14 @@ class Mistral5Indexer(nn.Module):
             and self.head_dim == 128
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
         )
+        self.use_sm80_fp8_cache = (
+            bool(getattr(config, "dsa_fp8_indexer", True))
+            and current_platform.is_cuda()
+            and not current_platform.has_device_capability((8, 9))
+            and current_platform.has_device_capability((8, 0))
+            and self.head_dim == 128
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
 
         cache_head_dim, cache_dtype = indexer_cache_row(config)
         self.k_cache = MistralIndexerCache(
@@ -650,26 +689,19 @@ class Mistral5Indexer(nn.Module):
             vllm_config.model_config.max_model_len,
             max_total_seq_len,
             topk_indices_buffer,
-            skip_k_cache_insert=self.use_fused_fp8,
+            skip_k_cache_insert=self.use_fused_fp8 or self.use_sm80_fp8_cache,
             skip_topk_buffer_clear=self.use_fused_fp8,
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        q_in = self.q_input_norm(hidden_states)
-        q, _ = self.wq_b(q_in)
-        q = q.view(-1, self.n_heads, self.head_dim)
-        kw, _ = self.wk_weights_proj(hidden_states)
-        k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
+    def write_k_norm_cache_only(self, hidden_states: torch.Tensor) -> None:
+        """Write only the paged indexer-K cache (LayerNorm + FP8 quant).
 
-        if self.use_fused_fp8:
-            q_fp8, weights = torch.ops.vllm.mistral5_indexer_q_quant_scale(
-                q,
-                weights,
-                self.n_heads_padded,
-                self.weights_scale,
-                self.q_amax_floor,
-                self.topk_indices_buffer,
-            )
+        Used when an MTP prefill chunk has zero final rows: the DSA
+        logits/topk computation and query projections are skipped, but this
+        state is still required by later final-row chunks."""
+        kw, _ = self.wk_weights_proj(hidden_states)
+        k, _ = kw.split([self.head_dim, self.n_heads], dim=-1)
+        if self.use_fused_fp8 or self.use_sm80_fp8_cache:
             assert self.k_norm.weight is not None and self.k_norm.bias is not None
             torch.ops.vllm.mistral5_indexer_k_norm_cache_write(
                 k,
@@ -680,9 +712,57 @@ class Mistral5Indexer(nn.Module):
                 _encode_layer_name(self.k_cache.prefix),
                 self.k_amax_floor,
             )
+        else:
+            # Fused default path has no separable cache write; run the full
+            # indexer (correct, just not reduced).
+            self.forward(hidden_states)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        q_in = self.q_input_norm(hidden_states)
+        q, _ = self.wq_b(q_in)
+        q = q.view(-1, self.n_heads, self.head_dim)
+        kw, _ = self.wk_weights_proj(hidden_states)
+        k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
+
+        readonly_kv = getattr(self, "_loop_pass2_readonly_kv", False)
+        if self.use_fused_fp8:
+            q_fp8, weights = torch.ops.vllm.mistral5_indexer_q_quant_scale(
+                q,
+                weights,
+                self.n_heads_padded,
+                self.weights_scale,
+                self.q_amax_floor,
+                self.topk_indices_buffer,
+            )
+            if not readonly_kv:
+                assert self.k_norm.weight is not None and self.k_norm.bias is not None
+                torch.ops.vllm.mistral5_indexer_k_norm_cache_write(
+                    k,
+                    self.k_norm.weight,
+                    self.k_norm.bias,
+                    float(self.k_norm.eps),
+                    self.k_cache.kv_cache,
+                    _encode_layer_name(self.k_cache.prefix),
+                    self.k_amax_floor,
+                )
             return self.indexer_op(hidden_states, q_fp8, None, weights)
 
-        k = self.k_norm(k)
+        if self.use_sm80_fp8_cache:
+            if not readonly_kv:
+                assert self.k_norm.weight is not None and self.k_norm.bias is not None
+                torch.ops.vllm.mistral5_indexer_k_norm_cache_write(
+                    k,
+                    self.k_norm.weight,
+                    self.k_norm.bias,
+                    float(self.k_norm.eps),
+                    self.k_cache.kv_cache,
+                    _encode_layer_name(self.k_cache.prefix),
+                    self.k_amax_floor,
+                )
+            weights = weights * self.weights_scale
+            return self.indexer_op(hidden_states, q, None, weights)
+
+        k_out = None if readonly_kv else self.k_norm(k)
         if self.n_heads_padded != self.n_heads:
             pad_heads = self.n_heads_padded - self.n_heads
             q = F.pad(q, (0, 0, 0, pad_heads))
@@ -690,7 +770,7 @@ class Mistral5Indexer(nn.Module):
 
         if not self.is_fp8:
             weights = weights * self.weights_scale
-            return self.indexer_op(hidden_states, q, k, weights)
+            return self.indexer_op(hidden_states, q, k_out, weights)
 
         q_fp8, q_scale = per_token_group_quant_fp8(
             q.reshape(-1, self.head_dim),
@@ -701,4 +781,4 @@ class Mistral5Indexer(nn.Module):
         q_fp8 = q_fp8.view(-1, self.n_heads_padded, self.head_dim)
         q_scale = q_scale.view(-1, self.n_heads_padded)
         weights = weights * q_scale * self.weights_scale
-        return self.indexer_op(hidden_states, q_fp8, k, weights)
+        return self.indexer_op(hidden_states, q_fp8, k_out, weights)

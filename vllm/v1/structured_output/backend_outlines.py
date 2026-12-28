@@ -75,7 +75,7 @@ class OutlinesBackend(StructuredOutputBackend):
             )
         index = self._compile_index(regex, self.vocabulary)
         max_rollback_tokens = (
-            self.vllm_config.speculative_config.num_speculative_tokens
+            2 * self.vllm_config.speculative_config.num_speculative_tokens
             if self.vllm_config.speculative_config is not None
             else 0
         )

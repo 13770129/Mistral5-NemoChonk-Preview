@@ -29,6 +29,7 @@ from vllm.model_executor.model_loader.reload import record_metadata_for_reloadin
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
+from vllm.model_executor.offloader.base import copy_to_pinned_cpu_tensor
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
     runtime_scratch_device,
@@ -56,6 +57,13 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
+    if (
+        load_config is not None
+        and load_config.load_format == "mistral"
+        and speculative_config is not None
+        and speculative_config.model != vllm_config.model_config.model
+    ):
+        return replace(load_config, load_format="auto")
     if load_config is None or load_config.load_format not in (
         "ipc_cache",
         "model_share",
@@ -155,6 +163,14 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
     through the offloader. Output heads are never offloaded; a selected table
     a registered head also reads (tied embeddings) is offloaded with a warning.
     """
+    from vllm.compilation import backends as _comp_backends
+
+    if (
+        _comp_backends.model_tag
+        in ("eagle_head", "dflash_head", "dspark_head", "lilicorr_head")
+        and not getattr(model, "has_own_embed_tokens", True)
+    ):
+        return
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         VocabParallelEmbedding,
@@ -334,11 +350,12 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
             if name in uva_offloaded_parameters and not getattr(
                 p, "_vllm_is_uva_offloaded", False
             ):
-                cpu_data = torch.empty_like(
-                    p.data, device="cpu", pin_memory=use_pin_memory
-                ).copy_(p.data)
+                cpu_data, backing = copy_to_pinned_cpu_tensor(
+                    p.data, pin_memory=use_pin_memory
+                )
                 p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
+                p._vllm_uva_backing = backing
 
 
 @contextmanager

@@ -3,6 +3,8 @@
 """vLLM-native sequential MTP drafter (`Mistral5MTP`) for Mistral 5."""
 
 import copy
+import os
+from collections import deque
 from collections.abc import Iterable
 from typing import ClassVar
 
@@ -13,12 +15,18 @@ from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
+    VocabParallelEmbeddingShardIndices,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.interfaces import (
@@ -42,6 +50,8 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
 
 _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
 
@@ -96,6 +106,62 @@ def _shard_eagle_inputs(
     return torch.cat(
         (inputs_embeds[..., start:], hidden_states[..., : end - hidden_size]), dim=-1
     )
+
+
+def _draft_vocab_cap() -> int:
+    """Return `VLLM_MTP_DRAFT_VOCAB_CAP`, or 0 when disabled."""
+    return int(os.environ.get("VLLM_MTP_DRAFT_VOCAB_CAP", "0"))
+
+
+class _CappedParallelLMHead(nn.Module):
+    """Full-vocab lm_head view restricted to the Tekken v15 identity prefix.
+
+    Tekken v15 assigns IDs 0..999 to special tokens and 1000..1255 to the
+    256 bytes, followed by BPE merges in frequency order, so the capped
+    head can reuse token IDs verbatim -- no index remapping. LogitsProcessor
+    only needs `weight`, `quant_method`, `tp_size`, `shard_indices`, and
+    `bias`; the shared head itself is left untouched.
+    """
+
+    def __init__(self, base: VocabParallelEmbedding, cap: int) -> None:
+        super().__init__()
+        assert isinstance(base, VocabParallelEmbedding), type(base)
+        assert base.tp_size == 1, (
+            "VLLM_MTP_DRAFT_VOCAB_CAP needs a full-vocab lm_head "
+            f"(tp_size=1), got tp_size={base.tp_size}"
+        )
+        if not isinstance(
+            base.quant_method,
+            (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+        ):
+            raise ValueError("VLLM_MTP_DRAFT_VOCAB_CAP needs an unquantized lm_head")
+        self.base = base
+        self.cap = cap
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.base.weight[: self.cap]
+
+    @property
+    def quant_method(self):
+        return self.base.quant_method
+
+    @property
+    def tp_size(self) -> int:
+        return 1
+
+    @property
+    def shard_indices(self) -> VocabParallelEmbeddingShardIndices:
+        # The capped head owns rows [0, cap) with no padding, so the
+        # LogitsProcessor's outside-vocab masking is a no-op.
+        return VocabParallelEmbedding._get_indices(
+            self.cap, self.cap, self.cap, self.cap, 0, 1
+        )
+
+    @property
+    def bias(self) -> torch.Tensor | None:
+        bias = getattr(self.base, "bias", None)
+        return None if bias is None else bias[: self.cap]
 
 
 class Mistral5MTPInputProjection(RowParallelLinear):
@@ -159,6 +225,10 @@ class Mistral5MTPDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
             )
 
+    def set_kv_only_final_rows(self, indices: torch.Tensor | None) -> None:
+        self._kv_only_final_rows = indices
+        self.self_attn.set_kv_only_final_rows(indices)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -174,6 +244,13 @@ class Mistral5MTPDecoderLayer(nn.Module):
         # post_attention_layernorm may update in place.
         shortcut_in = residual.clone() if self.has_shortcut else None
         attn_out = self.self_attn(normed_attn)
+        indices = getattr(self, "_kv_only_final_rows", None)
+        if indices is not None:
+            residual = residual[indices]
+            if shortcut_in is not None:
+                shortcut_in = shortcut_in[indices]
+        if indices is not None and indices.numel() == 0:
+            return hidden_states[:0], residual
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
@@ -241,13 +318,34 @@ class Mistral5MTPModel(nn.Module):
         )
 
         topk = getattr(config, "index_topk", None)
+        topk_width = topk if topk is not None else 1
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self.topk_indices_buffer = torch.empty(
-            max_tokens,
-            topk if topk is not None else 1,
-            dtype=torch.int32,
-            device=current_platform.device_type,
-        )
+        num_mtp_layers = config.num_hidden_layers
+        if num_mtp_layers == 1:
+            # Single-layer drafts share the target's buffer in
+            # `load_eagle_model`, so allocate only that one buffer.
+            self.topk_indices_buffer = torch.empty(
+                max_tokens,
+                topk_width,
+                dtype=torch.int32,
+                device=current_platform.device_type,
+            )
+            layer_buffers = [self.topk_indices_buffer]
+        else:
+            # Multi-layer drafts keep per-layer buffers, carved from one
+            # contiguous slab, so draft steps read per-layer indices.
+            slab = torch.empty(
+                num_mtp_layers * max_tokens,
+                topk_width,
+                dtype=torch.int32,
+                device=current_platform.device_type,
+            )
+            self.topk_indices_buffers = [
+                slab[i * max_tokens : (i + 1) * max_tokens]
+                for i in range(num_mtp_layers)
+            ]
+            self.topk_indices_buffer = self.topk_indices_buffers[0]
+            layer_buffers = self.topk_indices_buffers
 
         ffn_types = getattr(
             config, "ffn_layer_types", ["moe"] * config.num_hidden_layers
@@ -258,13 +356,44 @@ class Mistral5MTPModel(nn.Module):
                     vllm_config=vllm_config,
                     config=config,
                     is_moe=(ffn_types[i] == "moe"),
-                    topk_indices_buffer=self.topk_indices_buffer,
+                    topk_indices_buffer=layer_buffers[i],
                     prefix=maybe_prefix(prefix, f"layers.{layer_offset + i}"),
                 )
                 for i in range(config.num_hidden_layers)
             }
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
+
+    def set_skip_topk(self, skip: bool) -> None:
+        for layer in self.layers.values():
+            layer.self_attn.skip_topk = skip
+
+    def set_kv_only_last_token_indices(
+        self, indices: torch.Tensor | None
+    ) -> None:
+        self._kv_only_last_token_indices = indices
+        self._layer_sliced = False
+        if indices is None:
+            for layer in self.layers.values():
+                layer.set_kv_only_final_rows(None)
+            return
+        if self.config.num_hidden_layers == 1:
+            layer = self.layers[str(self.layer_offset)]
+            layer.set_kv_only_final_rows(indices)
+            self._layer_sliced = True
+
+    def compact_topk_indices(self, slot_ids: torch.Tensor) -> None:
+        num_slots = slot_ids.numel()
+        if num_slots == 0:
+            return
+        compacted: set[int] = set()
+        for layer in self.layers.values():
+            buf = getattr(layer.self_attn.attn, "topk_indices_buffer", None)
+            if buf is None or id(buf) in compacted:
+                continue
+            compacted.add(id(buf))
+            safe = slot_ids.clamp(0, buf.shape[0] - 1)
+            buf[:num_slots] = buf[safe]
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -289,6 +418,16 @@ class Mistral5MTPModel(nn.Module):
         for i in range(self.config.num_hidden_layers):
             layer = self.layers[str(self.layer_offset + i)]
             x, residual = layer(x, residual)
+        indices = getattr(self, "_kv_only_last_token_indices", None)
+        if (
+            indices is not None
+            and residual is not None
+            and not getattr(self, "_layer_sliced", False)
+        ):
+            x = x[indices]
+            residual = residual[indices]
+        if x.shape[0] == 0:
+            return x
         if residual is not None:
             x, _ = self.norm(x, residual)
         else:
@@ -351,6 +490,38 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.quant_config = target_quant_config
 
         # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
+        self.draft_vocab_cap = _draft_vocab_cap()
+        if (
+            self.draft_vocab_cap == 0
+            and os.environ.get("VLLM_MTP_DRAFT_INT4_LM_HEAD", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes")
+        ):
+            self.draft_vocab_cap = min(131072, draft_hf_config.vocab_size // 2)
+        if 0 < self.draft_vocab_cap < draft_hf_config.vocab_size:
+            if self.draft_vocab_cap < 1256:
+                raise ValueError(
+                    "VLLM_MTP_DRAFT_VOCAB_CAP must be >= 1256 (1000 Tekken "
+                    "special tokens + 256 bytes) so that rows 0..cap-1 map "
+                    f"1:1 to token IDs, got {self.draft_vocab_cap}"
+                )
+        else:
+            self.draft_vocab_cap = 0
+        # Draft-half window: draft over rows [0, split.half) (GPU0-resident
+        # rows only, no GPU1 PCIe sync) unless recent target-emitted ids
+        # prove the tail vocabulary is hot, then fall back to the full
+        # 131K draft head. The target verifier always sees the full vocab.
+        self.half_window_ids = deque(maxlen=32)
+        exact_ze = (
+            os.environ.get("VLLM_EXACT_ZE", "0").strip().lower()
+            in ("1", "true", "yes")
+        )
+        self.half_window_enabled = (
+            os.environ.get("VLLM_MTP_DRAFT_HALF_WINDOW", "0") == "1"
+            and not exact_ze
+        )
+
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
             draft_hf_config.hidden_size,
@@ -358,9 +529,18 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(
-            draft_hf_config.vocab_size,
+            self.draft_vocab_cap or draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        self._capped_lm_head = None
+        if self.draft_vocab_cap:
+            logger.info_once(
+                "VLLM_MTP_DRAFT_VOCAB_CAP=%d active: draft lm_head capped to "
+                "the Tekken identity prefix; the target still verifies over "
+                "the full %d-token vocabulary.",
+                self.draft_vocab_cap,
+                draft_hf_config.vocab_size,
+            )
 
     def embed_input_ids(
         self,
@@ -389,8 +569,130 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
     ) -> torch.Tensor:
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
+    def set_kv_only_last_token_indices(
+        self, indices: torch.Tensor | None
+    ) -> None:
+        self.model.set_kv_only_last_token_indices(indices)
+
+    def compute_logits_with_row_max(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Compute draft logits and optional fused ordered-int32 per-row max."""
+        int4_w = getattr(self.lm_head, "_draft_int4_weight", None)
+        if int4_w is not None:
+            cap = self.draft_vocab_cap
+            expected_n = cap or getattr(
+                self.logits_processor, "vocab_size", int4_w.N
+            )
+            sc = self.logits_processor.soft_cap
+            head_dtype = self.logits_processor.head_dtype
+            if (
+                expected_n <= int4_w.N
+                and sc is None
+                and (head_dtype is None or head_dtype == torch.bfloat16)
+            ):
+                from vllm.models.mistral.mistral5.nvidia.sm86_int4_lm_head import (
+                    int4_g128_linear,
+                )
+
+                logits, row_max_ord = int4_g128_linear(
+                    hidden_states,
+                    int4_w,
+                    n_rows=expected_n,
+                    return_row_max_ordered=True,
+                )
+                return logits, row_max_ord
+        return self.compute_logits(hidden_states), None
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        int4_w = getattr(self.lm_head, "_draft_int4_weight", None)
+        if int4_w is not None:
+            cap = self.draft_vocab_cap
+            expected_n = cap or getattr(
+                self.logits_processor, "vocab_size", int4_w.N
+            )
+            if expected_n <= int4_w.N:
+                from vllm.models.mistral.mistral5.nvidia.sm86_int4_lm_head import (
+                    int4_g128_linear,
+                )
+
+                logits = int4_g128_linear(
+                    hidden_states, int4_w, n_rows=expected_n
+                )
+                sc = self.logits_processor.soft_cap
+                if sc is not None:
+                    logits = sc * torch.tanh(logits / sc)
+                head_dtype = self.logits_processor.head_dtype
+                if head_dtype is not None and logits.dtype != head_dtype:
+                    logits = logits.to(head_dtype)
+                return logits
+        split = getattr(self.lm_head, "_df12_split", None)
+        if split is not None:
+            fast_cap = (
+                self.draft_vocab_cap
+                if self.draft_vocab_cap and self.draft_vocab_cap <= split.half
+                else split.half
+            )
+            if self.half_window_enabled:
+                rare = (
+                    sum(1 for t in self.half_window_ids if t >= fast_cap) >= 2
+                )
+                logits = (
+                    split.forward_full(hidden_states)
+                    if rare
+                    else split.draft_linear(hidden_states, fast_cap)
+                )
+            elif self.draft_vocab_cap and self.draft_vocab_cap <= split.half:
+                logits = split.draft_linear(hidden_states, self.draft_vocab_cap)
+            else:
+                logits = split.forward_full(hidden_states)
+            sc = self.logits_processor.soft_cap
+            if sc is not None:
+                logits = sc * torch.tanh(logits / sc)
+            head_dtype = self.logits_processor.head_dtype
+            if head_dtype is not None and logits.dtype != head_dtype:
+                logits = logits.to(head_dtype)
+            return logits
+        df12_w = getattr(self.lm_head, "_df12_weight", None)
+        if df12_w is not None:
+            from vllm.models.mistral.mistral5.nvidia.sm86_df12 import (
+                df12_linear,
+            )
+
+            # Fast path for the DF12-compressed lm_head.
+            logits = df12_linear(
+                hidden_states, df12_w, n_rows=self.draft_vocab_cap or None
+            )
+            sc = self.logits_processor.soft_cap
+            if sc is not None:
+                logits = sc * torch.tanh(logits / sc)
+            head_dtype = self.logits_processor.head_dtype
+            if head_dtype is not None and logits.dtype != head_dtype:
+                logits = logits.to(head_dtype)
+            return logits
+
+        if self.draft_vocab_cap:
+            # `share_target_lm_head` swaps in the target head after `__init__`,
+            # so build/refresh the capped view lazily on the live head.
+            if (
+                self._capped_lm_head is None
+                or self._capped_lm_head.base is not self.lm_head
+            ):
+                self._capped_lm_head = _CappedParallelLMHead(
+                    self.lm_head, self.draft_vocab_cap
+                )
+            return self.logits_processor(self._capped_lm_head, hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def observe_draft_context_ids(self, ids: Iterable[int]) -> None:
+        """Record target-emitted token ids (host-side values only) for the
+        draft-half window toggle. Never reads device memory."""
+        if not self.half_window_enabled:
+            return
+        for t in ids:
+            ti = int(t)
+            if ti >= 0:
+                self.half_window_ids.append(ti)
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")
@@ -426,3 +728,89 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
         # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
         return loaded | {"model.embed_tokens.weight", "lm_head.weight"}
+
+    def process_weights_after_loading(self) -> None:
+        from vllm.models.mistral.mistral5.nvidia.mtp_static_hot import (
+            maybe_attach_mtp_route_counter,
+            maybe_compact_mtp_hot_experts,
+        )
+
+        maybe_attach_mtp_route_counter(self)
+        maybe_compact_mtp_hot_experts(self)
+
+        from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+            HummingIndexedExperts,
+        )
+        from vllm.models.mistral.mistral5.nvidia.humming_df_scale import (
+            enable_humming_df_scale,
+            is_df_scale_enabled,
+            pack_df2_w13_scale,
+            pack_df4_w2_scale,
+        )
+
+        if is_df_scale_enabled():
+            enable_humming_df_scale()
+            layers_container = getattr(self, "layers", None)
+            if layers_container is None:
+                layers_container = getattr(
+                    getattr(self, "model", None), "layers", None
+                )
+            if layers_container is not None:
+                layers = (
+                    layers_container.values()
+                    if hasattr(layers_container, "values")
+                    else layers_container
+                )
+                n_packed = 0
+                for layer in layers:
+                    mlp = getattr(layer, "mlp", None)
+                    routed = getattr(
+                        getattr(mlp, "experts", None), "routed_experts", None
+                    )
+                    if routed is None:
+                        continue
+                    qm = getattr(routed, "quant_method", None)
+                    fe = None
+                    if qm is not None:
+                        mk = getattr(qm, "moe_kernel", None)
+                        fe = (
+                            getattr(mk, "fused_experts", None)
+                            if mk is not None
+                            else None
+                        )
+                    if not isinstance(fe, HummingIndexedExperts):
+                        continue
+                    s13 = getattr(routed, "w13_weight_scale", None)
+                    s2 = getattr(routed, "w2_weight_scale", None)
+                    packed = False
+                    if isinstance(s13, torch.Tensor) and s13.ndim == 3 and tuple(
+                        s13.shape[1:]
+                    ) == (24, 4096):
+                        routed.w13_weight_scale = torch.nn.Parameter(
+                            pack_df2_w13_scale(s13.detach().view(torch.uint8)),
+                            requires_grad=False,
+                        )
+                        packed = True
+                    if isinstance(s2, torch.Tensor) and s2.ndim == 3 and tuple(
+                        s2.shape[1:]
+                    ) == (128, 768):
+                        routed.w2_weight_scale = torch.nn.Parameter(
+                            pack_df4_w2_scale(
+                                s2.detach().view(torch.uint8),
+                                ptr_device=s2.device,
+                            ),
+                            requires_grad=False,
+                        )
+                        packed = True
+                    if not packed:
+                        continue
+                    if qm is not None:
+                        new_qc = qm.get_fused_moe_quant_config(routed)
+                        qm.moe_quant_config = new_qc
+                        fe.quant_config = new_qc
+                    n_packed += 1
+                if n_packed:
+                    logger.info(
+                        "MTP DF-scale packing applied to %d layers",
+                        n_packed,
+                    )

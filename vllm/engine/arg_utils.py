@@ -878,7 +878,9 @@ class EngineArgs:
     additional_config: dict[str, Any] = get_field(VllmConfig, "additional_config")
 
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
-    release_weight_page_cache: bool = LoadConfig.release_weight_page_cache
+    release_weight_page_cache: bool = get_field(
+        LoadConfig, "release_weight_page_cache"
+    )
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
     shuffle_safetensors_files: bool = LoadConfig.shuffle_safetensors_files
 

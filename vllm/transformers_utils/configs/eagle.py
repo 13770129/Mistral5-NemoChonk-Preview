@@ -62,9 +62,9 @@ class EAGLEConfig(PreTrainedConfig):
                 else f"Eagle3{arch}"
                 for arch in self.model.architectures
             ]
-        elif method == "dflash":
+        elif method in ("dflash", "dflash2"):
             assert self.model is not None, (
-                "model should not be None when method is dflash"
+                "model should not be None when method is dflash or dflash2"
             )
             kwargs["architectures"] = [
                 arch
@@ -77,7 +77,7 @@ class EAGLEConfig(PreTrainedConfig):
         else:
             raise ValueError(
                 f"Invalid method {method}. Supported methods are "
-                "eagle, eagle3, and dflash."
+                "eagle, eagle3, dflash, and dflash2."
             )
 
         super().__init__(**kwargs)

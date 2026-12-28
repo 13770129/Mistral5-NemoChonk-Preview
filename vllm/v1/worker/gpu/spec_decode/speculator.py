@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -210,6 +211,23 @@ class DraftModelSpeculator(BaseSpeculator):
         self.use_local_argmax_reduction = (
             self.speculative_config.use_local_argmax_reduction
         )
+        self.use_exact_ze = (
+            os.getenv("VLLM_EXACT_ZE", "0").strip().lower()
+            in ("1", "true", "yes")
+            and self.speculative_config.rejection_sample_method != "block"
+        )
+        self.use_draft_min_p = os.getenv(
+            "VLLM_MTP_DRAFT_MIN_P", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self.draft_rheo_alpha = float(
+            os.getenv("VLLM_MTP_RHEO_ALPHA", "1.0")
+        )
+        self.early_exit_tau = float(
+            os.getenv("VLLM_MTP_EARLY_EXIT_TAU", "0.0")
+        )
+        self.step0_max_prob = torch.ones(
+            self.max_num_reqs, dtype=torch.float32, device=device
+        )
 
         # DP configuration
         self.dp_size = vllm_config.parallel_config.data_parallel_size
@@ -230,6 +248,10 @@ class DraftModelSpeculator(BaseSpeculator):
             self.max_num_reqs, dtype=torch.int64, device=device
         )
         self.temperature = torch.zeros(
+            self.max_num_reqs, dtype=torch.float32, device=device
+        )
+        self._eff_temperature = torch.empty_like(self.temperature)
+        self.min_p = torch.zeros(
             self.max_num_reqs, dtype=torch.float32, device=device
         )
         self.seeds = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
@@ -355,6 +377,10 @@ class DraftModelSpeculator(BaseSpeculator):
         DraftLogitsCache.row_mapping."""
         return False
 
+    def supports_onehot_draft_logits(self) -> bool:
+        """Whether drafts mark delta-q rows via DraftLogitsCache.onehot."""
+        return False
+
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
@@ -380,6 +406,13 @@ class DraftModelSpeculator(BaseSpeculator):
                 and self.supports_batch_sharded_draft_logits()
             ),
         )
+        if self.supports_onehot_draft_logits():
+            self.draft_logits.onehot = torch.zeros(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                dtype=torch.int32,
+                device=self.device,
+            )
 
     def set_eplb_state(self, eplb_state: EplbState) -> None:
         """Inject EPLB state after construction."""
@@ -634,15 +667,25 @@ class DraftModelSpeculator(BaseSpeculator):
         if (
             draft_logits is None
             and not logits_as_input
+            and not self.use_exact_ze
             and self.use_local_argmax_reduction
         ):
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
-        logits = (
-            hidden_states
-            if logits_as_input
-            else self.compute_draft_logits(hidden_states, spec_step_idx)
-        )
+        row_max_ord: torch.Tensor | None = None
+        if logits_as_input:
+            logits = hidden_states
+        elif (
+            self.use_exact_ze
+            and self.draft_watermarker is None
+            and self.use_draft_min_p
+            and hasattr(self.model, "compute_logits_with_row_max")
+        ):
+            logits, row_max_ord = self.model.compute_logits_with_row_max(
+                hidden_states
+            )
+        else:
+            logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(
                 logits,
@@ -656,6 +699,21 @@ class DraftModelSpeculator(BaseSpeculator):
                 logits_cache_col=draft_step,
                 use_fp64=self.use_fp64_gumbel,
                 num_steps=num_steps,
+            )
+        elif self.use_exact_ze and self.draft_watermarker is None:
+            sampled = gumbel_sample(
+                logits,
+                idx_mapping,
+                temperature,
+                seeds,
+                sample_src_positions,
+                apply_temperature=True,
+                is_drafting=False,
+                use_fp64=self.use_fp64_gumbel,
+                min_p=(self.min_p if self.use_draft_min_p else None),
+                temp_scale=self.draft_rheo_alpha,
+                row_max=row_max_ord,
+                row_max_is_ordered=(row_max_ord is not None),
             )
         elif draft_logits is not None:
             sampled = gumbel_sample(
@@ -673,6 +731,11 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         else:
             sampled = greedy_argmax(logits)
+        if self.early_exit_tau > 0.0 and getattr(self, "_is_step0_prefill", False):
+            lf = logits.float()
+            mx = lf.max(dim=-1, keepdim=True).values
+            p_max = 1.0 / torch.exp(lf - mx).sum(dim=-1)
+            self.step0_max_prob[: logits.shape[0]].copy_(p_max)
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
         return sampled
 
@@ -680,12 +743,23 @@ class DraftModelSpeculator(BaseSpeculator):
         self, logits: torch.Tensor, idx_mapping: torch.Tensor, draft_step: torch.Tensor
     ) -> None:
         if self.acceptance_estimator is not None:
+            alpha = getattr(self, "draft_rheo_alpha", 1.0)
+            if (
+                0.0 < alpha < 1.0
+                and getattr(self, "use_exact_ze", False)
+                and getattr(self, "draft_watermarker", None) is None
+            ):
+                eff_temp = torch.mul(
+                    self.temperature, alpha, out=self._eff_temperature
+                )
+            else:
+                eff_temp = self.temperature
             self.acceptance_estimator.predict(
                 logits,
                 idx_mapping,
                 draft_step,
                 self.draft_token_confidence_probs,
-                self.temperature,
+                eff_temp,
             )
 
     def observe_verification(
@@ -726,6 +800,8 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> None:
         """Per-step work between verifying the last drafts and the next
         `propose`."""
+        if self.use_draft_min_p:
+            self.min_p.copy_(sampler.sampling_states.min_p.gpu)
         if self.early_exit is not None and input_batch.num_draft_tokens > 0:
             num_rejected = self.early_exit.graded_rejections(
                 num_rejected,
