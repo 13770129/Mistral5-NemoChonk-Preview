@@ -2060,6 +2060,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
+            if self.extensible_kv_cache is not None and not is_profile:
+                self.extensible_kv_cache.ensure_prefill_headroom(
+                    max(num_toks, batch_desc.num_tokens)
+                )
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the

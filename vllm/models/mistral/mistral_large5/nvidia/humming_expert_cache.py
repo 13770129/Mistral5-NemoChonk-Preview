@@ -874,6 +874,8 @@ class HummingExpertCache:
 
     def shrink_to_free(self, needed_bytes: int) -> int:
         self._sync_pending_prefetch()
+        if self._remote_vault is not None:
+            self._remote_vault.drain_swaps()
         if self._vmm_pool is None or needed_bytes <= 0:
             return 0
         n_slabs = (

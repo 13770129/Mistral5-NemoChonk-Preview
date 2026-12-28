@@ -299,6 +299,37 @@ class ExtensibleKVCache:
         elif highctx_gib is None:
             self._highctx_headroom_bytes = self._full_elastic_headroom_bytes
         self._highctx_min_mapped_bytes = int(1.25 * 1024**3)
+        prefill_h_env = os.getenv(
+            "VLLM_ELASTIC_PREFILL_HEADROOM_GIB", "1.6"
+        ).strip()
+        try:
+            prefill_h_gib = float(prefill_h_env) if prefill_h_env else 0.0
+        except ValueError:
+            prefill_h_gib = 0.0
+        if math.isfinite(prefill_h_gib) and prefill_h_gib > 0:
+            self._prefill_headroom_bytes = min(
+                self._full_elastic_headroom_bytes,
+                int(prefill_h_gib * 1024**3),
+            )
+        else:
+            self._prefill_headroom_bytes = 0
+        try:
+            min_toks = int(
+                os.getenv("VLLM_ELASTIC_PREFILL_LOAN_MIN_TOKENS", "512")
+                or "512"
+            )
+        except ValueError:
+            min_toks = 512
+        self._prefill_loan_min_tokens = max(1, min_toks)
+        try:
+            mid_toks = int(
+                os.getenv("VLLM_ELASTIC_PREFILL_MID_TOKENS", "2048") or "2048"
+            )
+        except ValueError:
+            mid_toks = 2048
+        self._prefill_loan_mid_tokens = max(
+            self._prefill_loan_min_tokens, mid_toks
+        )
         self._elastic_expert_cache = expert_cache
 
     def should_reclaim_elastic_kv_cache(self) -> bool:
@@ -364,6 +395,51 @@ class ExtensibleKVCache:
         if mapped_kv_bytes <= self._highctx_min_mapped_bytes:
             return base_headroom
         return max(base_headroom, self._highctx_headroom_bytes)
+
+    def ensure_prefill_headroom(self, num_tokens: int) -> int:
+        """Return lent prefill workspace to the allocator before a large
+        prefill batch executes, shrinking tail VMM expert slabs if needed.
+
+        No-op for decode / small batches (`num_tokens <= _prefill_loan_min_tokens`)
+        so steady-state decode keeps the extra GPU-0 hot expert slots without
+        sacrificing large-prefill or 1M OOM headroom."""
+        if (
+            self._elastic_expert_cache is None
+            or self._elastic_block_mapped is None
+        ):
+            return 0
+        min_toks = getattr(self, "_prefill_loan_min_tokens", 512)
+        if num_tokens <= min_toks:
+            return 0
+        prefill_h = getattr(self, "_prefill_headroom_bytes", 0)
+        if prefill_h <= 0:
+            return 0
+        decode_h = getattr(self, "_elastic_headroom_bytes", 0)
+        mid_toks = getattr(self, "_prefill_loan_mid_tokens", 2048)
+        if num_tokens <= mid_toks:
+            req_h = min(prefill_h, max(decode_h, prefill_h // 2))
+        else:
+            req_h = max(decode_h, prefill_h)
+        granule = self.buffer.granularity
+        mapped_kv_bytes = len(self.buffer._buffer._mapped_granules) * granule
+        req_h = self._effective_headroom(req_h, mapped_kv_bytes)
+        free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
+        target_b = getattr(self._elastic_expert_cache, "_vram_target_b", 0)
+        avail_b = (
+            max(0, target_b - (total_b - free_b)) if target_b > 0 else free_b
+        )
+        deficit = req_h - avail_b
+        if deficit <= 0:
+            return 0
+        torch.accelerator.empty_cache()
+        free_b, total_b = torch.accelerator.get_memory_info(self.buffer.device)
+        avail_b = (
+            max(0, target_b - (total_b - free_b)) if target_b > 0 else free_b
+        )
+        deficit = req_h - avail_b
+        if deficit <= 0:
+            return 0
+        return int(self._elastic_expert_cache.shrink_to_free(int(deficit)))
 
     def ensure_blocks_mapped(self, new_block_ids: tuple[list[int], ...]) -> None:
         """Map not-yet-mapped blocks, shrinking the expert cache first when
