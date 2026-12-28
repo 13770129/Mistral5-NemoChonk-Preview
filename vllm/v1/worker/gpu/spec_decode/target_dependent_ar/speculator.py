@@ -10,6 +10,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
@@ -41,6 +42,21 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.hidden_size, dtype=self.dtype, device=device)
         self.sample_src_positions = torch.zeros(
             self.max_num_reqs, dtype=torch.int64, device=device
+        )
+        # Persistent base seq_lens (= target_seq_len - num_rejected) written by
+        # _prepare_prefill_inputs_kernel so 1-graph fused MTP decode setup reads
+        # only static device buffers.
+        self.decode_base_seq_lens = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
+        self._unified_mtp_graph_enabled = (
+            os.environ.get("VLLM_MTP_UNIFIED_GRAPH", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no")
+        )
+        self._unified_mtp_max_reqs = max(
+            1, int(os.environ.get("VLLM_MTP_UNIFIED_GRAPH_MAX_REQS", "16"))
         )
 
         self.inputs_embeds: torch.Tensor | None = None
@@ -129,6 +145,148 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             ADVANCE_DRAFT_POSITIONS=self.advance_draft_positions,
         )
 
+    def _prepare_decode_inputs_from_base(self, num_reqs: int) -> None:
+        """Prepare initial decode inputs from persistent `decode_base_seq_lens`
+        (CUDA-graph safe for 1-graph fused MTP)."""
+        _prepare_decode_inputs_from_base_kernel[(num_reqs + 1,)](
+            self.draft_tokens[:num_reqs, 0],
+            self.draft_tokens.stride(0),
+            self.decode_base_seq_lens,
+            self.idx_mapping,
+            self.input_buffers.input_ids,
+            self.input_buffers.positions,
+            self.sample_src_positions,
+            self.input_buffers.query_start_loc,
+            self.input_buffers.seq_lens,
+            self.max_model_len_gpu,
+            self.max_num_reqs,
+            BLOCK_SIZE=1024,
+            ADVANCE_DRAFT_POSITIONS=self.advance_draft_positions,
+        )
+
+    def capture(self) -> None:
+        super().capture()
+        if (
+            not self._unified_mtp_graph_enabled
+            or not self.can_reuse_target_attn_metadata
+            or not self.supports_decode_metadata_update
+            or self.dp_size != 1
+            or self.pcp_manager is not None
+            or self.eplb_state is not None
+            or self.vllm_config.num_spec_tokens_for_verification <= 1
+            or self.speculative_config.uses_dynamic_speculative_decoding()
+            or self.prefill_cudagraph_manager is None
+            or self.decode_cudagraph_manager is None
+        ):
+            return
+
+        k_steps = self.vllm_config.num_speculative_tokens
+        if k_steps <= 1:
+            return
+        prefill_full_reqs = {
+            desc.num_reqs
+            for desc in self.prefill_cudagraph_manager.graphs
+            if desc.cg_mode == CUDAGraphMode.FULL
+            and desc.num_reqs is not None
+            and desc.uniform_token_count == k_steps + 1
+            and desc.num_active_loras == 0
+            and desc.num_ubatches == 1
+        }
+        decode_full_reqs = {
+            desc.num_reqs
+            for desc in self.decode_cudagraph_manager.graphs
+            if desc.cg_mode == CUDAGraphMode.FULL
+            and desc.num_reqs is not None
+            and desc.uniform_token_count == 1
+            and desc.num_active_loras == 0
+            and desc.num_ubatches == 1
+        }
+        common_reqs = sorted(
+            (
+                r
+                for r in (prefill_full_reqs & decode_full_reqs)
+                if r <= self._unified_mtp_max_reqs
+            ),
+            reverse=True,
+        )
+        if not common_reqs:
+            return
+
+        prefill_input_buffers, prefill_attn_groups = (
+            self._prefill_capture_inputs()
+        )
+        prefill_slot_buf = self._prefill_capture_slot_mappings()
+
+        def reset_state() -> None:
+            self.last_token_indices.zero_()
+            self.idx_mapping.fill_(-1)
+            self.decode_base_seq_lens.zero_()
+            self.current_draft_step.zero_()
+
+        def create_unified_fn(num_reqs: int):
+            num_prefill_tokens = num_reqs * (k_steps + 1)
+            prefill_attn_metadata, prefill_slot_mappings = (
+                prepare_inputs_to_capture(
+                    num_reqs,
+                    num_prefill_tokens,
+                    self.model_state,
+                    prefill_input_buffers,
+                    self.block_tables,
+                    prefill_attn_groups,
+                    self.kv_cache_config,
+                    full_cudagraph=True,
+                    max_query_len=k_steps + 1,
+                    slot_mappings_buffer=prefill_slot_buf,
+                )
+            )
+            decode_attn_metadata, decode_slot_mappings = (
+                prepare_inputs_to_capture(
+                    num_reqs,
+                    num_reqs,
+                    self.model_state,
+                    self.input_buffers,
+                    self.block_tables,
+                    self.attn_groups,
+                    self.kv_cache_config,
+                    full_cudagraph=True,
+                    max_query_len=1,
+                )
+            )
+
+            def unified_step(cg_mode: CUDAGraphMode) -> None:
+                self.on_prefill_begin(num_reqs)
+                try:
+                    self._prefill(
+                        num_reqs,
+                        num_prefill_tokens,
+                        prefill_attn_metadata,
+                        prefill_slot_mappings,
+                        num_tokens_across_dp=None,
+                        cudagraph_runtime_mode=cg_mode,
+                        allow_kv_only_bypass=False,
+                    )
+                    self.on_prefill_end(num_reqs)
+                    self._prepare_decode_inputs_from_base(num_reqs)
+                    self._map_kernel_block_tables()
+                    self.on_multi_step_decode_begin(num_reqs)
+                    self._fused_multi_step_decode(
+                        num_reqs,
+                        num_reqs,
+                        decode_attn_metadata,
+                        decode_slot_mappings,
+                        num_tokens_across_dp=None,
+                        cudagraph_runtime_mode=cg_mode,
+                        num_speculative_steps=k_steps,
+                    )
+                finally:
+                    self.on_multi_step_decode_end(num_reqs)
+
+            return unified_step
+
+        self.prefill_cudagraph_manager.capture_unified(
+            common_reqs, create_unified_fn, reset_state
+        )
+
     def supports_batch_sharded_draft_logits(self) -> bool:
         # Every draft logits write goes through sample_draft.
         return True
@@ -186,15 +344,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
         else:
             hidden_states = last_hidden_states
-        self._copy_request_inputs(
-            num_reqs,
-            input_batch.idx_mapping,
-            temperature,
-            seeds,
-            dummy_run=dummy_run,
-        )
-
-        # Get the input ids and last token indices for the speculator.
+        # Fuse _copy_request_inputs (temperature, seeds, idx_mapping) and
+        # decode_base_seq_lens directly into _prepare_prefill_inputs_kernel.
         prepare_prefill_inputs(
             self.last_token_indices,
             self.current_draft_step,
@@ -210,6 +361,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             getattr(
                 getattr(getattr(self, "model", None), "config", None),
                 "num_hidden_layers", None) == 1,
+            dst_idx_mapping=self.idx_mapping,
+            dst_temperature=self.temperature,
+            dst_seeds=self.seeds,
+            src_temperature=temperature,
+            src_seeds=seeds,
+            decode_base_seq_lens=self.decode_base_seq_lens,
+            dummy_run=dummy_run,
         )
 
         if self.pcp_manager is not None:
@@ -255,6 +413,39 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
 
         self._prepare_eplb_forward(num_tokens)
+
+        # 1-Graph Fused MTP fast path: replays Step-0 _prefill + compact +
+        # decode prep + block-table map + Steps 1..K-1 in a single CUDA graph.
+        if (
+            self._unified_mtp_graph_enabled
+            and self.can_reuse_target_attn_metadata
+            and not dummy_run
+            and not is_profile
+            and not skip_attn_for_dummy_run
+            and input_hidden_states is None
+            and mm_inputs is None
+            and self.pcp_manager is None
+            and self.dp_size == 1
+            and self.eplb_state is None
+            and self.supports_decode_metadata_update
+            and num_speculative_tokens == self.num_speculative_steps
+            and num_speculative_tokens > 1
+            and prefill_batch_desc.cg_mode == CUDAGraphMode.FULL
+            and prefill_batch_desc.num_reqs == num_reqs
+            and prefill_batch_desc.uniform_token_count
+            == self.num_speculative_steps + 1
+            and prefill_batch_desc.num_active_loras == 0
+            and prefill_batch_desc.num_ubatches == 1
+            and self.prefill_cudagraph_manager is not None
+            and (
+                unified_graph := self.prefill_cudagraph_manager.unified_graphs.get(
+                    num_reqs
+                )
+            )
+            is not None
+        ):
+            unified_graph.replay()
+            return self.draft_tokens[:num_reqs]
 
         if not skip_attn_for_dummy_run:
             attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
@@ -556,6 +747,13 @@ def _prepare_prefill_inputs_kernel(
     num_sampled_ptr,
     num_rejected_ptr,
     is_padding_ptr,
+    dst_idx_mapping_ptr,
+    dst_temp_ptr,
+    dst_seeds_ptr,
+    src_temp_ptr,
+    src_seeds_ptr,
+    decode_base_seq_lens_ptr,
+    is_dummy_run,
     num_tokens_padded,
     query_start_loc_ptr,
     seq_lens_ptr,
@@ -565,6 +763,27 @@ def _prepare_prefill_inputs_kernel(
 ):
     req_idx = tl.program_id(0)
     num_reqs = tl.num_programs(0)
+    if req_idx == 0 and dst_idx_mapping_ptr is not None:
+        neg_one = tl.full((BLOCK_SIZE,), -1, dtype=tl.int64)
+        for i in range(0, max_num_reqs, BLOCK_SIZE):
+            block = i + tl.arange(0, BLOCK_SIZE)
+            mask = block < max_num_reqs
+            t_val = tl.load(src_temp_ptr + block, mask=mask, other=0.0)
+            s_val = tl.load(src_seeds_ptr + block, mask=mask, other=0)
+            tl.store(dst_temp_ptr + block, t_val, mask=mask)
+            tl.store(dst_seeds_ptr + block, s_val, mask=mask)
+            if is_dummy_run != 0:
+                tl.store(dst_idx_mapping_ptr + block, neg_one, mask=mask)
+            else:
+                in_req = block < num_reqs
+                idx_val = tl.load(
+                    idx_mapping_ptr + block, mask=in_req, other=-1
+                ).to(tl.int64)
+                tl.store(
+                    dst_idx_mapping_ptr + block,
+                    tl.where(in_req, idx_val, neg_one),
+                    mask=mask,
+                )
     # -1 marks rows the drafter must not act on (e.g. dummy runs); clamp so
     # the request-state reads below stay in bounds.
     req_state_idx = tl.maximum(tl.load(idx_mapping_ptr + req_idx), 0)
@@ -577,6 +796,8 @@ def _prepare_prefill_inputs_kernel(
     # Get the true query length and next token after accounting for rejected tokens.
     num_rejected = tl.load(num_rejected_ptr + req_idx)
     query_len -= num_rejected
+    if decode_base_seq_lens_ptr is not None:
+        tl.store(decode_base_seq_lens_ptr + req_idx, seq_len - num_rejected)
 
     # Mark real query rows as non-padding and rejected-tail rows as padding.
     if is_padding_ptr is not None:
@@ -656,6 +877,11 @@ def _prepare_prefill_inputs_kernel(
             block = i + tl.arange(0, BLOCK_SIZE)
             mask = block < max_num_reqs
             tl.store(last_token_indices_ptr + block, 0, mask=mask)
+        if decode_base_seq_lens_ptr is not None:
+            for i in range(num_reqs, max_num_reqs, BLOCK_SIZE):
+                block = i + tl.arange(0, BLOCK_SIZE)
+                mask = block < max_num_reqs
+                tl.store(decode_base_seq_lens_ptr + block, 0, mask=mask)
 
 
 def prepare_prefill_inputs(
@@ -676,6 +902,13 @@ def prepare_prefill_inputs(
     is_padding: torch.Tensor | None = None,
     num_tokens_padded: int = 0,
     mask_non_final: bool = False,
+    dst_idx_mapping: torch.Tensor | None = None,
+    dst_temperature: torch.Tensor | None = None,
+    dst_seeds: torch.Tensor | None = None,
+    src_temperature: torch.Tensor | None = None,
+    src_seeds: torch.Tensor | None = None,
+    decode_base_seq_lens: torch.Tensor | None = None,
+    dummy_run: bool = False,
 ) -> torch.Tensor:
     num_reqs = input_batch.num_reqs
     _prepare_prefill_inputs_kernel[(num_reqs,)](
@@ -693,6 +926,13 @@ def prepare_prefill_inputs(
         num_sampled,
         num_rejected,
         is_padding,
+        dst_idx_mapping,
+        dst_temperature,
+        dst_seeds,
+        src_temperature,
+        src_seeds,
+        decode_base_seq_lens,
+        1 if dummy_run else 0,
         num_tokens_padded,
         input_batch.query_start_loc,
         input_batch.seq_lens,
@@ -701,6 +941,57 @@ def prepare_prefill_inputs(
         MASK_NON_FINAL=mask_non_final,
     )
     return last_token_indices
+
+
+@triton.jit
+def _prepare_decode_inputs_from_base_kernel(
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    base_seq_lens_ptr,
+    idx_mapping_ptr,
+    input_ids_ptr,
+    positions_ptr,
+    sample_src_positions_ptr,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    max_model_len_ptr,
+    max_num_reqs,
+    BLOCK_SIZE: tl.constexpr,
+    ADVANCE_DRAFT_POSITIONS: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    num_reqs = tl.num_programs(0) - 1
+    if req_idx == num_reqs:
+        for i in range(0, max_num_reqs + 1, BLOCK_SIZE):
+            block = i + tl.arange(0, BLOCK_SIZE)
+            q = tl.where(block < num_reqs, block, num_reqs)
+            mask = block < max_num_reqs + 1
+            tl.store(query_start_loc_ptr + block, q, mask=mask)
+        for i in range(req_idx, max_num_reqs, BLOCK_SIZE):
+            block = i + tl.arange(0, BLOCK_SIZE)
+            mask = block < max_num_reqs
+            tl.store(seq_lens_ptr + block, 0, mask=mask)
+        return
+
+    draft_token = tl.load(draft_tokens_ptr + req_idx * draft_tokens_stride)
+    tl.store(input_ids_ptr + req_idx, draft_token)
+
+    sample_position = tl.load(sample_src_positions_ptr + req_idx)
+    tl.store(sample_src_positions_ptr + req_idx, sample_position + 1)
+
+    is_valid = tl.load(idx_mapping_ptr + req_idx) >= 0
+    if not is_valid:
+        tl.store(seq_lens_ptr + req_idx, 0)
+        return
+
+    seq_len = tl.load(base_seq_lens_ptr + req_idx)
+    if ADVANCE_DRAFT_POSITIONS:
+        max_model_len = tl.load(max_model_len_ptr)
+        position = tl.load(positions_ptr + req_idx)
+        position = tl.minimum(position + 1, max_model_len - 1)
+        tl.store(positions_ptr + req_idx, position)
+        seq_len = tl.minimum(seq_len + 1, max_model_len)
+    tl.store(seq_lens_ptr + req_idx, seq_len)
 
 
 @triton.jit

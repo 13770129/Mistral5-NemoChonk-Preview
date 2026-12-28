@@ -5,7 +5,12 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from vllm.compilation.counter import compilation_counter
+from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.parallel_state import graph_capture
+from vllm.model_executor.offloader.base import get_offloader
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -33,6 +38,14 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
     the batch descriptor being captured. Reusing metadata built during an
     earlier capture would execute kernels with stale buffer contents.
     """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.unified_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+
+    def release_graphs(self) -> None:
+        self.unified_graphs.clear()
+        super().release_graphs()
 
     def specialize_spec_tokens(
         self, desc: BatchExecutionDescriptor, num_speculative_tokens: int
@@ -121,3 +134,39 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             )
 
         super().capture(create_forward_fn, progress_bar_desc)
+
+    @torch.inference_mode()
+    def capture_unified(
+        self,
+        num_reqs_list: list[int],
+        create_unified_fn: Callable[[int], Callable[[CUDAGraphMode], None]],
+        reset_fn: Callable[[], None],
+    ) -> None:
+        """Capture 1-graph fused MTP (prefill + compact + decode steps) per
+        exact `num_reqs` into the shared CUDA graph pool."""
+        if not num_reqs_list or self.cudagraph_mode == CUDAGraphMode.NONE:
+            return
+        try:
+            with graph_capture(self.device) as context:
+                self.capture_stream = context.stream
+                for num_reqs in num_reqs_list:
+                    # Warmup eagerly with CUDAGraphMode.NONE (matching
+                    # CudaGraphManager._warmup_for_capture) before capturing.
+                    reset_fn()
+                    warm_fn = create_unified_fn(num_reqs)
+                    warm_fn(CUDAGraphMode.NONE)
+                    # Prepare fresh metadata & reset draft step for capture.
+                    reset_fn()
+                    cap_fn = create_unified_fn(num_reqs)
+                    graph = torch.cuda.CUDAGraph()
+                    get_offloader().sync_prev_onload()
+                    with (
+                        capture_pool(self.pool, self.vllm_config) as pool,
+                        torch.cuda.graph(graph, pool, stream=current_stream()),
+                    ):
+                        cap_fn(CUDAGraphMode.FULL)
+                        get_offloader().join_after_forward()
+                    self.unified_graphs[num_reqs] = graph
+                    compilation_counter.num_cudagraph_captured += 1
+        finally:
+            reset_fn()

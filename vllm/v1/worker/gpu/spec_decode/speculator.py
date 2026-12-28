@@ -663,7 +663,18 @@ class DraftModelSpeculator(BaseSpeculator):
         ):
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
-        logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+        row_max_ord: torch.Tensor | None = None
+        if (
+            self.use_exact_ze
+            and self.draft_watermarker is None
+            and self.use_draft_min_p
+            and hasattr(self.model, "compute_logits_with_row_max")
+        ):
+            logits, row_max_ord = self.model.compute_logits_with_row_max(
+                hidden_states
+            )
+        else:
+            logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(
                 logits,
@@ -690,6 +701,8 @@ class DraftModelSpeculator(BaseSpeculator):
                 use_fp64=self.use_fp64_gumbel,
                 min_p=(self.min_p if self.use_draft_min_p else None),
                 temp_scale=self.draft_rheo_alpha,
+                row_max=row_max_ord,
+                row_max_is_ordered=(row_max_ord is not None),
             )
         elif draft_logits is not None:
             sampled = gumbel_sample(

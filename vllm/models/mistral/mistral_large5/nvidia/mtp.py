@@ -582,6 +582,36 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                                         indices: torch.Tensor | None) -> None:
         self.model.set_kv_only_last_token_indices(indices)
 
+    def compute_logits_with_row_max(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Compute draft logits and optional fused ordered-int32 per-row max."""
+        int4_w = getattr(self.lm_head, "_draft_int4_weight", None)
+        if int4_w is not None:
+            cap = self.draft_vocab_cap
+            expected_n = cap or getattr(
+                self.logits_processor, "vocab_size", int4_w.N
+            )
+            sc = self.logits_processor.soft_cap
+            head_dtype = self.logits_processor.head_dtype
+            if (
+                expected_n <= int4_w.N
+                and sc is None
+                and (head_dtype is None or head_dtype == torch.bfloat16)
+            ):
+                from vllm.models.mistral.mistral_large5.nvidia.sm86_int4_lm_head import (  # noqa: E501
+                    int4_g128_linear,
+                )
+
+                logits, row_max_ord = int4_g128_linear(
+                    hidden_states,
+                    int4_w,
+                    n_rows=expected_n,
+                    return_row_max_ordered=True,
+                )
+                return logits, row_max_ord
+        return self.compute_logits(hidden_states), None
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         int4_w = getattr(self.lm_head, "_draft_int4_weight", None)
         if int4_w is not None:

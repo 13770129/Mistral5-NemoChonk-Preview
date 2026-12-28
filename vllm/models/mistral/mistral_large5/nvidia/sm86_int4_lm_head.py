@@ -110,6 +110,18 @@ def _load_or_build_lib() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.sm86_int4_g128_gemv.restype = ctypes.c_int
+    lib.sm86_int4_g128_gemv_rowmax.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.sm86_int4_g128_gemv_rowmax.restype = ctypes.c_int
     _LIB = lib
     return lib
 
@@ -188,13 +200,35 @@ def dequantize_int4_g128(int4_w: Int4G128Weight) -> torch.Tensor:
     return (w_q * int4_w.scales.float().unsqueeze(-1)).view(int4_w.N, int4_w.K)
 
 
+def encode_f32_to_ordered_i32(vals: torch.Tensor) -> torch.Tensor:
+    """Bit-exact inverse of `decode_ordered_i32_to_f32` (matches CUDA kernel)."""
+    f = vals.to(torch.float32).contiguous()
+    bits = f.view(torch.int32)
+    is_nan = torch.isnan(f)
+    ord_bits = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+    return torch.where(is_nan, torch.full_like(ord_bits, 0x7FC00000), ord_bits)
+
+
+def decode_ordered_i32_to_f32(ord_bits: torch.Tensor) -> torch.Tensor:
+    """Decode ordered int32 values produced by `sm86_int4_g128_gemv_rowmax`."""
+    b = ord_bits.to(torch.int32).contiguous()
+    f_bits = b ^ ((b >> 31) & 0x7FFFFFFF)
+    return f_bits.view(torch.float32)
+
+
 def int4_g128_linear(
     x: torch.Tensor,
     int4_w: Int4G128Weight,
     *,
     n_rows: int | None = None,
-) -> torch.Tensor:
-    """Compute `x @ dequant(int4_w[:n_rows]).T` in BF16 (CUDA-graph safe)."""
+    return_row_max_ordered: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Compute `x @ dequant(int4_w[:n_rows]).T` in BF16 (CUDA-graph safe).
+
+    When `return_row_max_ordered=True`, also returns the bit-exact BF16-rounded
+    per-row maximum encoded as ordered `int32` (`(*orig_shape[:-1],)`), fused
+    into the GEMV kernel with zero extra kernel launches.
+    """
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1]).contiguous()
     if x2d.dtype != torch.bfloat16:
@@ -204,16 +238,48 @@ def int4_g128_linear(
         raise ValueError(f"K mismatch: x has {k}, weight has {int4_w.K}")
     n = int4_w.N if n_rows is None else min(n_rows, int4_w.N)
     if m == 0 or n == 0:
-        return torch.empty((*orig_shape[:-1], n), dtype=torch.bfloat16, device=x.device)
+        out = torch.empty(
+            (*orig_shape[:-1], n), dtype=torch.bfloat16, device=x.device
+        )
+        if return_row_max_ordered:
+            rm = torch.full(
+                orig_shape[:-1],
+                -2139095041,  # 0x807FFFFF == ordered(-inf)
+                dtype=torch.int32,
+                device=x.device,
+            )
+            return out, rm
+        return out
 
     if not x2d.is_cuda:
         w_ref = dequantize_int4_g128(int4_w)[:n]
         out = (x2d.float() @ w_ref.T).to(torch.bfloat16)
-        return out.view(*orig_shape[:-1], n)
+        out_view = out.view(*orig_shape[:-1], n)
+        if return_row_max_ordered:
+            rm = encode_f32_to_ordered_i32(out.float().max(dim=-1).values)
+            return out_view, rm.view(*orig_shape[:-1])
+        return out_view
 
     lib = _load_or_build_lib()
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x2d.device)
     stream = torch.cuda.current_stream(x2d.device).cuda_stream
+    if return_row_max_ordered:
+        rm = torch.empty((m,), dtype=torch.int32, device=x2d.device)
+        rc = lib.sm86_int4_g128_gemv_rowmax(
+            ctypes.c_void_p(x2d.data_ptr()),
+            ctypes.c_void_p(int4_w.qweight.data_ptr()),
+            ctypes.c_void_p(int4_w.scales.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_void_p(rm.data_ptr()),
+            int(m),
+            int(n),
+            int(k),
+            ctypes.c_void_p(stream),
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm86_int4_g128_gemv_rowmax failed with rc={rc}")
+        return out.view(*orig_shape[:-1], n), rm.view(*orig_shape[:-1])
+
     rc = lib.sm86_int4_g128_gemv(
         ctypes.c_void_p(x2d.data_ptr()),
         ctypes.c_void_p(int4_w.qweight.data_ptr()),

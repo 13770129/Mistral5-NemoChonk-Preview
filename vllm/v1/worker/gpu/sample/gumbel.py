@@ -238,6 +238,7 @@ def gumbel_block_argmax(
     min_p_ptr=None,
     row_max_ptr=None,
     HAS_MIN_P: tl.constexpr = False,
+    ROW_MAX_ORDERED: tl.constexpr = False,
     TEMP_SCALE: tl.constexpr = 1.0,
     HAS_TEMP_SCALE: tl.constexpr = False,
 ):
@@ -285,7 +286,14 @@ def gumbel_block_argmax(
             min_p_ptr + req_state_idx, mask=is_valid_req, other=0.0
         ).to(tl.float32)
         if temp != 0.0 and mp > 0.0:
-            r_max = tl.load(row_max_ptr + token_idx).to(tl.float32)
+            if ROW_MAX_ORDERED:
+                u = tl.load(row_max_ptr + token_idx).to(tl.uint32, bitcast=True)
+                flip = tl.where(
+                    (u & 0x80000000) != 0, 0x7FFFFFFF, 0x00000000
+                ).to(tl.uint32)
+                r_max = (u ^ flip).to(tl.float32, bitcast=True)
+            else:
+                r_max = tl.load(row_max_ptr + token_idx).to(tl.float32)
             thresh = r_max + temp * tl.log(tl.minimum(mp, 1.0))
             logits = tl.where(logits < thresh, float("-inf"), logits)
     return gumbel_noised_argmax(
@@ -334,6 +342,7 @@ def _gumbel_sample_kernel(
     PER_TOKEN_COL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_MIN_P: tl.constexpr,
+    ROW_MAX_ORDERED: tl.constexpr,
     TEMP_SCALE: tl.constexpr,
     HAS_TEMP_SCALE: tl.constexpr,
 ):
@@ -376,6 +385,7 @@ def _gumbel_sample_kernel(
         min_p_ptr=min_p_ptr,
         row_max_ptr=row_max_ptr,
         HAS_MIN_P=HAS_MIN_P,
+        ROW_MAX_ORDERED=ROW_MAX_ORDERED,
         TEMP_SCALE=TEMP_SCALE,
         HAS_TEMP_SCALE=HAS_TEMP_SCALE,
     )
@@ -431,6 +441,8 @@ def gumbel_sample(
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
     min_p: torch.Tensor | None = None,  # [max_num_reqs]
     temp_scale: float = 1.0,
+    row_max: torch.Tensor | None = None,  # [num_tokens] float32 or ordered int32
+    row_max_is_ordered: bool = False,
 ) -> torch.Tensor:
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
@@ -438,10 +450,16 @@ def gumbel_sample(
     if logits_cache_col is not None:
         logits_cache_col = logits_cache_col.contiguous()
     num_tokens, vocab_size = logits.shape
-    row_max = None
+    use_ordered_rm = False
     if min_p is not None:
         min_p = min_p.contiguous()
-        row_max = logits.max(dim=-1).values.to(torch.float32)
+        if row_max is None:
+            row_max = logits.max(dim=-1).values.to(torch.float32)
+        else:
+            row_max = row_max.contiguous()
+            use_ordered_rm = bool(row_max_is_ordered)
+    else:
+        row_max = None
     # With a bias, the kernel caches the biased logits it samples from.
     assert bias is None or logits_cache_source is None
     if logits_cache is not None:
@@ -469,7 +487,18 @@ def gumbel_sample(
         raise ValueError("logits_cache_source requires logits_cache")
     if logits_cache_source is not None and logits_cache_source.stride(-1) != 1:
         logits_cache_source = logits_cache_source.contiguous()
-    BLOCK_SIZE = 1024
+    # Fit 131K draft vocab into 64 blocks (1 wave on 82-SM RTX 3090) when no
+    # cache/bias/fp64 increases register pressure.
+    BLOCK_SIZE = (
+        2048
+        if (
+            logits_cache is None
+            and bias is None
+            and not use_fp64
+            and vocab_size >= 4096
+        )
+        else 1024
+    )
     num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
     local_argmax = logits.new_empty(num_tokens, num_blocks, dtype=torch.int64)
     local_max_dtype = torch.float64 if use_fp64 else torch.float32
@@ -509,6 +538,7 @@ def gumbel_sample(
         PER_TOKEN_COL=per_token_col,
         HAS_BIAS=bias is not None,
         HAS_MIN_P=min_p is not None,
+        ROW_MAX_ORDERED=use_ordered_rm,
         TEMP_SCALE=float(temp_scale),
         HAS_TEMP_SCALE=float(temp_scale) != 1.0,
     )

@@ -7,7 +7,9 @@ from __future__ import annotations
 import torch
 
 from vllm.models.mistral.mistral_large5.nvidia.sm86_int4_lm_head import (
+    decode_ordered_i32_to_f32,
     dequantize_int4_g128,
+    encode_f32_to_ordered_i32,
     int4_g128_linear,
     quantize_bf16_to_int4_g128,
 )
@@ -80,3 +82,63 @@ def test_mtp_compute_logits_dispatches_draft_int4_and_soft_cap() -> None:
     ref = (30.0 * torch.tanh(ref / 30.0)).to(torch.bfloat16)
     assert out is not None and out.shape == (2, 48)
     assert torch.equal(out, ref)
+
+    # With soft_cap set, compute_logits_with_row_max must NOT return raw row_max.
+    out_sc, rm_sc = mtp.compute_logits_with_row_max(x)
+    assert out_sc is not None and rm_sc is None
+    assert torch.equal(out_sc, ref)
+
+    # Without soft_cap, compute_logits_with_row_max returns fused ordered row_max.
+    mtp.logits_processor.soft_cap = None
+    out_no_sc, rm_ord = mtp.compute_logits_with_row_max(x)
+    assert out_no_sc is not None and rm_ord is not None
+    assert rm_ord.dtype == torch.int32 and rm_ord.shape == (2,)
+    assert torch.equal(
+        decode_ordered_i32_to_f32(rm_ord),
+        out_no_sc.float().max(dim=-1).values,
+    )
+
+
+def test_ordered_i32_bijection_and_monotonicity() -> None:
+    vals = torch.tensor(
+        [
+            float("-inf"),
+            -3.3895314e38,  # most negative finite BF16
+            -100.5,
+            -1.0,
+            -1e-6,
+            -0.0,
+            0.0,
+            1e-6,
+            1.0,
+            100.5,
+            3.3895314e38,
+            float("inf"),
+        ],
+        dtype=torch.float32,
+    )
+    enc = encode_f32_to_ordered_i32(vals)
+    # Strictly increasing in signed int32 across the entire float32 line.
+    assert (enc[1:] > enc[:-1]).all()
+    dec = decode_ordered_i32_to_f32(enc)
+    assert torch.equal(dec.view(torch.int32), vals.view(torch.int32))
+    # 0x80808080 memset sentinel is strictly below most negative finite BF16.
+    sentinel = torch.tensor([-2139062144], dtype=torch.int32)
+    assert sentinel.item() < enc[1].item()
+    # NaN encodes above +inf so atomicMax propagates NaN.
+    nan_enc = encode_f32_to_ordered_i32(torch.tensor([float("nan")]))
+    assert nan_enc.item() > enc[-1].item()
+
+
+def test_int4_g128_linear_return_row_max_ordered_cpu() -> None:
+    torch.manual_seed(7)
+    w = torch.randn(31, 256, dtype=torch.bfloat16) * 0.1
+    q = quantize_bf16_to_int4_g128(w)
+    for m in (1, 2, 4, 7):
+        x = torch.randn(m, 256, dtype=torch.bfloat16)
+        out, rm_ord = int4_g128_linear(x, q, return_row_max_ordered=True)
+        assert rm_ord.dtype == torch.int32 and rm_ord.shape == (m,)
+        assert torch.equal(
+            decode_ordered_i32_to_f32(rm_ord),
+            out.float().max(dim=-1).values,
+        )

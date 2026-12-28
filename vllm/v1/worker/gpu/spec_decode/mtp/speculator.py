@@ -50,6 +50,43 @@ def _mark_onehot_draft_rows_kernel(
         tl.store(onehot_ptr + row + k, flag.to(tl.int32))
 
 
+@triton.jit
+def _merge_suffix_drafts_inplace_kernel(
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    suffix_drafts_ptr,
+    suffix_drafts_stride,
+    match_lens_ptr,
+    num_valid_ptr,
+    use_suffix_out_ptr,
+    suffix_valid_k_out_ptr,
+    threshold,
+    n_steps,
+):
+    """Fused in-place per-slot suffix draft merge (replaces 9 PyTorch ops)."""
+    req_idx = tl.program_id(0)
+    match_len = tl.load(match_lens_ptr + req_idx)
+    num_valid = tl.load(num_valid_ptr + req_idx)
+    use = match_len >= threshold
+    tl.store(use_suffix_out_ptr + req_idx, use)
+    if suffix_valid_k_out_ptr is not None:
+        tl.store(
+            suffix_valid_k_out_ptr + req_idx,
+            tl.where(use, num_valid, 0).to(tl.int32),
+        )
+    if not use:
+        return
+    d_row = req_idx * draft_tokens_stride
+    s_row = req_idx * suffix_drafts_stride
+    k = 0
+    while k < n_steps:
+        if k < num_valid:
+            tok = tl.load(suffix_drafts_ptr + s_row + k)
+            tok = tl.maximum(tok, 0)
+            tl.store(draft_tokens_ptr + d_row + k, tok)
+        k += 1
+
+
 class MTPSpeculator(TargetDependentARSpeculator):
 
     @staticmethod
@@ -142,6 +179,12 @@ class MTPSpeculator(TargetDependentARSpeculator):
             self._d2h_stream = None
         self.suffix_speculator = None
         self._bridge_mask = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
+        self._use_suffix_buf = torch.zeros(
+            self.max_num_reqs, dtype=torch.bool, device=device
+        )
+        self._suffix_valid_k_buf = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
         if os.environ.get("VLLM_MTP_SUFFIX_HYBRID") == "1":
@@ -415,37 +458,65 @@ class MTPSpeculator(TargetDependentARSpeculator):
         suffix_valid_k = None
         bridged = None
         if suffix is not None and not dummy_run and not is_profile and n > 0:
-            use_suffix = (
-                suffix.match_lens[:num_reqs]
-                >= self.suffix_match_threshold
-            )
-            suffix_valid_k = torch.where(
-                use_suffix, suffix.num_valid[:num_reqs], 0
-            ).to(torch.int32)
-            draft_tokens[:num_reqs, :n], valid_slots = (
-                self._merge_suffix_drafts(
-                    draft_tokens, suffix, num_reqs, n, use_suffix
-                )
-            )
-            if (
+            need_conf = (
                 getattr(self, "enable_adaptive_verification", False)
                 and hasattr(self, "draft_token_confidence_probs")
                 and hasattr(suffix, "draft_token_confidence_probs")
-            ):
-                # Elementwise, sync-free merge: matched suffix rows take their
-                # learned per-slot confidences; other rows keep their own.
-                # The MTP tail is zeroed for non-suffix rows below.
-                conf = self.draft_token_confidence_probs[:num_reqs, :n]
-                suffix_conf = suffix.draft_token_confidence_probs[
-                    :num_reqs, :n
-                ].to(conf.dtype)
-                conf.copy_(torch.where(valid_slots, suffix_conf, conf))
-                if n_mtp < n:
-                    self.draft_token_confidence_probs[:num_reqs, n_mtp:n].mul_(
-                        valid_slots[:, n_mtp:n].to(
-                            self.draft_token_confidence_probs.dtype
-                        )
+            )
+            if not need_conf and draft_tokens.is_cuda:
+                use_suffix = self._use_suffix_buf[:num_reqs]
+                need_valid_k = (
+                    self.draft_logits is not None
+                    and self.draft_logits.onehot is not None
+                    and not self.use_exact_ze
+                )
+                suffix_valid_k = (
+                    self._suffix_valid_k_buf[:num_reqs]
+                    if need_valid_k
+                    else None
+                )
+                _merge_suffix_drafts_inplace_kernel[(num_reqs,)](
+                    draft_tokens,
+                    draft_tokens.stride(0),
+                    suffix.drafts,
+                    suffix.drafts.stride(0),
+                    suffix.match_lens,
+                    suffix.num_valid,
+                    use_suffix,
+                    suffix_valid_k,
+                    self.suffix_match_threshold,
+                    n,
+                )
+            else:
+                use_suffix = (
+                    suffix.match_lens[:num_reqs]
+                    >= self.suffix_match_threshold
+                )
+                suffix_valid_k = torch.where(
+                    use_suffix, suffix.num_valid[:num_reqs], 0
+                ).to(torch.int32)
+                draft_tokens[:num_reqs, :n], valid_slots = (
+                    self._merge_suffix_drafts(
+                        draft_tokens, suffix, num_reqs, n, use_suffix
                     )
+                )
+                if need_conf:
+                    # Elementwise, sync-free merge: matched suffix rows take their
+                    # learned per-slot confidences; other rows keep their own.
+                    # The MTP tail is zeroed for non-suffix rows below.
+                    conf = self.draft_token_confidence_probs[:num_reqs, :n]
+                    suffix_conf = suffix.draft_token_confidence_probs[
+                        :num_reqs, :n
+                    ].to(conf.dtype)
+                    conf.copy_(torch.where(valid_slots, suffix_conf, conf))
+                    if n_mtp < n:
+                        self.draft_token_confidence_probs[
+                            :num_reqs, n_mtp:n
+                        ].mul_(
+                            valid_slots[:, n_mtp:n].to(
+                                self.draft_token_confidence_probs.dtype
+                            )
+                        )
             if (
                 self._draft_bridge_enabled
                 and self._req_states is not None
