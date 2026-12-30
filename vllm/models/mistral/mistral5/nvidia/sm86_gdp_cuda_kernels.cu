@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace {
 
@@ -81,6 +82,77 @@ __device__ __forceinline__ float4 load_vec4_f32(const IO_T* ptr) {
     }
     return make_float4(to_f32(ptr[0]), to_f32(ptr[1]), to_f32(ptr[2]),
                        to_f32(ptr[3]));
+}
+
+template <typename IO_T>
+__device__ __forceinline__ float2 load_vec2_f32(const IO_T* ptr) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0u) {
+        const uint32_t raw = *reinterpret_cast<const uint32_t*>(ptr);
+        IO_T e[2];
+        std::memcpy(e, &raw, sizeof(raw));
+        return make_float2(to_f32(e[0]), to_f32(e[1]));
+    }
+    return make_float2(to_f32(ptr[0]), to_f32(ptr[1]));
+}
+
+template <typename IO_T>
+__device__ __forceinline__ void store_vec2_f32(IO_T* ptr, float a, float b) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0u) {
+        IO_T e[2] = {from_f32<IO_T>(a), from_f32<IO_T>(b)};
+        uint32_t raw;
+        std::memcpy(&raw, e, sizeof(raw));
+        *reinterpret_cast<uint32_t*>(ptr) = raw;
+    } else {
+        ptr[0] = from_f32<IO_T>(a);
+        ptr[1] = from_f32<IO_T>(b);
+    }
+}
+
+// 1 warp (32 threads) per (row, group) for group_size == 64 (2 elems/lane).
+// Matches FLA layernorm_guard rmsnorm_fn (activation="silu", bias=None)
+// without allocating/writing unused training rstd.
+template <typename IO_T, bool NORM_BEFORE_GATE>
+__global__ void rmsnorm_gated_g64_kernel(
+    const IO_T* __restrict__ X,
+    const IO_T* __restrict__ Z,
+    const IO_T* __restrict__ W,
+    IO_T* __restrict__ Y,
+    int64_t stride_x_row,
+    int64_t stride_z_row,
+    int64_t stride_y_row,
+    int64_t stride_w_group,
+    float eps
+) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int64_t grp = static_cast<int64_t>(blockIdx.y);
+    const int lane2 = static_cast<int>(threadIdx.x) << 1;
+    const int64_t col = grp * 64 + lane2;
+
+    const float2 xv = load_vec2_f32(X + row * stride_x_row + col);
+    const float2 zv = load_vec2_f32(Z + row * stride_z_row + col);
+    const float2 wv = load_vec2_f32(W + grp * stride_w_group + lane2);
+
+    const float s0 = zv.x * __fdiv_rn(1.0f, 1.0f + expf(-zv.x));
+    const float s1 = zv.y * __fdiv_rn(1.0f, 1.0f + expf(-zv.y));
+
+    float x0 = xv.x;
+    float x1 = xv.y;
+    if constexpr (!NORM_BEFORE_GATE) {
+        x0 *= s0;
+        x1 *= s1;
+    }
+
+    const float sum_sq = warp_sum_f32(x0 * x0 + x1 * x1);
+    const float rstd = rsqrtf(sum_sq * (1.0f / 64.0f) + eps);
+
+    float y0 = (x0 * rstd) * wv.x;
+    float y1 = (x1 * rstd) * wv.y;
+    if constexpr (NORM_BEFORE_GATE) {
+        y0 *= s0;
+        y1 *= s1;
+    }
+
+    store_vec2_f32(Y + row * stride_y_row + col, y0, y1);
 }
 
 template <typename IO_T, int V_PER_CTA, bool IS_SPEC, bool HAS_LOWER_BOUND>
@@ -402,6 +474,67 @@ int sm86_gdp_decode_launch(
             qsl_i64, nat_i64, stream);
     }
     return -1;
+}
+
+int sm86_rmsnorm_gated_g64_launch(
+    const void* X,
+    const void* Z,
+    const void* W,
+    void* Y,
+    int64_t stride_x_row,
+    int64_t stride_z_row,
+    int64_t stride_y_row,
+    int64_t stride_w_group,
+    int M,
+    int ngroups,
+    float eps,
+    int io_dtype,
+    int norm_before_gate,
+    void* cuda_stream
+) {
+    if (M <= 0 || ngroups <= 0) return 0;
+    const dim3 grid(static_cast<unsigned int>(M),
+                    static_cast<unsigned int>(ngroups), 1u);
+    const dim3 block(32u, 1u, 1u);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+    if (io_dtype == 1) {
+        if (norm_before_gate != 0) {
+            rmsnorm_gated_g64_kernel<__nv_bfloat16, true>
+                <<<grid, block, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(X),
+                    reinterpret_cast<const __nv_bfloat16*>(Z),
+                    reinterpret_cast<const __nv_bfloat16*>(W),
+                    reinterpret_cast<__nv_bfloat16*>(Y), stride_x_row,
+                    stride_z_row, stride_y_row, stride_w_group, eps);
+        } else {
+            rmsnorm_gated_g64_kernel<__nv_bfloat16, false>
+                <<<grid, block, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(X),
+                    reinterpret_cast<const __nv_bfloat16*>(Z),
+                    reinterpret_cast<const __nv_bfloat16*>(W),
+                    reinterpret_cast<__nv_bfloat16*>(Y), stride_x_row,
+                    stride_z_row, stride_y_row, stride_w_group, eps);
+        }
+    } else if (io_dtype == 2) {
+        if (norm_before_gate != 0) {
+            rmsnorm_gated_g64_kernel<__half, true><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const __half*>(X),
+                reinterpret_cast<const __half*>(Z),
+                reinterpret_cast<const __half*>(W),
+                reinterpret_cast<__half*>(Y), stride_x_row, stride_z_row,
+                stride_y_row, stride_w_group, eps);
+        } else {
+            rmsnorm_gated_g64_kernel<__half, false><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const __half*>(X),
+                reinterpret_cast<const __half*>(Z),
+                reinterpret_cast<const __half*>(W),
+                reinterpret_cast<__half*>(Y), stride_x_row, stride_z_row,
+                stride_y_row, stride_w_group, eps);
+        }
+    } else {
+        return -1;
+    }
+    return static_cast<int>(cudaGetLastError());
 }
 
 }  // extern "C"

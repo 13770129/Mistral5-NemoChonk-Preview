@@ -18,6 +18,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, tldevice, triton
+from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
@@ -69,19 +70,19 @@ def _load_or_build_cuda_lib() -> ctypes.CDLL | None:
         src_dir = Path(__file__).resolve().parent
         cu_src = src_dir / "sm86_gdp_cuda_kernels.cu"
         digest = hashlib.sha256(cu_src.read_bytes()).hexdigest()[:12]
+        cc_major, cc_minor = torch.cuda.get_device_capability()
+        arch = f"sm_{cc_major}{cc_minor}"
         cache_dir = (
             Path(os.getenv("VLLM_CACHE_ROOT", os.path.expanduser("~/.cache/vllm")))
             / "sm86_gdp_cuda"
         )
         cache_dir.mkdir(parents=True, exist_ok=True)
-        so_path = cache_dir / f"libsm86_gdp_cuda_{digest}.so"
+        so_path = cache_dir / f"libsm86_gdp_cuda_{arch}_{digest}.so"
         if not so_path.exists():
             nvcc = _find_nvcc()
             if nvcc is None:
                 raise RuntimeError("nvcc not found; cannot build sm86_gdp_cuda")
-            cc_major, cc_minor = torch.cuda.get_device_capability()
-            arch = f"sm_{cc_major}{cc_minor}"
-            tmp_so = cache_dir / f"libsm86_gdp_cuda_{digest}_{os.getpid()}.so"
+            tmp_so = cache_dir / f"libsm86_gdp_cuda_{arch}_{digest}_{os.getpid()}.so"
             logger.info(
                 "Compiling SM86 native CUDA GDP decode kernel (%s) -> %s",
                 arch,
@@ -140,6 +141,23 @@ def _load_or_build_cuda_lib() -> ctypes.CDLL | None:
             ctypes.c_void_p,
         ]
         lib.sm86_gdp_decode_launch.restype = ctypes.c_int
+        lib.sm86_rmsnorm_gated_g64_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.sm86_rmsnorm_gated_g64_launch.restype = ctypes.c_int
         _CUDA_LIB = lib
         return lib
     except Exception as exc:
@@ -467,3 +485,105 @@ def gdp_decode_fused(
         num_warps=1,
         num_stages=3,
     )
+
+
+def use_sm86_rmsnorm_gated_cuda() -> bool:
+    return os.environ.get("VLLM_SM86_RMSNORM_GATED_CUDA", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _mistral5_sm86_rmsnorm_gated(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int,
+    norm_before_gate: bool,
+) -> torch.Tensor:
+    if (
+        use_sm86_rmsnorm_gated_cuda()
+        and group_size == 64
+        and x.is_cuda
+        and z.is_cuda
+        and weight.is_cuda
+        and z.device == x.device
+        and weight.device == x.device
+        and x.ndim == 2
+        and z.shape == x.shape
+        and x.dtype == z.dtype == weight.dtype
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.stride(-1) == 1
+        and z.stride(-1) == 1
+        and weight.ndim == 1
+        and weight.stride(0) == 1
+        and x.shape[1] % 64 == 0
+        and weight.numel() in (x.shape[1], 64)
+    ):
+        m, n = x.shape
+        ngroups = n // 64
+        if m == 0 or ngroups == 0:
+            return x.new_empty(x.shape)
+        if m <= 2_147_483_647 and ngroups <= 65535:
+            with torch.accelerator.device_index(x.device.index):
+                lib = _load_or_build_cuda_lib()
+                if lib is not None:
+                    out = x.new_empty(x.shape)
+                    stride_w_group = 64 if weight.numel() == n else 0
+                    stream = torch.cuda.current_stream(x.device).cuda_stream
+                    rc = lib.sm86_rmsnorm_gated_g64_launch(
+                        x.data_ptr(),
+                        z.data_ptr(),
+                        weight.data_ptr(),
+                        out.data_ptr(),
+                        int(x.stride(0)),
+                        int(z.stride(0)),
+                        int(out.stride(0)),
+                        int(stride_w_group),
+                        int(m),
+                        int(ngroups),
+                        float(eps),
+                        _DTYPE_CODE[x.dtype],
+                        1 if norm_before_gate else 0,
+                        stream,
+                    )
+                    if rc == 0:
+                        return out
+                    raise RuntimeError(
+                        f"sm86_rmsnorm_gated_g64_launch failed with CUDA err={rc}"
+                    )
+    from vllm.model_executor.layers import layernorm  # noqa: F401
+
+    fb_weight = weight
+    if (
+        weight.ndim == 1
+        and group_size > 0
+        and weight.numel() == group_size
+        and x.shape[-1] != group_size
+        and x.shape[-1] % group_size == 0
+    ):
+        fb_weight = weight.unsqueeze(0).expand(x.shape[-1] // group_size, group_size)
+    return torch.ops.vllm.fla_rms_norm_gated(
+        x, z, fb_weight, eps, group_size, norm_before_gate, "silu"
+    )
+
+
+def _mistral5_sm86_rmsnorm_gated_fake(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int,
+    norm_before_gate: bool,
+) -> torch.Tensor:
+    return x.new_empty(x.shape)
+
+
+direct_register_custom_op(
+    op_name="mistral5_sm86_rmsnorm_gated",
+    op_func=_mistral5_sm86_rmsnorm_gated,
+    fake_impl=_mistral5_sm86_rmsnorm_gated_fake,
+)

@@ -859,6 +859,13 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         set_weight_attrs(
             self.o_norm.weight, {"weight_loader": sharded_weight_loader(0)}
         )
+        self._use_sm86_o_norm = (
+            current_platform.is_cuda()
+            and self.o_norm.enabled()
+            and self.o_norm.group_size == 64
+            and self.o_norm.activation in ("silu", "swish")
+            and self.o_norm.bias is None
+        )
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -1773,7 +1780,17 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         # In the compiled graph: the norm's custom op still picks its launch
         # configuration from the batch size at run time.
-        o_normed = self.o_norm(output, gate)
+        if self._use_sm86_o_norm and output.is_cuda:
+            o_normed = torch.ops.vllm.mistral5_sm86_rmsnorm_gated(
+                output,
+                gate,
+                self.o_norm.weight,
+                float(self.o_norm.eps),
+                int(self.o_norm.group_size),
+                bool(self.o_norm.norm_before_gate),
+            )
+        else:
+            o_normed = self.o_norm(output, gate)
         df12_o = getattr(self.o_proj, "_df12_weight", None)
         if df12_o is not None:
             from vllm.models.mistral.mistral5.nvidia.sm86_df12 import (
