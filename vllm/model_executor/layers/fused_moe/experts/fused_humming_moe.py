@@ -1362,22 +1362,50 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
         if use_vault_prefill:
             output.zero_()
 
-        moe_fused_mul_sum(
-            inputs=down_output,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-            outputs=output,
-            num_valid_tokens=valid_tokens,
+        use_fused_hybrid_epilogue = (
+            use_hybrid_cpu
+            and not use_vault_prefill
+            and expert_map is None
+            and valid_tokens is None
+            and M <= 4
+            and top_k <= 16
+            and down_output.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+            and topk_weights.dtype == torch.float32
+            and topk_ids.dtype == torch.int32
+            and down_output.is_contiguous()
+            and output.is_contiguous()
+            and topk_weights.is_contiguous()
+            and topk_ids.is_contiguous()
+            and os.getenv("VLLM_HUMMING_FUSED_EPILOGUE", "1").strip().lower()
+            in ("1", "true", "yes")
         )
-
-        if use_vault_prefill:
-            self._expert_cache.finish_layer_prefill_with_vault(output, M)
-
-        if use_hybrid_cpu:
-            self._expert_cache.finish_layer_hybrid(
-                self._cache_layer_idx, output, M
+        if use_fused_hybrid_epilogue:
+            self._expert_cache.finish_layer_hybrid_fused(
+                self._cache_layer_idx,
+                down_output,
+                topk_weights,
+                topk_ids,
+                output,
+                M,
             )
+        else:
+            moe_fused_mul_sum(
+                inputs=down_output,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+                outputs=output,
+                num_valid_tokens=valid_tokens,
+            )
+
+            if use_vault_prefill:
+                self._expert_cache.finish_layer_prefill_with_vault(output, M)
+
+            if use_hybrid_cpu:
+                self._expert_cache.finish_layer_hybrid(
+                    self._cache_layer_idx, output, M
+                )
 
 
 class HummingGroupedExperts(HummingExpertsBase):

@@ -120,6 +120,18 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.cuda_vault_launch_pack_and_signal.restype = None
 
+    lib.cuda_vault_launch_mul_sum_pack_and_signal.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_mul_sum_pack_and_signal.restype = None
+
     lib.cuda_vault_watcher_start.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -623,13 +635,36 @@ class HummingRemoteVault:
                             compute_config=compute_cfg_str,
                             tuning_config=w2_tc_str, valid_shape_m=valid_m,
                             locks=v_locks)
-                    moe_fused_mul_sum(
-                        inputs=v_down_out.view(M, topk, K),
-                        topk_weights=v_weights, topk_ids=v_topk,
-                        expert_map=None, outputs=v_out)
-                    self.lib.cuda_vault_launch_pack_and_signal(
-                        v_out.data_ptr(), v_tok_counts.data_ptr(),
-                        self.vmb_dev1, M, K, cur_stream)
+                    use_fused_epilogue = (
+                        os.getenv("VLLM_HUMMING_FUSED_EPILOGUE", "1")
+                        .strip()
+                        .lower()
+                        in ("1", "true", "yes")
+                        and M <= 8
+                        and topk <= 16
+                        and v_down_out.dtype == torch.bfloat16
+                        and v_weights.dtype == torch.float32
+                        and v_topk.dtype == torch.int32
+                    )
+                    if use_fused_epilogue:
+                        self.lib.cuda_vault_launch_mul_sum_pack_and_signal(
+                            v_down_out.data_ptr(),
+                            v_weights.data_ptr(),
+                            v_topk.data_ptr(),
+                            self.vmb_dev1,
+                            M,
+                            topk,
+                            K,
+                            cur_stream,
+                        )
+                    else:
+                        moe_fused_mul_sum(
+                            inputs=v_down_out.view(M, topk, K),
+                            topk_weights=v_weights, topk_ids=v_topk,
+                            expert_map=None, outputs=v_out)
+                        self.lib.cuda_vault_launch_pack_and_signal(
+                            v_out.data_ptr(), v_tok_counts.data_ptr(),
+                            self.vmb_dev1, M, K, cur_stream)
 
                 # Warm up on the external stream; the third execution is
                 # captured into the per-M graph.

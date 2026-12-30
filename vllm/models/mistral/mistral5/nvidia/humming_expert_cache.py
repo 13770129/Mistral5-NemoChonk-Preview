@@ -716,7 +716,34 @@ class HummingExpertCache:
         num_tokens: int,
     ) -> None:
         assert self._cpu_moe is not None
-        vault_kwargs = {}
+        vault_kwargs = self._finish_layer_hybrid_pre(layer_idx)
+        self._cpu_moe.join(output, num_tokens, **vault_kwargs)
+        self._finish_layer_hybrid_post(layer_idx)
+
+    def finish_layer_hybrid_fused(
+        self,
+        layer_idx: int,
+        down_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        hit_topk_ids: torch.Tensor,
+        output: torch.Tensor,
+        num_tokens: int,
+    ) -> None:
+        assert self._cpu_moe is not None
+        vault_kwargs = self._finish_layer_hybrid_pre(layer_idx)
+        self._cpu_moe.join_fused(
+            down_output,
+            topk_weights,
+            hit_topk_ids,
+            output,
+            num_tokens,
+            **vault_kwargs,
+        )
+        self._finish_layer_hybrid_post(layer_idx)
+
+    def _finish_layer_hybrid_pre(self, layer_idx: int) -> dict[str, Any]:
+        assert self._cpu_moe is not None
+        vault_kwargs: dict[str, Any] = {}
         if self._remote_vault is not None:
             vault_kwargs = {
                 "vault_dev_seq": self._remote_vault.vault_dev_seq,
@@ -731,7 +758,10 @@ class HummingExpertCache:
                 self.fetch_slots, self.fetch_experts, self.fetch_count,
                 BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
             )
-        self._cpu_moe.join(output, num_tokens, **vault_kwargs)
+        return vault_kwargs
+
+    def _finish_layer_hybrid_post(self, layer_idx: int) -> None:
+        assert self._cpu_moe is not None
         if (
             getattr(self, "_vault_eager_drain", True)
             and self._remote_vault is not None

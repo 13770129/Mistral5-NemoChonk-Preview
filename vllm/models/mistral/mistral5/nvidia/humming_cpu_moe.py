@@ -202,6 +202,14 @@ def _load_or_build_lib() -> ctypes.CDLL:
     ]
     lib.cuda_moe_launch_join.restype = None
 
+    lib.cuda_moe_launch_mul_sum_join.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.cuda_moe_launch_mul_sum_join.restype = None
+
     _LIB = lib
     return lib
 
@@ -441,6 +449,34 @@ class HummingCpuMoe:
         self.lib.cuda_moe_launch_join(
             output.data_ptr(), self.tok_hit_counts.data_ptr(), self.dev_seq.data_ptr(),
             self._mb_dev, int(num_tokens), self.k1,
+            ctypes.c_void_p(
+                vault_dev_seq.data_ptr() if vault_dev_seq is not None else 0
+            ),
+            ctypes.c_void_p(vmb_dev0 if vmb_dev0 is not None else 0),
+            stream,
+        )
+
+    def join_fused(
+        self,
+        down_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        hit_topk_ids: torch.Tensor,
+        output: torch.Tensor,
+        num_tokens: int,
+        vault_dev_seq: torch.Tensor | None = None,
+        vmb_dev0: int | None = None,
+    ) -> None:
+        stream = torch.cuda.current_stream(self.device).cuda_stream
+        self.lib.cuda_moe_launch_mul_sum_join(
+            down_output.data_ptr(),
+            topk_weights.data_ptr(),
+            hit_topk_ids.data_ptr(),
+            output.data_ptr(),
+            self.dev_seq.data_ptr(),
+            self._mb_dev,
+            int(num_tokens),
+            int(topk_weights.shape[1]),
+            self.k1,
             ctypes.c_void_p(
                 vault_dev_seq.data_ptr() if vault_dev_seq is not None else 0
             ),
