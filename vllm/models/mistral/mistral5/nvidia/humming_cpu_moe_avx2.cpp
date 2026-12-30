@@ -494,8 +494,20 @@ static void dispatch_fused_chunk(
                 humming_mxfp4_fused_chunk<4, true>(
                     X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
                 break;
+            case 5:
+                humming_mxfp4_fused_chunk<5, true>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 6:
+                humming_mxfp4_fused_chunk<6, true>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 7:
+                humming_mxfp4_fused_chunk<7, true>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
             default:
-                humming_mxfp4_fused_chunk<8, false>(
+                humming_mxfp4_fused_chunk<8, true>(
                     X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
                 break;
         }
@@ -520,6 +532,18 @@ static void dispatch_fused_chunk(
                 break;
             case 4:
                 humming_mxfp4_fused_chunk<4, false>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 5:
+                humming_mxfp4_fused_chunk<5, false>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 6:
+                humming_mxfp4_fused_chunk<6, false>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 7:
+                humming_mxfp4_fused_chunk<7, false>(
                     X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
                 break;
             default:
@@ -638,6 +662,7 @@ struct CpuMoePoolState {
     int num_threads = 12;
     int spin_ms = 0;
     bool sparse_w2_m2 = true;
+    bool lpt_sched = true;
     std::atomic<int64_t> last_doorbell_ns{0};
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> cur_epoch{0};
@@ -685,16 +710,16 @@ struct CpuMoePoolState {
         const size_t s2_stride = size_t(N1 / 32) * K1;
 
         const int e = mb->miss_eids[task.miss_idx];
-        const int nt = mb->miss_ntoks[task.miss_idx];
-        const int m_pad = (nt <= 4) ? nt : 8;
-        if (m_pad > nt) {
-            std::memset(x_loc + nt * K1, 0, sizeof(float) * (m_pad - nt) * K1);
+        const int nt = std::min(mb->miss_ntoks[task.miss_idx], CPU_MOE_MAX_M);
+        if (nt <= 0) {
+            completed_tasks.fetch_add(1, std::memory_order_release);
+            return;
         }
         for (int t = 0; t < nt; ++t) {
             const int tok = mb->miss_toks[task.miss_idx][t];
             std::memcpy(x_loc + t * K1, x_f32 + tok * K1, sizeof(float) * K1);
         }
-        dispatch_fused_chunk(m_pad, x_loc,
+        dispatch_fused_chunk(nt, x_loc,
                              L.w13 + size_t(e) * w13_stride,
                              L.s13 + size_t(e) * s13_stride,
                              L.w2 + size_t(e) * w2_stride,
@@ -841,7 +866,7 @@ struct CpuMoePoolState {
             const int N1 = L.N1;
             const int total_x = M * K1;
 
-            cur_n_miss = mb->n_miss_experts;
+            cur_n_miss = std::min(mb->n_miss_experts, CPU_MOE_MAX_MISS);
             if (cur_n_miss <= 0) {
                 std::memset(mb->y_f32, 0, sizeof(float) * total_x);
                 std::atomic_thread_fence(std::memory_order_release);
@@ -852,51 +877,163 @@ struct CpuMoePoolState {
 
             // Adaptive chunking: keep per-expert parallelism inside the home
             // CCX when many experts are in flight; fan out across all CCXs
-            // when a few experts need every core.
+            // when a few experts need every core. With LPT enabled, allocate
+            // chunks proportionally to per-expert work (1 + miss_ntoks) and
+            // enqueue heavy experts first so mixed-M batches avoid stragglers
+            // while keeping deterministic (e, c) accumulation order.
             const int total_nt = N1 / 64;
-            int chunks;
-            if (cur_n_miss <= 10) {
-                int g = num_threads;
-                int n = cur_n_miss;
-                while (n != 0) {
-                    const int t = g % n;
-                    g = n;
-                    n = t;
-                }
-                chunks = std::min(total_nt, std::max(1, num_threads / g));
-            } else if (cur_n_miss <= 24) {
-                chunks = 2;
-            } else {
-                chunks = 1;
-            }
-            chunks = std::min(chunks, MAX_TASKS / cur_n_miss);
-            if (chunks < 1) chunks = 1;
-            const bool round_robin = chunks > (num_threads / std::max(1, num_ccx));
-
-            // Publish tasks into per-CCX lock-free queues, double-buffered by
-            // epoch parity. Counts are written before the cursors, and
-            // cur_epoch is published last, so a claim can only observe fully
-            // published queues; the inactive bank is untouched until epoch+2.
             const uint64_t next_epoch = cur_epoch.load(std::memory_order_relaxed) + 1;
             const int bank = static_cast<int>(next_epoch & 1);
             for (int c = 0; c < num_ccx; ++c) {
                 ccx_count[bank][c] = 0;
             }
             int total_tasks = 0;
-            for (int e = 0; e < cur_n_miss; ++e) {
-                int ccx = (size_t(mb->layer_idx) * 512 + size_t(mb->miss_eids[e])) % size_t(num_ccx);
-                for (int c = 0; c < chunks; ++c) {
-                    CpuMoeTask task;
-                    task.task_id = total_tasks;
-                    task.miss_idx = e;
-                    task.nt_beg = c * total_nt / chunks;
-                    task.nt_end = (c + 1) * total_nt / chunks;
-                    const int q = ccx_count[bank][ccx];
-                    ccx_tasks[bank][ccx][q] = task;
-                    cur_tasks[total_tasks] = task;
-                    ccx_count[bank][ccx] = q + 1;
-                    ++total_tasks;
-                    if (round_robin) ccx = (ccx + 1) % num_ccx;
+            if (lpt_sched && total_nt > 0 && cur_n_miss >= 2) {
+                const int cores_per_ccx =
+                    std::max(1, num_threads / std::max(1, num_ccx));
+                int e_chunks[CPU_MOE_MAX_MISS];
+                int total_w = 0;
+                for (int e = 0; e < cur_n_miss; ++e) {
+                    const int nt = std::max(
+                        0, std::min(mb->miss_ntoks[e], CPU_MOE_MAX_M));
+                    total_w += (1 + nt);
+                }
+                const int target_tasks = std::min(
+                    MAX_TASKS,
+                    (cur_n_miss == 2)
+                        ? std::max(num_threads + cores_per_ccx, 2)
+                        : (cur_n_miss <= 12)
+                              ? std::max(num_threads + cores_per_ccx,
+                                         cur_n_miss + cores_per_ccx)
+                              : std::max(num_threads + cores_per_ccx,
+                                         cur_n_miss));
+                int sum_chunks = 0;
+                for (int e = 0; e < cur_n_miss; ++e) {
+                    const int nt = std::max(
+                        0, std::min(mb->miss_ntoks[e], CPU_MOE_MAX_M));
+                    const int w = 1 + nt;
+                    // Keep non-dominant experts inside one L3 CCX (<= cores_per_ccx)
+                    // to avoid cross-CCX thrashing and excessive serial partial_y
+                    // reduction; only experts exceeding one CCX's share fan out.
+                    const int ch_cap = (w * num_ccx > total_w)
+                                           ? std::min(total_nt, num_threads)
+                                           : std::min(total_nt, cores_per_ccx);
+                    int ch = (w * target_tasks + total_w / 2) /
+                             std::max(1, total_w);
+                    if (ch < 1) ch = 1;
+                    if (ch > ch_cap) ch = ch_cap;
+                    e_chunks[e] = ch;
+                    sum_chunks += ch;
+                }
+                while (sum_chunks > MAX_TASKS) {
+                    int best = -1;
+                    for (int e = 0; e < cur_n_miss; ++e) {
+                        if (e_chunks[e] > 1 &&
+                            (best < 0 || e_chunks[e] > e_chunks[best])) {
+                            best = e;
+                        }
+                    }
+                    if (best < 0) break;
+                    --e_chunks[best];
+                    --sum_chunks;
+                }
+                int e_base_tid[CPU_MOE_MAX_MISS];
+                for (int e = 0; e < cur_n_miss; ++e) {
+                    e_base_tid[e] = total_tasks;
+                    const int ch = e_chunks[e];
+                    for (int c = 0; c < ch; ++c) {
+                        CpuMoeTask task;
+                        task.task_id = total_tasks;
+                        task.miss_idx = e;
+                        task.nt_beg = c * total_nt / ch;
+                        task.nt_end = (c + 1) * total_nt / ch;
+                        cur_tasks[total_tasks] = task;
+                        ++total_tasks;
+                    }
+                }
+                int order[CPU_MOE_MAX_MISS];
+                for (int e = 0; e < cur_n_miss; ++e) order[e] = e;
+                std::stable_sort(order, order + cur_n_miss, [&](int a, int b) {
+                    return mb->miss_ntoks[a] > mb->miss_ntoks[b];
+                });
+                int ccx_work[MAX_CCX];
+                for (int c = 0; c < num_ccx; ++c) ccx_work[c] = 0;
+                for (int idx_o = 0; idx_o < cur_n_miss; ++idx_o) {
+                    const int e = order[idx_o];
+                    const int ch = e_chunks[e];
+                    const int nt = std::max(
+                        0, std::min(mb->miss_ntoks[e], CPU_MOE_MAX_M));
+                    const int w_e = (1 + nt) * 8;
+                    int home = (size_t(mb->layer_idx) * 512 +
+                                size_t(mb->miss_eids[e])) %
+                               size_t(num_ccx);
+                    if (ch > cores_per_ccx) {
+                        const int w_chunk = std::max(1, w_e / ch);
+                        int ccx = home;
+                        for (int c = 0; c < ch; ++c) {
+                            const int q = ccx_count[bank][ccx];
+                            ccx_tasks[bank][ccx][q] =
+                                cur_tasks[e_base_tid[e] + c];
+                            ccx_count[bank][ccx] = q + 1;
+                            ccx_work[ccx] += w_chunk;
+                            ccx = (ccx + 1) % num_ccx;
+                        }
+                    } else {
+                        // Prefer home CCX unless another CCX has strictly less
+                        // queued work (keeps expert L3-local & CCXs balanced).
+                        int best_ccx = home;
+                        for (int d = 1; d < num_ccx; ++d) {
+                            const int cand = (home + d) % num_ccx;
+                            if (ccx_work[cand] < ccx_work[best_ccx]) {
+                                best_ccx = cand;
+                            }
+                        }
+                        for (int c = 0; c < ch; ++c) {
+                            const int q = ccx_count[bank][best_ccx];
+                            ccx_tasks[bank][best_ccx][q] =
+                                cur_tasks[e_base_tid[e] + c];
+                            ccx_count[bank][best_ccx] = q + 1;
+                        }
+                        ccx_work[best_ccx] += w_e;
+                    }
+                }
+            } else {
+                int chunks;
+                if (cur_n_miss <= 10) {
+                    int g = num_threads;
+                    int n = cur_n_miss;
+                    while (n != 0) {
+                        const int t = g % n;
+                        g = n;
+                        n = t;
+                    }
+                    chunks = std::min(total_nt, std::max(1, num_threads / g));
+                } else if (cur_n_miss <= 24) {
+                    chunks = 2;
+                } else {
+                    chunks = 1;
+                }
+                chunks = std::min(chunks, MAX_TASKS / cur_n_miss);
+                if (chunks < 1) chunks = 1;
+                const bool round_robin =
+                    chunks > (num_threads / std::max(1, num_ccx));
+                for (int e = 0; e < cur_n_miss; ++e) {
+                    int ccx = (size_t(mb->layer_idx) * 512 +
+                               size_t(mb->miss_eids[e])) %
+                              size_t(num_ccx);
+                    for (int c = 0; c < chunks; ++c) {
+                        CpuMoeTask task;
+                        task.task_id = total_tasks;
+                        task.miss_idx = e;
+                        task.nt_beg = c * total_nt / chunks;
+                        task.nt_end = (c + 1) * total_nt / chunks;
+                        const int q = ccx_count[bank][ccx];
+                        ccx_tasks[bank][ccx][q] = task;
+                        cur_tasks[total_tasks] = task;
+                        ccx_count[bank][ccx] = q + 1;
+                        ++total_tasks;
+                        if (round_robin) ccx = (ccx + 1) % num_ccx;
+                    }
                 }
             }
             completed_tasks.store(0, std::memory_order_relaxed);
@@ -917,7 +1054,8 @@ struct CpuMoePoolState {
             std::memset(out, 0, sizeof(float) * total_x);
             for (int task_id = 0; task_id < total_tasks; ++task_id) {
                 const CpuMoeTask& task = cur_tasks[task_id];
-                const int nt = mb->miss_ntoks[task.miss_idx];
+                const int nt =
+                    std::min(mb->miss_ntoks[task.miss_idx], CPU_MOE_MAX_M);
                 for (int t = 0; t < nt; ++t) {
                     const float* src = partial_y[task_id] + t * K1;
                     const int tok = mb->miss_toks[task.miss_idx][t];
@@ -1052,6 +1190,8 @@ void cpu_moe_pool_start(CpuMoeMailbox* mb, const CpuMoeLayerDesc* layers, int nu
     g_pool->spin_ms = parse_spin_ms_env("VLLM_HUMMING_CPU_SPIN_MS");
     g_pool->sparse_w2_m2 =
         parse_bool_env_default_true("VLLM_HUMMING_CPU_SPARSE_W2");
+    g_pool->lpt_sched =
+        parse_bool_env_default_true("VLLM_HUMMING_CPU_LPT");
 
     // Physical-core / L3-CCX discovery via sysfs; fall back to linear
     // 0..num_threads-1 with a single CCX when sysfs is unavailable.

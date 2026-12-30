@@ -535,7 +535,7 @@ __global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_1r_cs(
 }
 
 // Fast 2-rows/warp streaming-load (__ldcs) contiguous-window GEMV for large N
-// (N >= 1536, BM <= 4): halves x_bf16 loads and doubles per-warp weight MLP
+// (N >= 1536, BM <= 8): halves x_bf16 loads and doubles per-warp weight MLP
 // with zero spills and bit-identical accumulation order.
 template <int BM>
 __global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_2r_cs(
@@ -666,7 +666,7 @@ static int launch_gemv_tile(cudaStream_t st, int grid,
                             int exp_base) {
   if (exp_base >= 0) {
     if (use_df12_fast_gemv()) {
-      if constexpr (BM <= 4) {
+      if constexpr (BM <= 8) {
         if (N >= 1536) {
           const int grid2 = (N + 7) / 8;
           sm86_df12_gemv_kernel_contig_2r_cs<BM><<<grid2, 128, 0, st>>>(
