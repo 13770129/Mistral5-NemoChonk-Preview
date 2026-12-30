@@ -293,6 +293,26 @@ def test_hf_gigatoken_cached_pool_vocab_mutation_and_truncation(monkeypatch):
     assert getattr(unpickled, "_vllm_gigatoken_hf_wrapped", False)
     assert unpickled.encode(s) == ref.encode(s)
 
+    # Uncached PreTrainedTokenizerFast must also pickle without RecursionError.
+    raw_wrapped = maybe_accelerate_hf_tokenizer(copy.deepcopy(ref))
+    assert getattr(raw_wrapped, "_vllm_gigatoken_hf_wrapped", False)
+    raw_unpickled = pickle.loads(pickle.dumps(raw_wrapped))
+    assert getattr(raw_unpickled, "_vllm_gigatoken_hf_wrapped", False)
+    assert raw_unpickled.encode(s) == ref.encode(s)
+
+    # Ephemeral CachedTokenizer classes created by deepcopy must be GC-eligible.
+    import gc
+
+    from vllm.tokenizers.gigatoken import _HF_PROXY_CLASSES
+
+    gc.collect()
+    n_before = len(_HF_PROXY_CLASSES)
+    for _ in range(5):
+        _tmp = copy.deepcopy(wrapped)
+        del _tmp
+    gc.collect()
+    assert len(_HF_PROXY_CLASSES) <= n_before
+
     pool = maybe_make_thread_pool(wrapped, 2)
     assert pool.encode(s) == ref.encode(s)
 

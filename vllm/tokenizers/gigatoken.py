@@ -20,12 +20,14 @@ from __future__ import annotations
 import array
 import base64
 import contextlib
+import copyreg
 import hashlib
 import json
 import os
 import sys
 import tempfile
 import threading
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
@@ -430,7 +432,9 @@ class _GigatokenHfState:
     min_bytes: int
 
 
-_HF_PROXY_CLASSES: dict[type, type] = {}
+_HF_PROXY_CLASSES: weakref.WeakKeyDictionary[type, weakref.ref[type]] = (
+    weakref.WeakKeyDictionary()
+)
 _HF_PROXY_LOCK = threading.Lock()
 
 
@@ -529,9 +533,11 @@ def _fast_encode_hf(
 
 def _get_hf_proxy_class(base_cls: type) -> type:
     with _HF_PROXY_LOCK:
-        cached = _HF_PROXY_CLASSES.get(base_cls)
-        if cached is not None:
-            return cached
+        cached_ref = _HF_PROXY_CLASSES.get(base_cls)
+        if cached_ref is not None:
+            cached = cached_ref()
+            if cached is not None:
+                return cached
 
         from transformers import BatchEncoding
 
@@ -578,15 +584,17 @@ def _get_hf_proxy_class(base_cls: type) -> type:
                 if base_cls.__reduce__ is not object.__reduce__:
                     base_red = base_cls.__reduce__(self)
                 else:
-                    raw_red = object.__reduce_ex__(self, 4)
-                    # Replace proxy class with base_cls and drop unpicklable state.
-                    func, args = raw_red[0], raw_red[1]
-                    if args and args[0] is type(self):
-                        args = (base_cls, *args[1:])
-                    st = raw_red[2] if len(raw_red) > 2 else None
-                    if isinstance(st, dict) and "_vllm_gt_state" in st:
-                        st = {k: v for k, v in st.items() if k != "_vllm_gt_state"}
-                    base_red = (func, args, st, *raw_red[3:])
+                    getstate = getattr(base_cls, "__getstate__", None)
+                    raw_state = (
+                        getstate(self) if callable(getstate) else dict(self.__dict__)
+                    )
+                    if isinstance(raw_state, dict) and "_vllm_gt_state" in raw_state:
+                        raw_state = {
+                            k: v
+                            for k, v in raw_state.items()
+                            if k != "_vllm_gt_state"
+                        }
+                    base_red = (copyreg.__newobj__, (base_cls,), raw_state)
                 return (_reconstruct_gigatoken_hf, (base_red,))
 
             def encode(
@@ -723,7 +731,7 @@ def _get_hf_proxy_class(base_cls: type) -> type:
 
         _GigatokenHfProxy.__name__ = f"Gigatoken{base_cls.__name__}"
         _GigatokenHfProxy.__qualname__ = _GigatokenHfProxy.__name__
-        _HF_PROXY_CLASSES[base_cls] = _GigatokenHfProxy
+        _HF_PROXY_CLASSES[base_cls] = weakref.ref(_GigatokenHfProxy)
         return _GigatokenHfProxy
 
 
