@@ -851,9 +851,28 @@ class VllmConfig:
         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
         if (
             speculative_config is None
-            or not speculative_config.uses_dynamic_speculative_decoding()
             or num_new_sampled_tokens <= 0
         ):
+            return {decode_query_len: max_num_seqs}
+        if not speculative_config.uses_dynamic_speculative_decoding():
+            from vllm.v1.core.sched.wide_suffix_probe import (
+                get_dynamic_wide_suffix_base_k,
+                is_dynamic_wide_suffix_enabled,
+            )
+
+            if (
+                is_dynamic_wide_suffix_enabled()
+                and self.parallel_config.data_parallel_size == 1
+            ):
+                base_k = get_dynamic_wide_suffix_base_k()
+                if base_k < self.num_speculative_tokens:
+                    # Default K=base_k runs up to max_num_seqs; escalated wide K
+                    # only triggers at BS=1 (keeps M <= CPU_MOE_MAX_M=8 and
+                    # avoids capturing unused multi-seq wide graphs).
+                    return {
+                        base_k + num_new_sampled_tokens: max_num_seqs,
+                        decode_query_len: 1,
+                    }
             return {decode_query_len: max_num_seqs}
         dense_schedule = build_dynamic_sd_schedule_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,

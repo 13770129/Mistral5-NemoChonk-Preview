@@ -199,6 +199,9 @@ class MTPSpeculator(TargetDependentARSpeculator):
     def supports_onehot_draft_logits(self) -> bool:
         return True
 
+    def get_decode_capture_steps(self) -> int:
+        return self.mtp_max_steps
+
     def load_draft_model(
         self,
         target_model: nn.Module,
@@ -403,11 +406,9 @@ class MTPSpeculator(TargetDependentARSpeculator):
             else self.num_speculative_steps
         )
 
-        n_mtp = (
-            min(n, self._cur_mtp_steps)
-            if self.adaptive_mtp and not dummy_run and not is_profile
-            else n
-        )
+        n_mtp = min(n, self.mtp_max_steps)
+        if self.adaptive_mtp and not dummy_run and not is_profile:
+            n_mtp = min(n_mtp, self._cur_mtp_steps)
         if (
             self._early_exit_enabled
             and not dummy_run
@@ -528,6 +529,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
                 self._draft_bridge_enabled
                 and self._req_states is not None
                 and n >= 3
+                and n_mtp >= 2
             ):
                 overridden = None
                 if (

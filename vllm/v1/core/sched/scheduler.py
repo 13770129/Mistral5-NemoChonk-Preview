@@ -67,6 +67,10 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
+from vllm.v1.core.sched.wide_suffix_probe import (
+    WideSuffixProbe,
+    is_dynamic_wide_suffix_enabled,
+)
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
     EngineCoreEventType,
@@ -393,6 +397,16 @@ class Scheduler(SchedulerInterface):
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
             )
+        self._wide_suffix_probe: WideSuffixProbe | None = (
+            WideSuffixProbe()
+            if (
+                self.dynamic_sd_lookup is None
+                and self.num_spec_tokens > 0
+                and self.vllm_config.parallel_config.data_parallel_size == 1
+                and is_dynamic_wide_suffix_enabled()
+            )
+            else None
+        )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -1533,7 +1547,11 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        (
+                            self.num_spec_tokens > 0
+                            and self.dynamic_sd_lookup is None
+                            and self._wide_suffix_probe is None
+                        )
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -2005,6 +2023,18 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        elif self._wide_suffix_probe is not None:
+            if self.finished_req_ids:
+                self._wide_suffix_probe.discard(self.finished_req_ids)
+            if self.reset_preempted_req_ids:
+                self._wide_suffix_probe.discard(self.reset_preempted_req_ids)
+            num_spec_tokens_to_schedule = (
+                self._wide_suffix_probe.choose_spec_tokens(
+                    num_scheduled_tokens=num_scheduled_tokens,
+                    requests=self.requests,
+                    wide_k=self.num_spec_tokens,
+                )
+            )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,

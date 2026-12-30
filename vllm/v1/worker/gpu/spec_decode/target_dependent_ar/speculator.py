@@ -188,7 +188,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         ):
             return
 
-        k_steps = self.vllm_config.num_speculative_tokens
+        k_steps = self.get_decode_capture_steps()
         if k_steps <= 1:
             return
         prefill_full_reqs = {
@@ -427,6 +427,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
         # 1-Graph Fused MTP fast path: replays Step-0 _prefill + compact +
         # decode prep + block-table map + Steps 1..K-1 in a single CUDA graph.
+        unified_k_steps = self.get_decode_capture_steps()
         if (
             self._unified_mtp_graph_enabled
             and self.can_reuse_target_attn_metadata
@@ -440,12 +441,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             and self.dp_size == 1
             and self.eplb_state is None
             and self.supports_decode_metadata_update
-            and num_speculative_tokens == self.num_speculative_steps
+            and num_speculative_tokens == unified_k_steps
             and num_speculative_tokens > 1
             and prefill_batch_desc.cg_mode == CUDAGraphMode.FULL
             and prefill_batch_desc.num_reqs == num_reqs
-            and prefill_batch_desc.uniform_token_count
-            == self.num_speculative_steps + 1
+            and prefill_batch_desc.uniform_token_count == unified_k_steps + 1
             and prefill_batch_desc.num_active_loras == 0
             and prefill_batch_desc.num_ubatches == 1
             and self.prefill_cudagraph_manager is not None

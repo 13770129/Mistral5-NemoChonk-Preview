@@ -302,6 +302,29 @@ class ExtensibleKVCache:
         self._prefill_loan_mid_tokens = max(
             self._prefill_loan_min_tokens, mid_toks
         )
+        try:
+            large_toks = int(
+                os.getenv("VLLM_ELASTIC_PREFILL_LARGE_TOKENS", "6144") or "6144"
+            )
+        except ValueError:
+            large_toks = 6144
+        self._prefill_loan_large_tokens = max(
+            self._prefill_loan_mid_tokens, large_toks
+        )
+        large_h_env = os.getenv(
+            "VLLM_ELASTIC_PREFILL_LARGE_HEADROOM_GIB", "0"
+        ).strip()
+        try:
+            large_h_gib = float(large_h_env) if large_h_env else 0.0
+        except ValueError:
+            large_h_gib = 0.0
+        if math.isfinite(large_h_gib) and large_h_gib > 0:
+            self._prefill_large_headroom_bytes = min(
+                self._full_elastic_headroom_bytes,
+                int(large_h_gib * 1024**3),
+            )
+        else:
+            self._prefill_large_headroom_bytes = 0
         self._elastic_expert_cache = expert_cache
 
     def should_reclaim_elastic_kv_cache(self) -> bool:
@@ -393,8 +416,12 @@ class ExtensibleKVCache:
             return 0
         decode_h = getattr(self, "_elastic_headroom_bytes", 0)
         mid_toks = getattr(self, "_prefill_loan_mid_tokens", 2048)
+        large_toks = getattr(self, "_prefill_loan_large_tokens", 6144)
+        large_h = getattr(self, "_prefill_large_headroom_bytes", 0)
         if not force_full and num_tokens <= mid_toks:
             req_h = min(prefill_h, max(decode_h, prefill_h // 2))
+        elif large_h > prefill_h and num_tokens > large_toks:
+            req_h = max(decode_h, large_h)
         else:
             req_h = max(decode_h, prefill_h)
         granule = self.buffer.granularity

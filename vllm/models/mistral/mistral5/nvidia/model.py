@@ -1157,6 +1157,7 @@ class Mistral5ForCausalLM(
             getattr(vllm_config.model_config, "use_fp64_gumbel", False)
         )
         self._max_num_reqs = int(vllm_config.scheduler_config.max_num_seqs)
+        self._num_spec_tokens = int(vllm_config.num_speculative_tokens)
         self.model = Mistral5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -1632,8 +1633,14 @@ class Mistral5ForCausalLM(
                 )
 
                 half = w.shape[0] // 2
+                default_max_rows = max(
+                    16, self._max_num_reqs * (self._num_spec_tokens + 1)
+                )
                 max_rows = int(
-                    os.environ.get("VLLM_SPLIT_VOCAB_LM_HEAD_MAX_ROWS", "16")
+                    os.environ.get(
+                        "VLLM_SPLIT_VOCAB_LM_HEAD_MAX_ROWS",
+                        str(default_max_rows),
+                    )
                 )
                 lo, hi = split_df12_weight(w, torch.device("cuda", 1))
                 self._split_lm_head = SplitDF12LMHead(

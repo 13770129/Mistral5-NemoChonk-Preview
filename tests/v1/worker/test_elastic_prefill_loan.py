@@ -159,6 +159,29 @@ def test_highctx_headroom_overrides_prefill_headroom(monkeypatch) -> None:
     assert shrink_calls == [expected_deficit]
 
 
+def test_large_tier_headroom_only_applies_above_large_tokens(monkeypatch) -> None:
+    total = int(23.6 * GIB)
+    free = int(1.1 * GIB)  # used=22.5 GiB -> avail=0.4 GiB
+    cache, shrink_calls = _make_kv_cache(target_b=int(22.9 * GIB))
+    cache._prefill_loan_large_tokens = 6144
+    cache._prefill_large_headroom_bytes = int(2.2 * GIB)
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda _dev: (free, total)
+    )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+
+    # 4K prefill stays on the 1.6 GiB tier (preserves GPU0 expert slots)
+    freed_4k = cache.ensure_prefill_headroom(4598)
+    expected_4k = int(1.6 * GIB) - (int(22.9 * GIB) - (total - free))
+    assert freed_4k == expected_4k
+
+    # 12K prefill (>6144) escalates to the 2.2 GiB tier (avoids allocator OOM stalls)
+    freed_12k = cache.ensure_prefill_headroom(11305)
+    expected_12k = int(2.2 * GIB) - (int(22.9 * GIB) - (total - free))
+    assert freed_12k == expected_12k
+    assert shrink_calls == [expected_4k, expected_12k]
+
+
 def test_disabled_prefill_headroom_is_noop(monkeypatch) -> None:
     cache, shrink_calls = _make_kv_cache(prefill_headroom=0)
     monkeypatch.setattr(

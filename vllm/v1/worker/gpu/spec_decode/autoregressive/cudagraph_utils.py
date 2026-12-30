@@ -42,16 +42,25 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.unified_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._captured_spec_steps: int | None = None
 
     def release_graphs(self) -> None:
         self.unified_graphs.clear()
+        self._captured_spec_steps = None
         super().release_graphs()
 
     def specialize_spec_tokens(
         self, desc: BatchExecutionDescriptor, num_speculative_tokens: int
     ) -> BatchExecutionDescriptor:
-        if desc.cg_mode != CUDAGraphMode.FULL or desc in self.graphs:
+        if desc.cg_mode != CUDAGraphMode.FULL:
             return desc
+        if desc in self.graphs:
+            if (
+                self._captured_spec_steps is None
+                or num_speculative_tokens == self._captured_spec_steps
+            ):
+                return desc
+            return replace(desc, cg_mode=CUDAGraphMode.NONE)
         desc = SpeculatorBatchDescriptor(
             **vars(desc), num_speculative_tokens=num_speculative_tokens
         )
@@ -70,7 +79,14 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
+        default_num_speculative_steps: int | None = None,
     ) -> None:
+        default_k = (
+            default_num_speculative_steps
+            if default_num_speculative_steps is not None
+            else self.vllm_config.num_speculative_tokens
+        )
+        self._captured_spec_steps = None if specialize_spec_tokens else default_k
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
@@ -131,7 +147,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 forward_kwargs["num_speculative_steps"] = (
                     desc.num_speculative_tokens
                     if isinstance(desc, SpeculatorBatchDescriptor)
-                    else self.vllm_config.num_speculative_tokens
+                    else default_k
                 )
             return lambda cg_mode: forward_fn(
                 num_reqs,

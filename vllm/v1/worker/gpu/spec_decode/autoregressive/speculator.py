@@ -162,7 +162,11 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self.on_prefill_end(self.max_num_reqs)
 
         # Skip decode capture if verification is off or prefill produces the only draft.
-        if self.vllm_config.num_spec_tokens_for_verification <= 1:
+        decode_capture_steps = self.get_decode_capture_steps()
+        if (
+            self.vllm_config.num_spec_tokens_for_verification <= 1
+            or decode_capture_steps <= 1
+        ):
             return
 
         assert self.decode_cudagraph_manager is not None
@@ -190,8 +194,12 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 progress_bar_desc="Capturing decode CUDA graphs",
                 specialize_spec_tokens=self.supports_decode_metadata_update
                 and self.speculative_config.uses_dynamic_speculative_decoding(),
+                default_num_speculative_steps=decode_capture_steps,
             )
         self.on_multi_step_decode_end(self.max_num_reqs)
+
+    def get_decode_capture_steps(self) -> int:
+        return self.num_speculative_steps
 
     def _run_multi_step_decode(
         self,
