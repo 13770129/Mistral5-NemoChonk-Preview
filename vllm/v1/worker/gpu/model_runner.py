@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -223,6 +224,52 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+
+
+def _all_drafts_grammar_forced(
+    input_batch: InputBatch,
+    grammar_output: GrammarOutput | None,
+    num_spec_tokens: int,
+) -> bool:
+    """Return True iff every request in `input_batch` has all `num_spec_tokens`
+    draft slots deterministically forced by grammar across every reachable
+    verification outcome (zero CPU-GPU sync)."""
+    if os.getenv("VLLM_GRAMMAR_FORCED_MTP_BYPASS", "1").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return False
+    if (
+        grammar_output is None
+        or grammar_output.next_forced_tokens is None
+        or num_spec_tokens <= 1
+    ):
+        return False
+    num_reqs = input_batch.num_reqs
+    if num_reqs <= 0:
+        return False
+    grammar_req_ids = grammar_output.structured_output_request_ids
+    if len(grammar_req_ids) < num_reqs:
+        return False
+    next_forced = grammar_output.next_forced_tokens
+    if next_forced.ndim != 3:
+        return False
+    num_g, mask_stride, max_k = next_forced.shape
+    if num_g != len(grammar_req_ids) or mask_stride <= 0 or max_k < num_spec_tokens:
+        return False
+    g_map = {rid: i for i, rid in enumerate(grammar_req_ids)}
+    sched_tokens = input_batch.num_scheduled_tokens
+    for req_idx in range(num_reqs):
+        g_idx = g_map.get(input_batch.req_ids[req_idx])
+        if g_idx is None:
+            return False
+        n_sched = int(sched_tokens[req_idx])
+        if n_sched <= 0 or n_sched > mask_stride:
+            return False
+        if not bool((next_forced[g_idx, :n_sched, :num_spec_tokens] >= 0).all()):
+            return False
+    return True
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -2612,6 +2659,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        draft_tokens: torch.Tensor | None = None
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
@@ -2621,6 +2669,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            draft_logits = getattr(self.speculator, "draft_logits", None)
+            use_exact_ze = bool(
+                getattr(self.rejection_sampler, "use_exact_ze", False)
+            )
+            can_override_losslessly = (
+                draft_logits is None
+                or draft_logits.onehot is not None
+                or use_exact_ze
+            )
+            propose_num_spec = num_spec_tokens
+            if (
+                num_spec_tokens > 1
+                and input_batch.decode_graph_eligible
+                and self.structured_outputs_worker is not None
+                and self.adaptive_verification is None
+                and getattr(self.speculator, "early_exit", None) is None
+                and self.dp_size == 1
+                and not use_exact_ze
+                and can_override_losslessly
+                and hasattr(self.speculator, "prefill_cudagraph_manager")
+                and _all_drafts_grammar_forced(
+                    input_batch, grammar_output, num_spec_tokens
+                )
+            ):
+                # Every reachable verification outcome forces all K next draft
+                # tokens deterministically; run Step-0 only to keep MTP KV
+                # state exact and skip Steps 1..K-1 (apply_grammar_forced_drafts
+                # overwrites draft_tokens[:, :K] and sets onehot=True below).
+                propose_num_spec = 0
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2634,7 +2711,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.req_states.next_prefill_tokens,
                     self.sampler.sampling_states.draft_temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
-                    num_speculative_tokens=num_spec_tokens,
+                    num_speculative_tokens=propose_num_spec,
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
@@ -2643,44 +2720,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and grammar_output.next_forced_tokens is not None
                 and self.structured_outputs_worker is not None
                 and num_spec_tokens > 0
+                and can_override_losslessly
             ):
-                draft_logits = getattr(self.speculator, "draft_logits", None)
-                use_exact_ze = bool(
-                    getattr(self.rejection_sampler, "use_exact_ze", False)
+                onehot = (
+                    draft_logits.onehot
+                    if (
+                        draft_logits is not None
+                        and draft_logits.onehot is not None
+                        and not use_exact_ze
+                    )
+                    else None
                 )
-                can_override_losslessly = (
-                    draft_logits is None
-                    or draft_logits.onehot is not None
-                    or use_exact_ze
+                conf_probs = (
+                    self.speculator.draft_token_confidence_probs
+                    if self.adaptive_verification is not None
+                    and hasattr(
+                        self.speculator, "draft_token_confidence_probs"
+                    )
+                    else None
                 )
-                if can_override_losslessly:
-                    onehot = (
-                        draft_logits.onehot
-                        if (
-                            draft_logits is not None
-                            and draft_logits.onehot is not None
-                            and not use_exact_ze
-                        )
-                        else None
-                    )
-                    conf_probs = (
-                        self.speculator.draft_token_confidence_probs
-                        if self.adaptive_verification is not None
-                        and hasattr(
-                            self.speculator, "draft_token_confidence_probs"
-                        )
-                        else None
-                    )
-                    self.structured_outputs_worker.apply_grammar_forced_drafts(
-                        draft_tokens,
-                        input_batch,
-                        num_sampled,
-                        grammar_output.structured_output_request_ids,
-                        grammar_output.next_forced_tokens,
-                        num_spec_tokens,
-                        draft_logits_onehot=onehot,
-                        draft_confidence_probs=conf_probs,
-                    )
+                self.structured_outputs_worker.apply_grammar_forced_drafts(
+                    draft_tokens,
+                    input_batch,
+                    num_sampled,
+                    grammar_output.structured_output_request_ids,
+                    grammar_output.next_forced_tokens,
+                    num_spec_tokens,
+                    draft_logits_onehot=onehot,
+                    draft_confidence_probs=conf_probs,
+                )
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
@@ -2698,14 +2766,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
         if self.num_speculative_steps > 0:
-            # Spec-decode and diffusion LLMs both use draft tokens but the latter does
-            # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
-            self.draft_tokens_handler.set_draft_tokens(
-                input_batch, draft_tokens[:, :num_spec_tokens]
-            )
+            # Spec-decode and diffusion LLMs both use draft tokens. Avoid the
+            # redundant GPU fancy-index gather in the common no-grammar,
+            # no-PP-broadcast path (set_draft_tokens only reads shape[1] there),
+            # while still giving side-stream readers (copy_stream /
+            # broadcast_stream) a private per-step tensor so main_stream cannot
+            # overwrite a persistent speculator buffer in-place on step T+1.
+            need_pp_broadcast = self.pp_handler is not None and num_spec_tokens > 0
+            if draft_tokens is None or need_pp_broadcast:
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+                draft_slice = draft_tokens[:, :num_spec_tokens]
+            elif input_batch.has_structured_output_reqs:
+                draft_slice = draft_tokens[:, :num_spec_tokens].clone()
+            else:
+                draft_slice = draft_tokens[:, :num_spec_tokens]
+            self.draft_tokens_handler.set_draft_tokens(input_batch, draft_slice)
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
-            if self.pp_handler is not None and num_spec_tokens > 0:
+            if need_pp_broadcast:
                 self.pp_handler.broadcast_drafts(draft_tokens)
 
         if defer_kv_finalize:

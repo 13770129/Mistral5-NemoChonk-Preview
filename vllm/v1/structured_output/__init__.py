@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
 import os
+import sys
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
@@ -48,32 +49,70 @@ class ConstraintBounds(NamedTuple):
 
 _CONSTRAINED_FROM_START = ConstraintBounds(0, 0)
 _NO_SPEC_TOKENS = ConstraintBounds(1, 1)
+_IS_LITTLE_ENDIAN = sys.byteorder == "little"
 
 
 def _single_allowed_token(row_u32: "npt.NDArray[np.uint32]", vocab_size: int) -> int:
     """Return the sole allowed token id if exactly one bit in [0, vocab_size)
-    is set in `row_u32`, otherwise -1."""
+    is set in `row_u32`, otherwise -1. Zero-allocation fast path via uint64."""
     if vocab_size <= 0:
         return -1
+    row_len = row_u32.shape[0]
     full_words = vocab_size >> 5
     tail_bits = vocab_size & 31
-    nz = np.flatnonzero(row_u32[:full_words])
     tail_word = (
         int(row_u32[full_words]) & ((1 << tail_bits) - 1)
-        if tail_bits and full_words < row_u32.shape[0]
+        if tail_bits and full_words < row_len
         else 0
     )
+    if tail_word and (tail_word & (tail_word - 1)) != 0:
+        return -1
+
+    found_token = -1
     if tail_word:
-        if nz.size != 0 or (tail_word & (tail_word - 1)) != 0:
+        found_token = (full_words << 5) + (tail_word.bit_length() - 1)
+
+    n_words = min(full_words, row_len)
+    if n_words & 1:
+        odd_idx = n_words - 1
+        odd_word = int(row_u32[odd_idx])
+        if odd_word:
+            if found_token >= 0 or (odd_word & (odd_word - 1)) != 0:
+                return -1
+            found_token = (odd_idx << 5) + (odd_word.bit_length() - 1)
+
+    even_words = n_words & ~1
+    if even_words > 0 and row_u32.flags.c_contiguous and _IS_LITTLE_ENDIAN:
+        w64 = row_u32[:even_words].view(np.uint64)
+        # Fast O(1) rejection for unconstrained / multi-token rows (most tokens
+        # allow >= 2 ASCII/common ids in the first 64-bit word).
+        w0 = int(w64[0])
+        if w0:
+            if found_token >= 0 or (w0 & (w0 - 1)) != 0:
+                return -1
+            if w64[1:].any():
+                return -1
+            return w0.bit_length() - 1
+        first = int(np.argmax(w64 != 0))
+        val = int(w64[first])
+        if val:
+            if found_token >= 0 or (val & (val - 1)) != 0:
+                return -1
+            if w64[first + 1 :].any():
+                return -1
+            return (first << 6) + (val.bit_length() - 1)
+    elif even_words > 0:
+        nz = np.flatnonzero(row_u32[:even_words])
+        if nz.size > 1 or (nz.size == 1 and found_token >= 0):
             return -1
-        return (full_words << 5) + (tail_word.bit_length() - 1)
-    if nz.size != 1:
-        return -1
-    word_idx = int(nz[0])
-    word = int(row_u32[word_idx])
-    if word == 0 or (word & (word - 1)) != 0:
-        return -1
-    return (word_idx << 5) + (word.bit_length() - 1)
+        if nz.size == 1:
+            word_idx = int(nz[0])
+            word = int(row_u32[word_idx])
+            if word == 0 or (word & (word - 1)) != 0:
+                return -1
+            return (word_idx << 5) + (word.bit_length() - 1)
+
+    return found_token
 
 
 class StructuredOutputManager:

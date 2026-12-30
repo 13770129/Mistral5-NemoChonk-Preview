@@ -149,8 +149,14 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         input_buffers, attn_groups = self._prefill_capture_inputs()
         self.on_prefill_begin(self.max_num_reqs)
+        prefill_capture_fn = self._prefill
+        if getattr(self, "_mtp_prefill_row_bypass_graph", False):
+
+            def prefill_capture_fn(*args, **kwargs):
+                return self._prefill(*args, allow_kv_only_bypass=True, **kwargs)
+
         self.prefill_cudagraph_manager.capture(
-            self._prefill,
+            prefill_capture_fn,
             self.model_state,
             input_buffers,
             self.block_tables,
