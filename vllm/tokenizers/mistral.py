@@ -33,6 +33,7 @@ from pydantic import ValidationError
 from sentencepiece import SentencePieceProcessor
 from transformers.tokenization_mistral_common import MistralCommonBackend
 
+import vllm.envs as envs
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -293,6 +294,13 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
         self._special_token_ids_set = set(self._special_token_ids)
         self._special_tokens = self._get_special_tokens(self._special_token_ids)
         self._special_tokens_set = set(self._special_tokens)
+
+        if self.is_tekken and (
+            envs.VLLM_USE_GIGATOKEN or envs.VLLM_MISTRAL_ENCODE_CACHE_MB > 0
+        ):
+            from vllm.tokenizers.gigatoken import maybe_accelerate_tekkenizer
+
+            maybe_accelerate_tekkenizer(cast(Tekkenizer, self.tokenizer))
 
     def _get_special_token_ids(self) -> list[int]:
         return [i for i in range(len(self._vocab)) if self.tokenizer.is_special(i)]
@@ -611,4 +619,23 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
     def llg_tokenizer(self) -> "llguidance.LLTokenizer":
         if not self.is_tekken:
             raise ValueError("`llg_tokenizer` is only supported for Tekkenizers.")
+        if envs.VLLM_LLG_MISTRAL_SLICES:
+            try:
+                import llguidance as llg
+                from mistral_common.guidance.tokenizer import MistralLLGTokenizer
+
+                general_slices = getattr(llg.LLTokenizer, "general_slices", None)
+                if callable(general_slices):
+                    slices = list(general_slices()) + [
+                        r"[^<\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+",
+                        r"[^<\[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+",
+                    ]
+                    td = MistralLLGTokenizer(self.tokenizer)
+                    return llg.LLTokenizer(llg.TokenizerWrapper(td), slices=slices)
+            except Exception as exc:
+                logger.warning_once(
+                    "Falling back to default llguidance slices on Mistral "
+                    "Tekkenizer: %s",
+                    exc,
+                )
         return from_mistral_tokenizer(self.mistral)

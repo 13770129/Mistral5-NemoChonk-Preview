@@ -296,6 +296,14 @@ def get_tokenizer(
         from vllm.tokenizers.hf import get_cached_tokenizer
 
         tokenizer = get_cached_tokenizer(tokenizer)
+    if (
+        envs.VLLM_USE_GIGATOKEN
+        and not envs.VLLM_USE_FASTOKENS
+        and tokenizer_mode != "mistral"
+    ):
+        from vllm.tokenizers.gigatoken import maybe_accelerate_hf_tokenizer
+
+        tokenizer = maybe_accelerate_hf_tokenizer(tokenizer)
     if not tokenizer.is_fast:
         logger.warning(
             "Using a slow tokenizer. This might cause a significant "

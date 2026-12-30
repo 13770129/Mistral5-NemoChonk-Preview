@@ -16,6 +16,13 @@ if TYPE_CHECKING:
     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
+    VLLM_USE_GIGATOKEN: bool = False
+    VLLM_GIGATOKEN_MIN_BYTES: int = 0
+    VLLM_GIGATOKEN_CACHE_MB: int = 64
+    VLLM_GIGATOKEN_STRICT: bool = False
+    VLLM_GIGATOKEN_PARALLEL: bool = False
+    VLLM_MISTRAL_ENCODE_CACHE_MB: int = 0
+    VLLM_LLG_MISTRAL_SLICES: bool = True
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
@@ -779,6 +786,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`hf`, `deepseek_v32`, `deepseek_v4`, …). The `fastokens`
     # Python package (>= 0.3.6) must be installed.
     "VLLM_USE_FASTOKENS": lambda: bool(int(os.getenv("VLLM_USE_FASTOKENS", "0"))),
+    # Opt-in `gigatoken` (https://github.com/marcelroed/gigatoken) Rust SIMD
+    # BPE tokenizer accelerator (100% bit-exact lossless) for Mistral Tekken
+    # and supported HF fast tokenizers.
+    "VLLM_USE_GIGATOKEN": lambda: (
+        os.getenv("VLLM_USE_GIGATOKEN", "0").strip().lower()
+        in ("1", "true", "yes")
+    ),
+    # Minimum string length (chars) before routing to gigatoken (0 = always).
+    "VLLM_GIGATOKEN_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_GIGATOKEN_MIN_BYTES", "0")
+    ),
+    # Per-worker gigatoken cache cap in MiB (prevents 512 MiB * CPUs RSS bloat).
+    "VLLM_GIGATOKEN_CACHE_MB": lambda: int(
+        os.getenv("VLLM_GIGATOKEN_CACHE_MB", "64")
+    ),
+    # If 1, raise on missing gigatoken or unsupported tokenizer instead of falling back.
+    "VLLM_GIGATOKEN_STRICT": lambda: (
+        os.getenv("VLLM_GIGATOKEN_STRICT", "0").strip().lower()
+        in ("1", "true", "yes")
+    ),
+    # If 1, allow gigatoken multi-core Rayon parallelism on >=2 MiB inputs in
+    # the originating PID (default 0 keeps single-worker RSS & fork safety).
+    "VLLM_GIGATOKEN_PARALLEL": lambda: (
+        os.getenv("VLLM_GIGATOKEN_PARALLEL", "0").strip().lower()
+        in ("1", "true", "yes")
+    ),
+    # Byte-budgeted (MiB) thread-safe segment LRU cache for Mistral Tekkenizer
+    # encode (0 = disabled; e.g. 32 skips re-tokenizing prior turns/system prompts).
+    "VLLM_MISTRAL_ENCODE_CACHE_MB": lambda: int(
+        os.getenv("VLLM_MISTRAL_ENCODE_CACHE_MB", "0")
+    ),
+    # Enable tag-free Mistral `[TOOL_CALLS]` slices in llguidance LLTokenizer
+    # (100% bit-exact mask acceleration on 262K Tekken vocab).
+    "VLLM_LLG_MISTRAL_SLICES": lambda: (
+        os.getenv("VLLM_LLG_MISTRAL_SLICES", "1").strip().lower()
+        not in ("0", "false", "no")
+    ),
     # Interval in seconds to log a warning message when the ring buffer is full
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(
         os.environ.get("VLLM_RINGBUFFER_WARNING_INTERVAL", "60")
@@ -2766,6 +2810,14 @@ def compile_factors() -> dict[str, object]:
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        # CPU-only tokenizer & grammar slice flags do not change compiled graphs.
+        "VLLM_USE_GIGATOKEN",
+        "VLLM_GIGATOKEN_MIN_BYTES",
+        "VLLM_GIGATOKEN_CACHE_MB",
+        "VLLM_GIGATOKEN_STRICT",
+        "VLLM_GIGATOKEN_PARALLEL",
+        "VLLM_MISTRAL_ENCODE_CACHE_MB",
+        "VLLM_LLG_MISTRAL_SLICES",
     }
 
     from vllm.config.utils import normalize_value

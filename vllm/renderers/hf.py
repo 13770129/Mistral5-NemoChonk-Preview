@@ -1090,7 +1090,9 @@ def tokenize_prompt(
     text = prompt["prompt"]
     explicit = want_offsets and params.return_token_offsets
     kwargs = params.get_encode_kwargs()
-    if explicit:
+    if explicit or (
+        want_offsets and getattr(tokenizer, "_vllm_gigatoken_hf_wrapped", False)
+    ):
         kwargs["return_offsets_mapping"] = True
     if want_special_tokens_mask:
         encoding = encode_with_special_tokens_mask(

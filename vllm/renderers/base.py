@@ -893,7 +893,9 @@ class BaseRenderer(ABC, Generic[_T]):
         want_offsets = self._wants_offsets(prompt, params)
         explicit = want_offsets and params.return_token_offsets
         kwargs = params.get_encode_kwargs()
-        if explicit:
+        if explicit or (
+            want_offsets and getattr(tokenizer, "_vllm_gigatoken_hf_wrapped", False)
+        ):
             kwargs["return_offsets_mapping"] = True
         encoding = tokenizer(text, **kwargs)
         return self._build_tokens_prompt(
