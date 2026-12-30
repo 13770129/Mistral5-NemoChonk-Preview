@@ -241,16 +241,15 @@ class Mistral5MTPDecoderLayer(nn.Module):
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
         # The shortcut reads the pre-attention residual, which
-        # post_attention_layernorm may update in place.
-        shortcut_in = residual.clone() if self.has_shortcut else None
+        # post_attention_layernorm may update in place. Delay the clone until
+        # after any final-row slicing (self_attn never mutates residual).
         attn_out = self.self_attn(normed_attn)
         indices = getattr(self, "_kv_only_final_rows", None)
         if indices is not None:
             residual = residual[indices]
-            if shortcut_in is not None:
-                shortcut_in = shortcut_in[indices]
-        if indices is not None and indices.numel() == 0:
-            return hidden_states[:0], residual
+            if indices.numel() == 0:
+                return hidden_states[:0], residual
+        shortcut_in = residual.clone() if self.has_shortcut else None
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
@@ -838,3 +837,112 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
                         "MTP DF-scale packing applied to %d layers",
                         n_packed,
                     )
+
+        self._apply_mtp_latent_df12_and_bf16_router()
+
+    def _apply_mtp_latent_df12_and_bf16_router(self) -> None:
+        """Mirror target VLLM_DFLOAT11_LATENT and VLLM_BF16_ROUTER_WEIGHT on
+        MTP layer(s) so all 3 draft steps unlock SMEM-free W10-6 sm86_gemv_v2
+        with 100% bit-exact DF12/BF16 weights."""
+        layers_container = getattr(self, "layers", None)
+        if layers_container is None:
+            layers_container = getattr(
+                getattr(self, "model", None), "layers", None
+            )
+        if layers_container is None:
+            return
+        layers = (
+            list(layers_container.values())
+            if hasattr(layers_container, "values")
+            else list(layers_container)
+        )
+        if os.environ.get("VLLM_DFLOAT11_LATENT", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            from vllm.models.mistral.mistral5.nvidia.sm86_df12 import (
+                compress_bf16_to_df12,
+            )
+
+            orig_bytes = 0
+            comp_bytes = 0
+            n_comp = 0
+            for layer in layers:
+                mlp = getattr(layer, "mlp", None)
+                targets = (
+                    getattr(mlp, "routed_expert_down_proj", None),
+                    getattr(mlp, "routed_expert_up_proj", None),
+                )
+                for lin in targets:
+                    if (
+                        lin is None
+                        or not hasattr(lin, "weight")
+                        or lin.weight.dtype != torch.bfloat16
+                        or lin.weight.ndim != 2
+                        or not lin.weight.is_cuda
+                        or lin.weight.shape[0] <= 0
+                        or lin.weight.shape[1] % 16 != 0
+                    ):
+                        continue
+                    w = lin.weight.data
+                    df12_w = compress_bf16_to_df12(w)
+                    if df12_w.exp_base < 0:
+                        del df12_w
+                        continue
+                    orig_bytes += w.numel() * 2
+                    comp_bytes += df12_w.nbytes
+                    lin._df12_weight = df12_w
+                    lin.weight = nn.Parameter(
+                        torch.empty(
+                            (0, w.shape[1]), dtype=w.dtype, device=w.device
+                        ),
+                        requires_grad=False,
+                    )
+                    del w
+                    n_comp += 1
+            if n_comp:
+                torch.accelerator.empty_cache()
+                logger.info(
+                    "MTP VLLM_DFLOAT11_LATENT=1: bit-exact DF12 compressed "
+                    "%d latent MoE projections %.1f MiB -> %.1f MiB "
+                    "(saved %.1f MiB)",
+                    n_comp,
+                    orig_bytes / (1024 * 1024),
+                    comp_bytes / (1024 * 1024),
+                    (orig_bytes - comp_bytes) / (1024 * 1024),
+                )
+        if os.environ.get("VLLM_BF16_ROUTER_WEIGHT", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            n_conv = 0
+            saved_bytes = 0
+            for layer in layers:
+                gate = getattr(getattr(layer, "mlp", None), "gate", None)
+                if (
+                    gate is None
+                    or not hasattr(gate, "weight")
+                    or gate.weight.dtype != torch.float32
+                    or gate.weight.ndim != 2
+                ):
+                    continue
+                w = gate.weight.data
+                w_bf16 = w.to(torch.bfloat16)
+                if torch.equal(w, w_bf16.to(torch.float32)):
+                    gate.weight.data = w_bf16.data
+                    saved_bytes += w.numel() * 2
+                    n_conv += 1
+                else:
+                    logger.warning_once(
+                        "MTP VLLM_BF16_ROUTER_WEIGHT=1: MTP gate weight is "
+                        "not representable in BF16; keeping FP32"
+                    )
+            if n_conv:
+                logger.info(
+                    "MTP VLLM_BF16_ROUTER_WEIGHT=1: converted %d MTP router "
+                    "weights to BF16 (saved %.1f MiB)",
+                    n_conv,
+                    saved_bytes / (1024 * 1024),
+                )

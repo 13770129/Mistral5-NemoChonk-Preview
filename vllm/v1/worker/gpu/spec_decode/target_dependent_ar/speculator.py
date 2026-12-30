@@ -77,6 +77,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             .lower()
             not in ("0", "false", "no")
         )
+        self._mtp_prefill_row_bypass_graph = (
+            os.environ.get("VLLM_MTP_PREFILL_ROW_BYPASS_GRAPH", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no")
+        )
 
     def _hidden_states_rows(self, cudagraph_max: int) -> int:
         # Decode writes one row per request, so the fixed buffer must span at
@@ -191,12 +197,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         k_steps = self.get_decode_capture_steps()
         if k_steps <= 1:
             return
-        prefill_full_reqs = {
-            desc.num_reqs
+        prefill_full_keys = {
+            (desc.num_reqs, desc.uniform_token_count)
             for desc in self.prefill_cudagraph_manager.graphs
             if desc.cg_mode == CUDAGraphMode.FULL
             and desc.num_reqs is not None
-            and desc.uniform_token_count == k_steps + 1
+            and desc.uniform_token_count is not None
+            and desc.uniform_token_count >= 2
             and desc.num_active_loras == 0
             and desc.num_ubatches == 1
         }
@@ -209,15 +216,15 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             and desc.num_active_loras == 0
             and desc.num_ubatches == 1
         }
-        common_reqs = sorted(
+        common_keys = sorted(
             (
-                r
-                for r in (prefill_full_reqs & decode_full_reqs)
-                if r <= self._unified_mtp_max_reqs
+                (r, q)
+                for r, q in prefill_full_keys
+                if r in decode_full_reqs and r <= self._unified_mtp_max_reqs
             ),
             reverse=True,
         )
-        if not common_reqs:
+        if not common_keys:
             return
 
         prefill_input_buffers, prefill_attn_groups = (
@@ -231,8 +238,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.decode_base_seq_lens.zero_()
             self.current_draft_step.zero_()
 
-        def create_unified_fn(num_reqs: int):
-            num_prefill_tokens = num_reqs * (k_steps + 1)
+        def create_unified_fn(key: tuple[int, int]):
+            num_reqs, uniform_token_count = key
+            num_prefill_tokens = num_reqs * uniform_token_count
             prefill_attn_metadata, prefill_slot_mappings = (
                 prepare_inputs_to_capture(
                     num_reqs,
@@ -243,7 +251,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                     prefill_attn_groups,
                     self.kv_cache_config,
                     full_cudagraph=True,
-                    max_query_len=k_steps + 1,
+                    max_query_len=uniform_token_count,
                     slot_mappings_buffer=prefill_slot_buf,
                 )
             )
@@ -271,7 +279,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                         prefill_slot_mappings,
                         num_tokens_across_dp=None,
                         cudagraph_runtime_mode=cg_mode,
-                        allow_kv_only_bypass=False,
+                        allow_kv_only_bypass=self._mtp_prefill_row_bypass_graph,
                     )
                     self.on_prefill_end(num_reqs)
                     self._prepare_decode_inputs_from_base(num_reqs)
@@ -292,7 +300,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             return unified_step
 
         self.prefill_cudagraph_manager.capture_unified(
-            common_reqs, create_unified_fn, reset_state
+            common_keys, create_unified_fn, reset_state
         )
 
     def supports_batch_sharded_draft_logits(self) -> bool:
@@ -445,13 +453,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             and num_speculative_tokens > 1
             and prefill_batch_desc.cg_mode == CUDAGraphMode.FULL
             and prefill_batch_desc.num_reqs == num_reqs
-            and prefill_batch_desc.uniform_token_count == unified_k_steps + 1
+            and prefill_batch_desc.uniform_token_count is not None
             and prefill_batch_desc.num_active_loras == 0
             and prefill_batch_desc.num_ubatches == 1
             and self.prefill_cudagraph_manager is not None
             and (
                 unified_graph := self.prefill_cudagraph_manager.unified_graphs.get(
-                    num_reqs
+                    (num_reqs, prefill_batch_desc.uniform_token_count)
                 )
             )
             is not None
@@ -613,7 +621,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         kv_only_bypass = (
             allow_kv_only_bypass
             and getattr(self, "_mtp_prefill_row_bypass", False)
-            and cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and (
+                cudagraph_runtime_mode == CUDAGraphMode.NONE
+                or (
+                    cudagraph_runtime_mode == CUDAGraphMode.FULL
+                    and getattr(self, "_mtp_prefill_row_bypass_graph", True)
+                )
+            )
             and self.pcp_manager is None
             and setter is not None
             and getattr(

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Any
 
 import torch
 
@@ -41,7 +42,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.unified_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.unified_graphs: dict[Any, torch.cuda.CUDAGraph] = {}
         self._captured_spec_steps: int | None = None
 
     def release_graphs(self) -> None:
@@ -164,26 +165,27 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
     @torch.inference_mode()
     def capture_unified(
         self,
-        num_reqs_list: list[int],
-        create_unified_fn: Callable[[int], Callable[[CUDAGraphMode], None]],
+        graph_keys: list[Any],
+        create_unified_fn: Callable[[Any], Callable[[CUDAGraphMode], None]],
         reset_fn: Callable[[], None],
     ) -> None:
         """Capture 1-graph fused MTP (prefill + compact + decode steps) per
-        exact `num_reqs` into the shared CUDA graph pool."""
-        if not num_reqs_list or self.cudagraph_mode == CUDAGraphMode.NONE:
+        exact graph key (`(num_reqs, uniform_token_count)` or `num_reqs`)
+        into the shared CUDA graph pool."""
+        if not graph_keys or self.cudagraph_mode == CUDAGraphMode.NONE:
             return
         try:
             with graph_capture(self.device) as context:
                 self.capture_stream = context.stream
-                for num_reqs in num_reqs_list:
+                for key in graph_keys:
                     # Warmup eagerly with CUDAGraphMode.NONE (matching
                     # CudaGraphManager._warmup_for_capture) before capturing.
                     reset_fn()
-                    warm_fn = create_unified_fn(num_reqs)
+                    warm_fn = create_unified_fn(key)
                     warm_fn(CUDAGraphMode.NONE)
                     # Prepare fresh metadata & reset draft step for capture.
                     reset_fn()
-                    cap_fn = create_unified_fn(num_reqs)
+                    cap_fn = create_unified_fn(key)
                     graph = torch.cuda.CUDAGraph()
                     get_offloader().sync_prev_onload()
                     with (
@@ -192,7 +194,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                     ):
                         cap_fn(CUDAGraphMode.FULL)
                         get_offloader().join_after_forward()
-                    self.unified_graphs[num_reqs] = graph
+                    self.unified_graphs[key] = graph
                     compilation_counter.num_cudagraph_captured += 1
         finally:
             reset_fn()
