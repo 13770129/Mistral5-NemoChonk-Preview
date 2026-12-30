@@ -22,6 +22,7 @@ TP rank holds an identical corpus without any collective.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -82,6 +83,7 @@ def _suffix_local_scan_kernel(
     Lp1,  # int64 packing radix (> any position)
     MAX_DEPTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    EARLY_EXIT: tl.constexpr = True,
 ):
     """Per (request, block): best (match_len, end_pos) packed into one int64.
 
@@ -98,22 +100,42 @@ def _suffix_local_scan_kernel(
 
     scratch_off = b * scratch_stride + blk
     # Blocks past the last candidate (an occurrence must leave a token).
-    if blk * BLOCK >= seq_len:
-        tl.store(scratch_ptr + scratch_off, tl.zeros((), tl.int64))
-        return
+    if EARLY_EXIT:
+        if (blk * BLOCK >= seq_len) | (num_sampled <= 0):
+            tl.store(scratch_ptr + scratch_off, tl.zeros((), tl.int64))
+            return
 
-    pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
-    match_len = tl.zeros([BLOCK], dtype=tl.int64)
-    for t in range(MAX_DEPTH):
-        # Request token t back from its end (newest first).
-        tail_pos = seq_len - 1 - t
-        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
-        src_pos = pos - 1 - t
-        ok = active & (src_pos >= 0) & (tail_pos >= 0)
-        tok = tl.load(row + src_pos, mask=ok, other=-1)
-        active = ok & (tok == tail_tok)
-        match_len += active.to(tl.int64)
+        pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        active = (pos >= 1) & (pos < seq_len)
+        match_len = tl.zeros([BLOCK], dtype=tl.int64)
+        t = 0
+        while (t < MAX_DEPTH) & (tl.max(active.to(tl.int32), axis=0) != 0):
+            # Request token t back from its end (newest first).
+            tail_pos = seq_len - 1 - t
+            tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
+            src_pos = pos - 1 - t
+            ok = active & (src_pos >= 0) & (tail_pos >= 0)
+            tok = tl.load(row + src_pos, mask=ok, other=-1)
+            active = ok & (tok == tail_tok)
+            match_len += active.to(tl.int64)
+            t += 1
+    else:
+        if blk * BLOCK >= seq_len:
+            tl.store(scratch_ptr + scratch_off, tl.zeros((), tl.int64))
+            return
+
+        pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
+        match_len = tl.zeros([BLOCK], dtype=tl.int64)
+        for t in range(MAX_DEPTH):
+            # Request token t back from its end (newest first).
+            tail_pos = seq_len - 1 - t
+            tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
+            src_pos = pos - 1 - t
+            ok = active & (src_pos >= 0) & (tail_pos >= 0)
+            tok = tl.load(row + src_pos, mask=ok, other=-1)
+            active = ok & (tok == tail_tok)
+            match_len += active.to(tl.int64)
 
     score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
     tl.store(scratch_ptr + scratch_off, tl.max(score, axis=0))
@@ -524,6 +546,9 @@ class SuffixSpeculator(BaseSpeculator):
         self.max_depth: int = spec.suffix_decoding_max_tree_depth
         self.max_num_reqs: int = vllm_config.scheduler_config.max_num_seqs
         self.max_model_len: int = vllm_config.model_config.max_model_len
+        self._local_scan_early_exit: bool = os.environ.get(
+            "VLLM_SUFFIX_LOCAL_SCAN_EARLY_EXIT", "1"
+        ).strip().lower() not in ("0", "false", "no")
 
         L = self.max_model_len
         if L >= 1024:
@@ -759,6 +784,7 @@ class SuffixSpeculator(BaseSpeculator):
             self.max_model_len + 1,
             MAX_DEPTH=self.max_depth,
             BLOCK=self.block_l,
+            EARLY_EXIT=self._local_scan_early_exit,
             num_warps=4,
         )
         _suffix_finalize_kernel[(num_reqs,)](

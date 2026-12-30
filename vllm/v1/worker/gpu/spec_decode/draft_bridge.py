@@ -103,7 +103,9 @@ def apply_draft_bridge(
     assert draft_tokens.stride(1) == 1
     idx_mapping = idx_mapping.contiguous()
     if use_suffix is not None:
-        use_suffix = use_suffix.to(torch.int32).contiguous()
+        if use_suffix.dtype not in (torch.bool, torch.int32):
+            use_suffix = use_suffix.to(torch.int32)
+        use_suffix = use_suffix.contiguous()
     if overridden is not None:
         overridden = overridden.to(torch.int32).contiguous()
 

@@ -10,7 +10,10 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.async_utils import new_d2h_stream, stream
-from vllm.v1.worker.gpu.spec_decode.draft_bridge import apply_draft_bridge
+from vllm.v1.worker.gpu.spec_decode.draft_bridge import (
+    _device_tensor,
+    apply_draft_bridge,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -48,6 +51,84 @@ def _mark_onehot_draft_rows_kernel(
         if k >= 2:
             flag = flag | is_bridged
         tl.store(onehot_ptr + row + k, flag.to(tl.int32))
+
+
+@triton.jit
+def _merge_suffix_and_bridge_kernel(
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    suffix_drafts_ptr,
+    suffix_drafts_stride,
+    match_lens_ptr,
+    num_valid_ptr,
+    use_suffix_out_ptr,
+    suffix_valid_k_out_ptr,
+    bridged_ptr,
+    idx_mapping_ptr,
+    total_len_ptr,
+    token_ids_ptr,
+    token_ids_stride,
+    threshold,
+    NUM_STEPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fused in-place suffix merge + draft bridge (single launch, zero cast)."""
+    req_idx = tl.program_id(0)
+    match_len = tl.load(match_lens_ptr + req_idx)
+    num_valid = tl.load(num_valid_ptr + req_idx)
+    use = match_len >= threshold
+    tl.store(use_suffix_out_ptr + req_idx, use)
+    if suffix_valid_k_out_ptr is not None:
+        tl.store(
+            suffix_valid_k_out_ptr + req_idx,
+            tl.where(use, num_valid, 0).to(tl.int32),
+        )
+    if bridged_ptr is not None:
+        tl.store(bridged_ptr + req_idx, 0)
+    d_row = req_idx.to(tl.int64) * draft_tokens_stride
+    if use:
+        s_row = req_idx.to(tl.int64) * suffix_drafts_stride
+        for k in tl.static_range(NUM_STEPS):
+            if k < num_valid:
+                tok = tl.load(suffix_drafts_ptr + s_row + k)
+                tok = tl.maximum(tok, 0)
+                tl.store(draft_tokens_ptr + d_row + k, tok)
+        return
+
+    req = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    seq_len = tl.load(total_len_ptr + req).to(tl.int64)
+    if seq_len < NUM_STEPS + 2:
+        return
+
+    d0 = tl.load(draft_tokens_ptr + d_row)
+    d1 = tl.load(draft_tokens_ptr + d_row + 1)
+    row = token_ids_ptr + req * token_ids_stride
+
+    end = seq_len - NUM_STEPS
+    start_block = tl.maximum(0, seq_len - 4096) // BLOCK
+    end_block = end // BLOCK
+    b = end_block
+    found_pos = tl.full((), -1, tl.int64)
+    while (b >= start_block) & (found_pos < 0):
+        offsets = tl.arange(0, BLOCK)
+        p = b * BLOCK + offsets
+        mask = (p >= 0) & (p <= end)
+        t0 = tl.load(row + p, mask=mask, other=0).to(tl.int64)
+        t1 = tl.load(row + p + 1, mask=mask, other=0).to(tl.int64)
+        match = mask & (t0 == d0) & (t1 == d1)
+        best_pos = tl.max(tl.where(match, p, -1))
+        found_pos = tl.maximum(found_pos, best_pos)
+        b -= 1
+    if found_pos >= 0:
+        for s in tl.static_range(2, NUM_STEPS):
+            tl.store(
+                draft_tokens_ptr + d_row + s,
+                tl.load(row + found_pos + s).to(
+                    draft_tokens_ptr.dtype.element_ty
+                ),
+            )
+        if bridged_ptr is not None:
+            tl.store(bridged_ptr + req_idx, 1)
 
 
 @triton.jit
@@ -121,6 +202,9 @@ class MTPSpeculator(TargetDependentARSpeculator):
         self._req_states = req_states
         self._draft_bridge_enabled = os.environ.get(
             "VLLM_DRAFT_BRIDGE", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self._fused_suffix_bridge = os.environ.get(
+            "VLLM_FUSED_SUFFIX_BRIDGE", "1"
         ).strip().lower() not in ("0", "false", "no")
         # Asymmetric hybrid MTP: MTP drafts for a limited, adaptively chosen
         # number of steps while the suffix proposer fills the full
@@ -483,18 +567,67 @@ class MTPSpeculator(TargetDependentARSpeculator):
                     if need_valid_k
                     else None
                 )
-                _merge_suffix_drafts_inplace_kernel[(num_reqs,)](
-                    draft_tokens,
-                    draft_tokens.stride(0),
-                    suffix.drafts,
-                    suffix.drafts.stride(0),
-                    suffix.match_lens,
-                    suffix.num_valid,
-                    use_suffix,
-                    suffix_valid_k,
-                    self.suffix_match_threshold,
-                    n,
+                do_bridge = (
+                    self._draft_bridge_enabled
+                    and self._req_states is not None
+                    and n >= 3
+                    and n_mtp >= 2
                 )
+                if do_bridge and self._fused_suffix_bridge and num_reqs > 0:
+                    token_ids = getattr(
+                        self._req_states, "all_token_ids", None
+                    )
+                    if token_ids is None:
+                        token_ids = self._req_states.token_ids
+                    seq_lens = getattr(self._req_states, "total_len", None)
+                    if seq_lens is None:
+                        seq_lens = getattr(
+                            self._req_states, "num_tokens", None
+                        )
+                    if seq_lens is None:
+                        seq_lens = self._req_states.num_computed_tokens
+                    token_ids_gpu = _device_tensor(token_ids).contiguous()
+                    seq_lens_gpu = _device_tensor(seq_lens).contiguous()
+                    idx_map_gpu = input_batch.idx_mapping[:num_reqs].contiguous()
+                    overridden = (
+                        self._bridge_mask[:num_reqs] if need_valid_k else None
+                    )
+                    assert draft_tokens.stride(1) == 1
+                    _merge_suffix_and_bridge_kernel[(num_reqs,)](
+                        draft_tokens,
+                        draft_tokens.stride(0),
+                        suffix.drafts,
+                        suffix.drafts.stride(0),
+                        suffix.match_lens,
+                        suffix.num_valid,
+                        use_suffix,
+                        suffix_valid_k,
+                        overridden,
+                        idx_map_gpu,
+                        seq_lens_gpu,
+                        token_ids_gpu,
+                        token_ids_gpu.stride(0),
+                        self.suffix_match_threshold,
+                        NUM_STEPS=n,
+                        BLOCK=256,
+                        num_warps=1,
+                    )
+                    if overridden is not None:
+                        bridged = overridden
+                    do_bridge = False
+                else:
+                    _merge_suffix_drafts_inplace_kernel[(num_reqs,)](
+                        draft_tokens,
+                        draft_tokens.stride(0),
+                        suffix.drafts,
+                        suffix.drafts.stride(0),
+                        suffix.match_lens,
+                        suffix.num_valid,
+                        use_suffix,
+                        suffix_valid_k,
+                        self.suffix_match_threshold,
+                        n,
+                    )
             else:
                 use_suffix = (
                     suffix.match_lens[:num_reqs]
@@ -525,12 +658,13 @@ class MTPSpeculator(TargetDependentARSpeculator):
                                 self.draft_token_confidence_probs.dtype
                             )
                         )
-            if (
-                self._draft_bridge_enabled
-                and self._req_states is not None
-                and n >= 3
-                and n_mtp >= 2
-            ):
+                do_bridge = (
+                    self._draft_bridge_enabled
+                    and self._req_states is not None
+                    and n >= 3
+                    and n_mtp >= 2
+                )
+            if do_bridge:
                 overridden = None
                 if (
                     self.draft_logits is not None
