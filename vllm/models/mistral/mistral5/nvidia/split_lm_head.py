@@ -15,6 +15,7 @@ streams) because direct peer-to-peer mappings are not assumed available.
 from __future__ import annotations
 
 import ctypes
+import os
 
 import numpy as np
 import torch
@@ -253,6 +254,89 @@ def _apply_half_mask_kernel(
     )
 
 
+def analyze_grammar_logit_mask(
+    grammar_mask: np.ndarray, vocab_size: int
+) -> tuple[np.ndarray, list[int]]:
+    """Classify per-row grammar bitmasks into single-token forced vs unforced.
+
+    Returns `(forced_tokens, unforced_rows)`:
+    - `forced_tokens`: `int64[m]` with `forced_tokens[r] = t` when row `r`
+      permits exactly ONE valid token `t` in `[0, vocab_size)`, else `-1`.
+    - `unforced_rows`: list of row indices `r` with `forced_tokens[r] < 0`
+      (including unconstrained rows and degenerate 0-bit rows).
+
+    100% strictly lossless: when only 1 token is unmasked (`!= -inf`), argmax
+    under every temperature, seed, and `min_p` is deterministically that token.
+    """
+    if grammar_mask.dtype == np.uint32:
+        grammar_mask = grammar_mask.view(np.int32)
+    elif grammar_mask.dtype != np.int32:
+        grammar_mask = np.asarray(grammar_mask, dtype=np.int32)
+    m, words = grammar_mask.shape
+    forced_tokens = np.full((m,), -1, dtype=np.int64)
+    unforced_rows: list[int] = []
+    if words == 0:
+        return forced_tokens, list(range(m))
+    rem = vocab_size & 31
+    tail_mask = (1 << rem) - 1 if rem else 0xFFFFFFFF
+
+    for r in range(m):
+        row = grammar_mask[r]
+        # O(1) multi-bit early reject (catches unconstrained rows and dense
+        # JSON string masks in ~1-2 us without scanning all 8192 words).
+        w0 = int(row[0]) & (tail_mask if (rem != 0 and words == 1) else 0xFFFFFFFF)
+        if w0 != 0 and (w0 & (w0 - 1)) != 0:
+            unforced_rows.append(r)
+            continue
+        if words >= 2:
+            w1 = int(row[1]) & (
+                tail_mask if (rem != 0 and words == 2) else 0xFFFFFFFF
+            )
+            if (w0 != 0 and w1 != 0) or (w1 != 0 and (w1 & (w1 - 1)) != 0):
+                unforced_rows.append(r)
+                continue
+
+        # Zero-allocation sparse scan for forced-token candidates.
+        if rem == 0:
+            if int(np.count_nonzero(row)) == 1:
+                word_idx = int(np.argmax(row != 0))
+                w = int(row[word_idx]) & 0xFFFFFFFF
+                if (w & (w - 1)) == 0:
+                    tok = (word_idx << 5) + (w.bit_length() - 1)
+                    if 0 <= tok < vocab_size:
+                        forced_tokens[r] = tok
+                        continue
+        else:
+            head_nz = int(np.count_nonzero(row[:-1])) if words > 1 else 0
+            tail_w = int(row[-1]) & tail_mask
+            if head_nz + (1 if tail_w != 0 else 0) == 1:
+                if tail_w != 0:
+                    word_idx, w = words - 1, tail_w
+                else:
+                    word_idx = int(np.argmax(row[:-1] != 0))
+                    w = int(row[word_idx]) & 0xFFFFFFFF
+                if (w & (w - 1)) == 0:
+                    tok = (word_idx << 5) + (w.bit_length() - 1)
+                    if 0 <= tok < vocab_size:
+                        forced_tokens[r] = tok
+                        continue
+        unforced_rows.append(r)
+    return forced_tokens, unforced_rows
+
+
+def _is_half_mask_unconstrained(half_mask: np.ndarray) -> bool:
+    """True iff every bit in `half_mask` is allowed (all int32 words == -1)."""
+    if half_mask.size == 0:
+        return True
+    if half_mask.dtype == np.uint32:
+        half_mask = half_mask.view(np.int32)
+    elif half_mask.dtype != np.int32:
+        half_mask = np.asarray(half_mask, dtype=np.int32)
+    if half_mask.flat[0] != -1:
+        return False
+    return bool((half_mask == -1).all())
+
+
 def build_grammar_logit_mask(
     grammar_output, input_batch, m: int, vocab_size: int, adaptive: bool = False
 ):
@@ -454,7 +538,8 @@ class SplitDF12LMHead:
             ]
             self._mask_ev0 = [torch.cuda.Event() for _ in range(4)]
             self._mask_ev1 = [torch.cuda.Event() for _ in range(4)]
-            self._mask_slot_used = [False] * 4
+            self._mask_slot_used0 = [False] * 4
+            self._mask_slot_used1 = [False] * 4
             self._mask_slot = 0
             self._mask0 = torch.empty(
                 (self.max_rows, self._mask_words_lo),
@@ -462,6 +547,172 @@ class SplitDF12LMHead:
             self._mask1 = torch.empty(
                 (self.max_rows, self._mask_words_hi),
                 dtype=torch.int32, device=self.dev1)
+        self._forced_skip_enabled = os.environ.get(
+            "VLLM_SPLIT_LM_HEAD_FORCED_SKIP", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self._forced_out_tok = torch.empty(
+            (self.max_rows,), dtype=torch.int64, device=self.dev0
+        )
+        self._forced_out_val = torch.empty(
+            (self.max_rows,), dtype=self._val_dtype, device=self.dev0
+        )
+        # Pinned async staging ring for forced tokens: NEVER do a synchronous
+        # pageable H2D copy while GPU0 may still be running HummingRemoteVault
+        # doorbells on cur0 (pageable cudaMemcpy can hold the CUDA driver lock
+        # while draining cur0, deadlocking the Vault watcher's cudaGraphLaunch).
+        self._forced_tok_ring = 16
+        self._forced_tok_host = [
+            torch.empty((self.max_rows,), dtype=torch.int64, pin_memory=True)
+            for _ in range(self._forced_tok_ring)
+        ]
+        self._forced_tok_ev = [
+            torch.cuda.Event() for _ in range(self._forced_tok_ring)
+        ]
+        self._forced_tok_used = [False] * self._forced_tok_ring
+        self._forced_tok_slot = 0
+        # Pre-load all Triton kernel modules on both dev0 and dev1 during init
+        # (while GPU0/GPU1 are idle) so cuModuleLoadData never fires mid-decode
+        # while HummingRemoteVault doorbells are in flight (prevents GPU1 CUDA
+        # context lock deadlock).
+        self._warmup_triton_kernels()
+
+    def _warmup_triton_kernels(self) -> None:
+        """Warm up all SplitDF12LMHead Triton kernels on dev0 and dev1."""
+        use_fp64 = self._val_dtype == torch.float64
+        cur0 = torch.cuda.current_stream(self.dev0)
+
+        with torch.accelerator.device_index(self.dev0.index):
+            self._in_gpu0.zero_()
+            self._out_gpu0.zero_()
+            self._logits0[:1].zero_()
+            self._row_max0[:1].zero_()
+            self._row_max1_dev0[:1].zero_()
+            self._global_max0[:1].zero_()
+            if self._mask_ok:
+                self._mask0[:1].fill_(-1)
+                _apply_half_mask_kernel[(1, self._num_blocks)](
+                    self._logits0[:1], self._logits0.stride(0),
+                    self._mask0[:1], self._mask_words_lo,
+                    self.half, BLOCK_SIZE=_BLOCK_SIZE,
+                )
+            _row_max_partial_kernel[(1, self._num_blocks)](
+                self._logits0[:1], self._logits0.stride(0),
+                self._rowmax_partial0[:1], self._rowmax_partial0.stride(0),
+                self.half, BLOCK_SIZE=_BLOCK_SIZE,
+            )
+            _row_max_reduce_kernel[(1,)](
+                self._rowmax_partial0[:1], self._rowmax_partial0.stride(0),
+                self._row_max0[:1], self._num_blocks,
+                PADDED_BLOCKS=self._padded_blocks,
+            )
+            _max_rows_kernel[(1,)](
+                self._row_max0[:1], self._row_max1_dev0[:1],
+                self._global_max0[:1],
+            )
+            temp0, seeds0, minp0, exp0, pos0, _ = self._input_views(
+                self._in_gpu0
+            )
+            _exact_ze_target_argmax_kernel[(1, self._num_blocks)](
+                self._local_argmax0[:1], self._local_argmax0.stride(0),
+                self._local_max0[:1], self._local_max0.stride(0),
+                self._logits0[:1], self._logits0.stride(0),
+                exp0[:1], temp0[:1], seeds0[:1], pos0[:1],
+                None, None,
+                self.half, vocab_offset=0,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                USE_FP64=use_fp64,
+                APPLY_TEMPERATURE=True,
+                HAS_MIN_P=False,
+            )
+            _exact_ze_target_argmax_kernel[(1, self._num_blocks)](
+                self._local_argmax0[:1], self._local_argmax0.stride(0),
+                self._local_max0[:1], self._local_max0.stride(0),
+                self._logits0[:1], self._logits0.stride(0),
+                exp0[:1], temp0[:1], seeds0[:1], pos0[:1],
+                minp0[:1], self._global_max0[:1],
+                self.half, vocab_offset=0,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                USE_FP64=use_fp64,
+                APPLY_TEMPERATURE=True,
+                HAS_MIN_P=True,
+            )
+            outv0_val, outv0_idx, _ = self._output_views(self._out_gpu0)
+            _combine_split_best_kernel[(1,)](
+                self._local_max0[:1], self._local_max0.stride(0),
+                self._local_argmax0[:1], self._local_argmax0.stride(0),
+                outv0_val[:1], outv0_idx[:1],
+                self._best_val0[:1], self._best_tok0[:1],
+                self._num_blocks,
+                PADDED_BLOCKS=self._padded_blocks,
+            )
+
+        with torch.accelerator.device_index(self.dev1.index), torch.cuda.stream(
+            self.stream1
+        ):
+            self._in_gpu1.zero_()
+            self._out_gpu1.zero_()
+            self._logits1[:1].zero_()
+            self._row_max0_dev1[:1].zero_()
+            self._global_max1[:1].zero_()
+            if self._mask_ok:
+                self._mask1[:1].fill_(-1)
+                _apply_half_mask_kernel[(1, self._num_blocks)](
+                    self._logits1[:1], self._logits1.stride(0),
+                    self._mask1[:1], self._mask_words_hi,
+                    self.half, BLOCK_SIZE=_BLOCK_SIZE,
+                )
+            outv1_val, outv1_idx, outv1_rm = self._output_views(self._out_gpu1)
+            _row_max_partial_kernel[(1, self._num_blocks)](
+                self._logits1[:1], self._logits1.stride(0),
+                self._rowmax_partial1[:1], self._rowmax_partial1.stride(0),
+                self.half, BLOCK_SIZE=_BLOCK_SIZE,
+            )
+            _row_max_reduce_kernel[(1,)](
+                self._rowmax_partial1[:1], self._rowmax_partial1.stride(0),
+                outv1_rm[:1], self._num_blocks,
+                PADDED_BLOCKS=self._padded_blocks,
+            )
+            _max_rows_kernel[(1,)](
+                outv1_rm[:1], self._row_max0_dev1[:1],
+                self._global_max1[:1],
+            )
+            temp1, seeds1, minp1, exp1, pos1, _ = self._input_views(
+                self._in_gpu1
+            )
+            _exact_ze_target_argmax_kernel[(1, self._num_blocks)](
+                self._local_argmax1[:1], self._local_argmax1.stride(0),
+                self._local_max1[:1], self._local_max1.stride(0),
+                self._logits1[:1], self._logits1.stride(0),
+                exp1[:1], temp1[:1], seeds1[:1], pos1[:1],
+                None, None,
+                self.half, vocab_offset=self.half,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                USE_FP64=use_fp64,
+                APPLY_TEMPERATURE=True,
+                HAS_MIN_P=False,
+            )
+            _exact_ze_target_argmax_kernel[(1, self._num_blocks)](
+                self._local_argmax1[:1], self._local_argmax1.stride(0),
+                self._local_max1[:1], self._local_max1.stride(0),
+                self._logits1[:1], self._logits1.stride(0),
+                exp1[:1], temp1[:1], seeds1[:1], pos1[:1],
+                minp1[:1], self._global_max1[:1],
+                self.half, vocab_offset=self.half,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                USE_FP64=use_fp64,
+                APPLY_TEMPERATURE=True,
+                HAS_MIN_P=True,
+            )
+            _reduce_half_best_kernel[(1,)](
+                self._local_max1[:1], self._local_max1.stride(0),
+                self._local_argmax1[:1], self._local_argmax1.stride(0),
+                outv1_val[:1], outv1_idx[:1],
+                self._num_blocks,
+                PADDED_BLOCKS=self._padded_blocks,
+            )
+        torch.cuda.set_stream(cur0)
+        cur0.synchronize()
+        self.stream1.synchronize()
 
     def _input_views(self, buf: torch.Tensor):
         mreq = max(self.max_num_reqs, self.max_rows)
@@ -722,6 +973,20 @@ class SplitDF12LMHead:
             values = torch.tanh(values / soft_cap) * soft_cap
         return ids.contiguous(), values.contiguous()
 
+    def _copy_forced_tokens_async(
+        self, forced_tokens: np.ndarray, m: int
+    ) -> None:
+        """Copy forced token IDs onto GPU0 using pinned non_blocking H2D."""
+        slot = self._forced_tok_slot
+        self._forced_tok_slot = (slot + 1) % self._forced_tok_ring
+        if self._forced_tok_used[slot] and not self._forced_tok_ev[slot].query():
+            self._forced_tok_ev[slot].synchronize()
+        self._forced_tok_used[slot] = True
+        buf = self._forced_tok_host[slot][:m]
+        buf.numpy()[:] = forced_tokens
+        self._forced_out_tok[:m].copy_(buf, non_blocking=True)
+        self._forced_tok_ev[slot].record(torch.cuda.current_stream(self.dev0))
+
     def exact_ze_argmax(
         self,
         hidden_states: torch.Tensor,
@@ -739,11 +1004,82 @@ class SplitDF12LMHead:
         Returns (best_tok [M] int64, best_val [M]) on GPU0. Packed staging
         keeps the steady-state cross-device exchange to one input transfer,
         one optional row_max transfer, and one output transfer.
+
+        When `grammar_mask` is provided and `VLLM_SPLIT_LM_HEAD_FORCED_SKIP=1`,
+        rows whose bitmask permits exactly one token bypass the 262K DF12
+        LM-head GEMV and GPU1 PCIe transfer completely (100% bit-exact for
+        `best_tok`; `best_val` is set to `0.0` on forced-skipped rows since
+        `_exact_ze_verify_kernel` selects block 0 unconditionally), and
+        unconstrained half-masks skip H2D upload and masking launches.
         """
         m = hidden_states.shape[0]
         assert 0 < m <= self.max_rows
         assert hidden_states.dtype == torch.bfloat16
         assert hidden_states.shape[1] == self.K
+
+        if grammar_mask is not None:
+            if (
+                not self._mask_ok
+                or grammar_mask.shape != (m, self._mask_words_total)
+            ):
+                raise ValueError("grammar_mask shape unsupported")
+            if self._forced_skip_enabled:
+                forced_tokens, unforced_rows = analyze_grammar_logit_mask(
+                    grammar_mask, 2 * self.half
+                )
+                if len(unforced_rows) == 0:
+                    # Every row is deterministically forced -> skip 262K LM-head!
+                    self._copy_forced_tokens_async(forced_tokens, m)
+                    self._forced_out_val[:m].zero_()
+                    return self._forced_out_tok[:m], self._forced_out_val[:m]
+                if len(unforced_rows) == 1 and m > 1:
+                    # SM86 DF12 GEMV has a faster m=1 kernel (~1.64ms vs ~2.08ms
+                    # for m=2..4). Slice the single unforced row with zero GPU
+                    # allocations; for >=2 unforced rows, m=2..4 are bandwidth-
+                    # tied so compacting adds dispatch overhead for zero gain.
+                    r = unforced_rows[0]
+                    tok_u, val_u = self._exact_ze_argmax_core(
+                        hidden_states[r : r + 1],
+                        expanded_idx_mapping[r : r + 1],
+                        temperature,
+                        seeds,
+                        pos[r : r + 1],
+                        min_p,
+                        has_min_p,
+                        use_fp64,
+                        grammar_mask=grammar_mask[r : r + 1],
+                    )
+                    self._copy_forced_tokens_async(forced_tokens, m)
+                    self._forced_out_val[:m].zero_()
+                    self._forced_out_tok[r : r + 1].copy_(tok_u)
+                    self._forced_out_val[r : r + 1].copy_(val_u)
+                    return self._forced_out_tok[:m], self._forced_out_val[:m]
+
+        return self._exact_ze_argmax_core(
+            hidden_states,
+            expanded_idx_mapping,
+            temperature,
+            seeds,
+            pos,
+            min_p,
+            has_min_p,
+            use_fp64,
+            grammar_mask=grammar_mask,
+        )
+
+    def _exact_ze_argmax_core(
+        self,
+        hidden_states: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        pos: torch.Tensor,
+        min_p: torch.Tensor | None,
+        has_min_p: bool,
+        use_fp64: bool,
+        grammar_mask: np.ndarray | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m = hidden_states.shape[0]
         x2d = hidden_states.contiguous().view(m, self.K)
         cur0 = torch.cuda.current_stream(self.dev0)
         ev_input = torch.cuda.Event()
@@ -774,33 +1110,38 @@ class SplitDF12LMHead:
         )
         ev_input.record(cur0)
 
+        need_lo_mask = False
+        need_hi_mask = False
         mask_slot = -1
         if grammar_mask is not None:
-            if (
-                not self._mask_ok
-                or grammar_mask.shape
-                != (m, self._mask_words_total)
-            ):
-                raise ValueError("grammar_mask shape unsupported")
-            mask_slot = self._mask_slot
-            self._mask_slot = (mask_slot + 1) % 4
-            if self._mask_slot_used[mask_slot]:
-                self._mask_ev0[mask_slot].synchronize()
-                self._mask_ev1[mask_slot].synchronize()
-            self._mask_slot_used[mask_slot] = True
-            self._mask_host0[mask_slot][:m].numpy()[:] = grammar_mask[
-                :, : self._mask_words_lo
-            ]
-            self._mask_host1[mask_slot][:m].numpy()[:] = grammar_mask[
-                :, self._mask_words_lo:
-            ]
-            self._mask0[:m].copy_(
-                self._mask_host0[mask_slot][:m], non_blocking=True
-            )
-            self._mask_ev0[mask_slot].record(cur0)
+            lo_mask = grammar_mask[:, : self._mask_words_lo]
+            hi_mask = grammar_mask[:, self._mask_words_lo :]
+            if self._forced_skip_enabled:
+                need_lo_mask = not _is_half_mask_unconstrained(lo_mask)
+                need_hi_mask = not _is_half_mask_unconstrained(hi_mask)
+            else:
+                need_lo_mask = True
+                need_hi_mask = True
+            if need_lo_mask or need_hi_mask:
+                mask_slot = self._mask_slot
+                self._mask_slot = (mask_slot + 1) % 4
+                if need_lo_mask:
+                    if self._mask_slot_used0[mask_slot]:
+                        self._mask_ev0[mask_slot].synchronize()
+                    self._mask_slot_used0[mask_slot] = True
+                    self._mask_host0[mask_slot][:m].numpy()[:] = lo_mask
+                    self._mask0[:m].copy_(
+                        self._mask_host0[mask_slot][:m], non_blocking=True
+                    )
+                    self._mask_ev0[mask_slot].record(cur0)
+                if need_hi_mask:
+                    if self._mask_slot_used1[mask_slot]:
+                        self._mask_ev1[mask_slot].synchronize()
+                    self._mask_slot_used1[mask_slot] = True
+                    self._mask_host1[mask_slot][:m].numpy()[:] = hi_mask
 
         self._gemv_out(x2d, self.lo, self._logits0[:m])
-        if grammar_mask is not None:
+        if need_lo_mask:
             _apply_half_mask_kernel[(m, self._num_blocks)](
                 self._logits0[:m], self._logits0.stride(0),
                 self._mask0[:m], self._mask_words_lo,
@@ -830,13 +1171,13 @@ class SplitDF12LMHead:
             temp1, seeds1, minp1, exp1, pos1, hidden1 = self._input_views(
                 self._in_gpu1
             )
-            if grammar_mask is not None:
+            if need_hi_mask:
                 self._mask1[:m].copy_(
                     self._mask_host1[mask_slot][:m], non_blocking=True
                 )
                 self._mask_ev1[mask_slot].record(self.stream1)
             self._gemv_out(hidden1[:m], self.hi, self._logits1[:m])
-            if grammar_mask is not None:
+            if need_hi_mask:
                 _apply_half_mask_kernel[(m, self._num_blocks)](
                     self._logits1[:m], self._logits1.stride(0),
                     self._mask1[:m], self._mask_words_hi,

@@ -19,6 +19,9 @@ class StructuredOutputsWorker:
         self._forced_tokens_pool: UvaBufferPool | None = None
         self._forced_tokens_width: int = 0
         self.mask_stride = mask_stride
+        # Always execute the Triton kernel at least once (during warmup) so
+        # JIT compilation never gets deferred to the first real request.
+        self._kernel_compiled = False
 
     def apply_grammar_bitmask(
         self,
@@ -41,10 +44,46 @@ class StructuredOutputsWorker:
         ]
         num_masks = grammar_bitmask.shape[0]
         assert num_masks == len(mapping)
-        logits_indices = self.logits_indices.copy_to_uva(mapping)
-        bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask)
 
+        # Skip completely unconstrained bitmask rows (all valid bits == 1)
+        # once the Triton kernel has been compiled, avoiding unnecessary UVA
+        # copy and 262K-vocab `-inf` scatter launches.
         vocab_size = logits.shape[-1]
+        if getattr(grammar_bitmask, "dtype", None) == np.uint32:
+            bitmask_np = grammar_bitmask.view(np.int32)
+        else:
+            bitmask_np = np.asarray(grammar_bitmask, dtype=np.int32)
+        words = bitmask_np.shape[1]
+        need_words = cdiv(vocab_size, 32)
+        if self._kernel_compiled and need_words > 0 and words >= need_words:
+            rem = vocab_size & 31
+            tail_mask = (1 << rem) - 1 if rem else 0xFFFFFFFF
+            active_indices: list[int] = []
+            for idx in range(num_masks):
+                row = bitmask_np[idx, :need_words]
+                if need_words == 1:
+                    if (int(row[0]) & tail_mask) == tail_mask:
+                        continue
+                elif row[0] == -1 and (
+                    (rem == 0 and row[-1] == -1 and bool((row == -1).all()))
+                    or (
+                        rem != 0
+                        and (int(row[-1]) & tail_mask) == tail_mask
+                        and bool((row[:-1] == -1).all())
+                    )
+                ):
+                    continue
+                active_indices.append(idx)
+            if not active_indices:
+                return
+            if len(active_indices) < num_masks:
+                mapping = [mapping[i] for i in active_indices]
+                bitmask_np = np.ascontiguousarray(bitmask_np[active_indices])
+                num_masks = len(active_indices)
+
+        logits_indices = self.logits_indices.copy_to_uva(mapping)
+        bitmask = self.grammar_bitmask.copy_to_uva(bitmask_np)
+
         grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
         _apply_grammar_bitmask_kernel[grid](
             logits,
@@ -56,6 +95,7 @@ class StructuredOutputsWorker:
             vocab_size,
             MASK_STRIDE=self.mask_stride,
         )
+        self._kernel_compiled = True
 
     def apply_grammar_forced_drafts(
         self,
