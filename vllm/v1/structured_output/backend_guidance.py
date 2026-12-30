@@ -320,6 +320,17 @@ class GuidanceGrammar(StructuredOutputGrammar):
     def is_terminated(self) -> bool:
         return self.terminated
 
+    def fast_forward_tokens(self, max_tokens: int) -> list[int] | None:
+        if max_tokens <= 0 or self.terminated or self.ll_matcher.is_stopped():
+            return []
+        if not getattr(self.ll_tokenizer, "is_canonical", True):
+            return None
+        ff = self.ll_matcher.compute_ff_tokens()
+        self.check_error()
+        if not ff:
+            return None
+        return ff[:max_tokens]
+
     def reset(self):
         # This method may be not needed anymore? TODO
         self.ll_matcher.reset()

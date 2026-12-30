@@ -31,6 +31,15 @@ def is_dynamic_wide_suffix_enabled() -> bool:
     )
 
 
+def is_dynamic_wide_grammar_enabled() -> bool:
+    return os.environ.get("VLLM_DYNAMIC_WIDE_GRAMMAR", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def get_dynamic_wide_suffix_base_k() -> int:
     try:
         val = int(os.environ.get("VLLM_DYNAMIC_WIDE_SUFFIX_BASE_K", "3"))
@@ -74,7 +83,37 @@ class WideSuffixProbe:
         self.min_match = max(self._KEY_LEN, min_match)
         self.window = max(256, window)
         self.max_entries_per_req = max(self.window, max_entries_per_req)
+        self.enable_wide_grammar = is_dynamic_wide_grammar_enabled()
+        self._grammar_forced_drafts_enabled = (
+            os.environ.get("VLLM_GRAMMAR_FORCED_DRAFTS", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no")
+        )
         self._reqs: dict[str, _ReqSuffixIndex] = {}
+
+    @staticmethod
+    def _grammar_has_wide_forced(
+        request: Any, base_k: int, wide_k: int
+    ) -> bool:
+        """True when a compiled grammar guarantees >= base_k+1 forced draft
+        tokens (i.e. >= base_k+2 total forced tokens including the current
+        bonus position) without mutating grammar state."""
+        sreq = getattr(request, "structured_output_request", None)
+        if sreq is None:
+            return False
+        if (
+            getattr(sreq, "reasoner", None) is not None
+            and getattr(sreq, "reasoning_ended", None) is not True
+        ):
+            return False
+        grammar = getattr(sreq, "grammar", None)
+        if grammar is None or not hasattr(grammar, "fast_forward_tokens"):
+            return False
+        if getattr(grammar, "is_terminated", lambda: False)():
+            return False
+        ff = grammar.fast_forward_tokens(wide_k + 1)
+        return ff is not None and len(ff) >= base_k + 2
 
     def discard(self, req_ids: Iterable[str]) -> None:
         for req_id in req_ids:
@@ -150,7 +189,8 @@ class WideSuffixProbe:
             return base_k
         if getattr(request, "is_prefill_chunk", False):
             return base_k
-        if getattr(request, "use_structured_output", False):
+        use_so = bool(getattr(request, "use_structured_output", False))
+        if use_so and not self.enable_wide_grammar:
             return base_k
         # Only escalate once decoding has started (never on prefill steps).
         num_out = getattr(request, "num_output_tokens", 0)
@@ -164,6 +204,13 @@ class WideSuffixProbe:
             and (max_tokens - (num_out + placeholders)) <= base_k + 1
         ):
             return base_k
+
+        if (
+            use_so
+            and self._grammar_forced_drafts_enabled
+            and self._grammar_has_wide_forced(request, base_k, wide_k)
+        ):
+            return wide_k
 
         toks = getattr(request, "all_token_ids", None)
         if toks is None:

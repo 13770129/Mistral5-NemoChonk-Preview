@@ -557,39 +557,64 @@ class StructuredOutputManager:
                                 row_u32, vocab_size
                             )
                             if forced_bonus >= 0:
-                                extra_adv = 0
-                                try:
-                                    if grammar.accept_tokens(
-                                        req_id, [forced_bonus]
+                                ff = grammar.fast_forward_tokens(
+                                    max_num_spec_tokens + 1
+                                )
+                                if ff is not None and (
+                                    not ff or ff[0] == forced_bonus
+                                ):
+                                    for k, ftok in enumerate(
+                                        ff[1 : 1 + max_num_spec_tokens]
                                     ):
-                                        extra_adv = 1
-                                        for k in range(max_num_spec_tokens):
-                                            if grammar.is_terminated():
-                                                break
-                                            grammar.fill_bitmask(
-                                                self._forced_probe_bitmask, 0
+                                        if 0 <= ftok < vocab_size:
+                                            next_forced[grammar_idx, i, k] = (
+                                                ftok
                                             )
-                                            probe_u32 = (
-                                                self._forced_probe_bitmask[0]
-                                                .numpy()
-                                                .view(np.uint32)
-                                            )
-                                            ftok = _single_allowed_token(
-                                                probe_u32, vocab_size
-                                            )
-                                            if ftok < 0:
-                                                break
-                                            next_forced[grammar_idx, i, k] = ftok
                                             any_forced = True
-                                            if k + 1 < max_num_spec_tokens:
-                                                if not grammar.accept_tokens(
-                                                    req_id, [ftok]
-                                                ):
+                                        else:
+                                            break
+                                else:
+                                    extra_adv = 0
+                                    try:
+                                        if grammar.accept_tokens(
+                                            req_id, [forced_bonus]
+                                        ):
+                                            extra_adv = 1
+                                            for k in range(max_num_spec_tokens):
+                                                if grammar.is_terminated():
                                                     break
-                                                extra_adv += 1
-                                finally:
-                                    if extra_adv > 0:
-                                        grammar.rollback(extra_adv)
+                                                grammar.fill_bitmask(
+                                                    self._forced_probe_bitmask,
+                                                    0,
+                                                )
+                                                probe_u32 = (
+                                                    self._forced_probe_bitmask[
+                                                        0
+                                                    ]
+                                                    .numpy()
+                                                    .view(np.uint32)
+                                                )
+                                                ftok = _single_allowed_token(
+                                                    probe_u32, vocab_size
+                                                )
+                                                if ftok < 0:
+                                                    break
+                                                next_forced[
+                                                    grammar_idx, i, k
+                                                ] = ftok
+                                                any_forced = True
+                                                if (
+                                                    k + 1
+                                                    < max_num_spec_tokens
+                                                ):
+                                                    if not grammar.accept_tokens(
+                                                        req_id, [ftok]
+                                                    ):
+                                                        break
+                                                    extra_adv += 1
+                                    finally:
+                                        if extra_adv > 0:
+                                            grammar.rollback(extra_adv)
                         if token == -1:
                             padding_or_grammar_invalid = True
                         elif i >= grammar_start:

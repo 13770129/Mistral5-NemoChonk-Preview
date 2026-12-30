@@ -94,6 +94,11 @@ class StructuredOutputGrammar(ABC):
     def reset(self):
         """Resets the state of the structured output grammar."""
 
+    def fast_forward_tokens(self, max_tokens: int) -> list[int] | None:
+        """Return up to `max_tokens` deterministic forced next tokens without
+        mutating grammar state, or `None` if unsupported by this backend."""
+        return None
+
 
 @dataclass
 class StructuredOutputBackend(ABC):
