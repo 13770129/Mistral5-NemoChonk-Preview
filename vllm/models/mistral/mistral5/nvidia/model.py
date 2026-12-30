@@ -1355,15 +1355,12 @@ class Mistral5ForCausalLM(
             return None
         if hidden_states.shape[1] != self._split_lm_head.K:
             return None
-        from vllm.v1.worker.gpu.input_batch import (
-            get_num_sampled_and_rejected,
-        )
         from vllm.v1.worker.gpu.sample.output import SamplerOutput
         from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
             gather_draft_sampled,
         )
         from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
-            _exact_ze_verify_kernel,
+            _exact_ze_verify_and_count_kernel,
         )
 
         draft_sampled, pos = gather_draft_sampled(
@@ -1421,27 +1418,26 @@ class Mistral5ForCausalLM(
             dtype=torch.int64,
         )
         num_sampled = sampled.new_empty(input_batch.num_reqs, dtype=torch.int32)
+        num_rejected = sampled.new_empty(input_batch.num_reqs, dtype=torch.int32)
         best_tok_col = best_tok.view(m, 1)
         best_val_col = best_val.view(m, 1)
-        _exact_ze_verify_kernel[(input_batch.num_reqs,)](
+        _exact_ze_verify_and_count_kernel[(input_batch.num_reqs,)](
             sampled,
             sampled.stride(0),
             num_sampled,
+            num_rejected,
             draft_sampled,
             best_val_col,
             best_val_col.stride(0),
             best_tok_col,
             best_tok_col.stride(0),
             input_batch.cu_num_logits,
-            1,
-            PADDED_VOCAB_NUM_BLOCKS=1,
-        )
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            num_sampled,
             input_batch.seq_lens,
-            input_batch.cu_num_logits,
             input_batch.idx_mapping,
             sampler.req_states.prefill_len.gpu,
+            1,
+            PADDED_VOCAB_NUM_BLOCKS=1,
+            num_warps=1,
         )
         return SamplerOutput(
             sampled_token_ids=sampled,

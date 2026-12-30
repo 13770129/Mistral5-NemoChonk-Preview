@@ -552,27 +552,13 @@ __global__ void hybrid_dispatch_kernel(
         s_miss_row_mask = 0u;
         s_vault_row_mask = 0u;
         s_n_active_routes = 0;
-        mb->layer_idx = layer_idx;
-        mb->M = M;
-        mb->n_miss_experts = 0;
-        mb->miss_row_mask = 0u;
     }
     if (tid < M) s_tok_hit_counts[tid] = 0;
-    for (int i = tid; i < CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
-         i += blockDim.x) {
-        reinterpret_cast<int32_t*>(s_miss_toks)[i] = 0;
-        reinterpret_cast<float*>(s_miss_weights)[i] = 0.0f;
-    }
-    for (int i = tid; i < CPU_MOE_MAX_MISS; i += blockDim.x) {
-        s_miss_eids[i] = -1;
-        s_miss_ntoks[i] = 0;
-    }
     for (int i = tid; i < 256; i += blockDim.x) {
         s_hash_e[i] = -1;
         s_hash_j[i] = -1;
     }
-    for (int i = tid; i < CPU_MOE_MAX_M * VAULT_MAX_TOPK;
-         i += blockDim.x) {
+    for (int i = tid; i < M * topk; i += blockDim.x) {
         s_vault_topk_ids[i] = -1;
         s_vault_weights[i] = 0.0f;
     }
@@ -655,38 +641,40 @@ __global__ void hybrid_dispatch_kernel(
     }
     __syncthreads();
     // Append routes for registered miss experts (hash is now stable).
-    for (int r = tid; r < total_routes; r += blockDim.x) {
-        const int m = r / topk;
-        const int e = topk_ids[r];
-        if (e < 0 || e >= num_experts) continue;
-        if (slot_of[layer_base + e] >= 0) continue;
-        if (vault_enabled &&
-            vault_slot_of[layer_base + e] >= 0) continue;
-        unsigned h =
-            (static_cast<unsigned>(e) * 2654435761u) & 255u;
-        for (int probe = 0; probe < 256; ++probe) {
-            unsigned hh = (h + probe) & 255u;
-            if (s_hash_e[hh] == -1) break;
-            if (s_hash_e[hh] != e) continue;
-            const int slot_idx = s_hash_j[hh];
-            if (slot_idx >= 0 && slot_idx < CPU_MOE_MAX_MISS) {
-                int nt = atomicAdd(&s_miss_ntoks[slot_idx], 1);
-                if (nt < CPU_MOE_MAX_M) {
-                    s_miss_toks[slot_idx][nt] = m;
-                    s_miss_weights[slot_idx][nt] =
-                        topk_weights[r];
-                } else {
-                    atomicSub(&s_miss_ntoks[slot_idx], 1);
+    const int n_miss_reg =
+        s_n_miss < CPU_MOE_MAX_MISS ? s_n_miss : CPU_MOE_MAX_MISS;
+    if (n_miss_reg > 0) {
+        for (int r = tid; r < total_routes; r += blockDim.x) {
+            const int m = r / topk;
+            const int e = topk_ids[r];
+            if (e < 0 || e >= num_experts) continue;
+            if (slot_of[layer_base + e] >= 0) continue;
+            if (vault_enabled &&
+                vault_slot_of[layer_base + e] >= 0) continue;
+            unsigned h =
+                (static_cast<unsigned>(e) * 2654435761u) & 255u;
+            for (int probe = 0; probe < 256; ++probe) {
+                unsigned hh = (h + probe) & 255u;
+                if (s_hash_e[hh] == -1) break;
+                if (s_hash_e[hh] != e) continue;
+                const int slot_idx = s_hash_j[hh];
+                if (slot_idx >= 0 && slot_idx < CPU_MOE_MAX_MISS) {
+                    int nt = atomicAdd(&s_miss_ntoks[slot_idx], 1);
+                    if (nt < CPU_MOE_MAX_M) {
+                        s_miss_toks[slot_idx][nt] = m;
+                        s_miss_weights[slot_idx][nt] =
+                            topk_weights[r];
+                    } else {
+                        atomicSub(&s_miss_ntoks[slot_idx], 1);
+                    }
                 }
+                break;
             }
-            break;
         }
     }
     __syncthreads();
     if (tid < M) tok_hit_counts[tid] = s_tok_hit_counts[tid];
-    const int n_miss = s_n_miss < CPU_MOE_MAX_MISS
-                           ? s_n_miss
-                           : CPU_MOE_MAX_MISS;
+    const int n_miss = n_miss_reg;
     const int n_vault = s_n_vault;
     const uint32_t miss_row_mask = s_miss_row_mask;
     const uint32_t vault_row_mask = s_vault_row_mask;
@@ -696,6 +684,16 @@ __global__ void hybrid_dispatch_kernel(
         stats[2] += n_miss;
     }
     if (n_miss > 0) {
+        // Zero inactive tail slots [nt..CPU_MOE_MAX_M) only for active misses.
+        for (int idx = tid; idx < n_miss * CPU_MOE_MAX_M; idx += blockDim.x) {
+            const int j = idx / CPU_MOE_MAX_M;
+            const int k_slot = idx - j * CPU_MOE_MAX_M;
+            if (k_slot >= s_miss_ntoks[j]) {
+                s_miss_toks[j][k_slot] = 0;
+                s_miss_weights[j][k_slot] = 0.0f;
+            }
+        }
+        __syncthreads();
         // Flush ONLY active n_miss entries (10-40x smaller PCIe write) and
         // active miss rows of x_bf16. When Vault is also active, stage its
         // payload before ONE coalesced __threadfence_system() and ring Vault
@@ -726,6 +724,8 @@ __global__ void hybrid_dispatch_kernel(
         }
         __syncthreads();
         if (tid == 0) {
+            mb->layer_idx = layer_idx;
+            mb->M = M;
             mb->n_miss_experts = n_miss;
             mb->miss_row_mask = miss_row_mask;
             uint32_t seq = dev_seq[0] + 1;

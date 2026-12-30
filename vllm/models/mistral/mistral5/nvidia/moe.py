@@ -465,8 +465,44 @@ class MistralLatentMoE(nn.Module):
         self._early_cpu_doorbell_enabled = os.getenv(
             "VLLM_HUMMING_CPU_EARLY_DOORBELL", "1"
         ).strip().lower() not in ("0", "false", "no")
+        self._dedup_early_topk_enabled = os.getenv(
+            "VLLM_MISTRAL5_DEDUP_EARLY_TOPK", "1"
+        ).strip().lower() not in ("0", "false", "no")
         self._cached_humming_fe: Any = False
         self._sm86_gemv_enabled = sm86_gemv_enabled()
+        self._precomputed_early_routing: tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor
+        ] | None = None
+        if self._early_cpu_doorbell_enabled and self._dedup_early_topk_enabled:
+            orig_select = self.experts.router.select_experts
+
+            def _dedup_select_experts(
+                hidden_states: torch.Tensor,
+                router_logits: torch.Tensor,
+                topk_indices_dtype: torch.dtype | None = None,
+                input_ids: torch.Tensor | None = None,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                cached = self._precomputed_early_routing
+                if cached is not None:
+                    self._precomputed_early_routing = None
+                    exp_logits, w, ids = cached
+                    if router_logits is exp_logits and (
+                        topk_indices_dtype is None or ids.dtype == topk_indices_dtype
+                    ):
+                        if w.is_cuda:
+                            cur_stream = torch.cuda.current_stream(w.device)
+                            w.record_stream(cur_stream)
+                            if ids.is_cuda:
+                                ids.record_stream(cur_stream)
+                        return w, ids
+                return orig_select(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=topk_indices_dtype,
+                    input_ids=input_ids,
+                )
+
+            self.experts.router.select_experts = _dedup_select_experts  # type: ignore[method-assign]
 
     def _get_humming_fe(self):
         """Resolve the humming fused-experts module, caching once its cache exists."""
@@ -577,6 +613,9 @@ class MistralLatentMoE(nn.Module):
             cache is None
             or not cache.can_hybrid_decode(num_tokens, self.latent_size)
             or fe._uses_post_gemm2_hook(num_tokens)
+            or getattr(fe, "_lora_context", None) is not None
+            or self.experts.routed_experts.expert_map is not None
+            or self.experts.moe_config.dp_size > 1
         ):
             return None
         if getattr(self.experts.routed_experts.quant_method, "is_monolithic", False):
@@ -601,6 +640,7 @@ class MistralLatentMoE(nn.Module):
             )
 
             router_logits = apply_loop_pass2_moe_spec(router_logits, self)
+        self._precomputed_early_routing = None
         topk_weights, topk_ids = self.experts.router.select_experts(
             hidden_states=routed_input,
             router_logits=router_logits,
@@ -617,6 +657,12 @@ class MistralLatentMoE(nn.Module):
             w2_block_size=w2_block_size,
         )
         fe._pre_dispatched_hit_topk_ids = hit_topk_ids
+        if self._dedup_early_topk_enabled:
+            self._precomputed_early_routing = (
+                router_logits,
+                topk_weights,
+                hit_topk_ids,
+            )
         return routed_input, router_logits
 
     def routed_prologue(
@@ -757,7 +803,10 @@ class MistralLatentMoE(nn.Module):
         if early_routed is not None:
             shared_output = self._run_shared_experts(ffn_input)
             routed_input, router_logits = early_routed
-            routed_output = self.experts(routed_input, router_logits)
+            try:
+                routed_output = self.experts(routed_input, router_logits)
+            finally:
+                self._precomputed_early_routing = None
             routed_output = self._apply_routed_epilogue(routed_output, scatter)
             return routed_output, shared_output
         if gather_routed is not None:

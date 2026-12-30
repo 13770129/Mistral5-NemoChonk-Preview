@@ -151,7 +151,9 @@ from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
     combine_sampled_and_draft_tokens,
+    count_drafted_and_verified,
     expand_idx_mapping,
+    fused_decode_input_prep,
     post_update,
     post_update_num_computed_tokens,
     prepare_pos_seq_lens,
@@ -224,6 +226,11 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+
+
+_DECODE_FAST_RUNNER = os.environ.get(
+    "VLLM_DECODE_FAST_RUNNER", "1"
+).strip().lower() not in ("0", "false", "no")
 
 
 def _all_drafts_grammar_forced(
@@ -1659,6 +1666,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_draft_tokens_per_req = None
+        use_fused_decode_prep = False
+        logits_indices_is_identity = False
         if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
@@ -1686,7 +1695,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            use_fused_decode_prep = (
+                _DECODE_FAST_RUNNER
+                and not batch_req_state.has_prefill
+                and not (self.adaptive_verification if draft_tokens else None)
+                and self.pcp_manager is None
+                and total_num_logits > 0
+                and num_bonus_tokens in (0, 1)
+                and self.decode_query_len <= 1024
+                and bool((num_scheduled_tokens_np == num_logits).all())
+            )
+            if not use_fused_decode_prep:
+                cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
@@ -1724,49 +1744,72 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_admitted_draft_tokens,
             ) = adaptive_verification.reallocate_drafts(idx_mapping)
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
-        if num_draft_tokens_per_req is not None:
-            expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
-                idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
-            )
+
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
 
-        # Get prefill tokens if any.
-        if batch_req_state.has_prefill:
-            prepare_prefill_inputs(
-                self.input_buffers.input_ids,
-                self.req_states.next_prefill_tokens,
+        if use_fused_decode_prep:
+            cu_num_logits = query_start_loc[: num_reqs + 1]
+            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+            expanded_idx_mapping, expanded_local_pos, logits_indices = (
+                fused_decode_input_prep(
+                    self.input_buffers.input_ids,
+                    self.input_buffers.positions,
+                    seq_lens,
+                    idx_mapping,
+                    query_start_loc,
+                    self.req_states.num_computed_tokens.gpu,
+                    self.req_states.last_sampled_tokens,
+                    self.req_states.prefill_len.gpu,
+                    self.req_states.draft_tokens,
+                    total_num_logits,
+                    self.decode_query_len,
+                    self.model_state.num_new_sampled_tokens_per_step,
+                )
+            )
+            logits_indices_is_identity = self.batch_sharder is None
+        else:
+            if num_draft_tokens_per_req is not None:
+                expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
+                    idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
+                )
+
+            # Get prefill tokens if any.
+            if batch_req_state.has_prefill:
+                prepare_prefill_inputs(
+                    self.input_buffers.input_ids,
+                    self.req_states.next_prefill_tokens,
+                    idx_mapping,
+                    query_start_loc,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.prefill_len.gpu,
+                    self.req_states.num_computed_tokens.gpu,
+                )
+
+            # Prepare positions and seq_lens.
+            prepare_pos_seq_lens(
                 idx_mapping,
                 query_start_loc,
-                self.req_states.all_token_ids.gpu,
-                self.req_states.prefill_len.gpu,
                 self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
             )
+            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
-        seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
-
-        # Some input token ids are directly read from the last sampled tokens
-        # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+            # Some input token ids are directly read from the last sampled tokens
+            # and draft tokens. Also, get the logits indices to sample tokens from.
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
 
         fast_prefill = None
         if self.fast_prefill is not None:
@@ -1838,6 +1881,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
                 scheduler_output.mamba_prefill_checkpoints, req_ids
             ),
+            logits_indices_is_identity=logits_indices_is_identity,
         )
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
@@ -2807,6 +2851,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         counts = self.model_state.take_draft_counts(input_batch)
         if counts is not None:
             return counts
+        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        if (
+            _DECODE_FAST_RUNNER
+            and self.draft_early_exit is None
+            and self.req_states.draft_tokens.shape[-1] <= 64
+        ):
+            return count_drafted_and_verified(
+                self.req_states.draft_tokens,
+                input_batch.idx_mapping,
+                input_batch.cu_num_logits,
+                num_bonus_tokens,
+            )
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
@@ -2814,7 +2870,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted = self.draft_early_exit.clamp_num_drafted(
                 num_drafted, input_batch.idx_mapping
             )
-        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified

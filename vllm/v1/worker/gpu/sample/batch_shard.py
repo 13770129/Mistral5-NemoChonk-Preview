@@ -362,6 +362,7 @@ class BatchSharder:
             seq_lens=local_seq_lens,
             seq_lens_cpu_upper_bound=local_seq_lens_cpu_upper_bound,
             logits_indices=local_logits_indices,
+            logits_indices_is_identity=False,
             cu_num_logits=local_cu_num_logits,
             cu_num_logits_np=local_cu_num_logits_np,
             num_draft_tokens=num_draft_tokens,

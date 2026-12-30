@@ -136,6 +136,10 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    # True when logits_indices is guaranteed to be [0, 1, ..., total_num_logits - 1],
+    # allowing select_sample_hidden_states to slice hidden_states[:M] with zero gather.
+    logits_indices_is_identity: bool = False
+
     @classmethod
     def make_dummy(
         cls,
@@ -802,3 +806,188 @@ def expand_idx_mapping(
         BLOCK_SIZE=triton.next_power_of_2(max_expand_len),
     )
     return expanded_idx_mapping, expanded_local_pos
+
+
+@triton.jit
+def _fused_decode_input_prep_kernel(
+    input_ids_ptr,
+    pos_ptr,
+    seq_lens_ptr,
+    idx_mapping_ptr,
+    expanded_idx_mapping_ptr,
+    expanded_local_pos_ptr,
+    logits_indices_ptr,
+    query_start_loc_ptr,
+    num_computed_tokens_ptr,
+    last_sampled_tokens_ptr,
+    prefill_len_ptr,
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    max_num_reqs,
+    BLOCK_SIZE: tl.constexpr,
+    PAD_BLOCK_SIZE: tl.constexpr,
+    NUM_NEW_SAMPLED_TOKENS: tl.constexpr = 1,
+):
+    """Fused pure-decode input prep: expand_idx_mapping + prepare_pos_seq_lens +
+    combine_sampled_and_draft_tokens in a single Triton launch (bit-exact)."""
+    req_id = tl.program_id(0)
+    num_reqs = tl.num_programs(0) - 1
+    if req_id == num_reqs:
+        # Pad unused seq_lens as 0 for full CUDA graphs.
+        for i in tl.range(num_reqs, max_num_reqs, PAD_BLOCK_SIZE):
+            pblock = i + tl.arange(0, PAD_BLOCK_SIZE)
+            tl.store(seq_lens_ptr + pblock, 0, mask=pblock < max_num_reqs)
+        return
+
+    req_state_idx = tl.load(idx_mapping_ptr + req_id)
+    num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
+    start = tl.load(query_start_loc_ptr + req_id)
+    end = tl.load(query_start_loc_ptr + req_id + 1)
+    query_len = end - start
+
+    seq_len = num_computed + query_len
+    tl.store(seq_lens_ptr + req_id, seq_len)
+
+    block = tl.arange(0, BLOCK_SIZE)
+    mask = block < query_len
+    tl.store(expanded_idx_mapping_ptr + start + block, req_state_idx, mask=mask)
+    tl.store(expanded_local_pos_ptr + start + block, block, mask=mask)
+    tl.store(pos_ptr + start + block, num_computed + block, mask=mask)
+    tl.store(
+        logits_indices_ptr + start + block,
+        (start + block).to(tl.int64),
+        mask=mask,
+    )
+
+    prefill_len = tl.load(prefill_len_ptr + req_state_idx)
+    if seq_len <= prefill_len:
+        return
+
+    if NUM_NEW_SAMPLED_TOKENS > 0 and num_computed >= prefill_len:
+        last_token_id = tl.load(last_sampled_tokens_ptr + req_state_idx)
+        tl.store(input_ids_ptr + start, last_token_id)
+
+    num_draft_tokens = query_len - NUM_NEW_SAMPLED_TOKENS
+    if num_draft_tokens > 0:
+        dmask = block < num_draft_tokens
+        draft_tok = tl.load(
+            draft_tokens_ptr + req_state_idx * draft_tokens_stride + block,
+            mask=dmask,
+        )
+        tl.store(
+            input_ids_ptr + end - num_draft_tokens + block,
+            draft_tok,
+            mask=dmask,
+        )
+
+
+def fused_decode_input_prep(
+    input_ids: torch.Tensor,
+    pos: torch.Tensor,
+    seq_lens: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_computed_tokens: torch.Tensor,
+    last_sampled_tokens: torch.Tensor,
+    prefill_len: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    total_num_logits: int,
+    max_expand_len: int,
+    num_new_sampled_tokens: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-launch decode prep returning
+    (expanded_idx_mapping, expanded_local_pos, logits_indices)."""
+    assert num_new_sampled_tokens in (0, 1)
+    num_reqs = idx_mapping.shape[0]
+    num_speculative_steps = draft_tokens.shape[-1]
+    expanded_idx_mapping = idx_mapping.new_empty(total_num_logits)
+    expanded_local_pos = torch.empty(
+        total_num_logits, dtype=torch.int32, device=idx_mapping.device
+    )
+    logits_indices = torch.empty(
+        total_num_logits, dtype=torch.int64, device=input_ids.device
+    )
+    block_size = max(
+        2,
+        triton.next_power_of_2(
+            max(max_expand_len, num_speculative_steps + num_new_sampled_tokens)
+        ),
+    )
+    _fused_decode_input_prep_kernel[(num_reqs + 1,)](
+        input_ids,
+        pos,
+        seq_lens,
+        idx_mapping,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        logits_indices,
+        query_start_loc,
+        num_computed_tokens,
+        last_sampled_tokens,
+        prefill_len,
+        draft_tokens,
+        draft_tokens.stride(0),
+        seq_lens.shape[0],
+        BLOCK_SIZE=block_size,
+        PAD_BLOCK_SIZE=1024,
+        NUM_NEW_SAMPLED_TOKENS=num_new_sampled_tokens,
+        num_warps=1,
+    )
+    return expanded_idx_mapping, expanded_local_pos, logits_indices
+
+
+@triton.jit
+def _count_drafted_and_verified_kernel(
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    idx_mapping_ptr,
+    cu_num_logits_ptr,
+    num_drafted_ptr,
+    num_verified_ptr,
+    num_spec_steps,
+    num_bonus_tokens,
+    BLOCK_K: tl.constexpr,
+):
+    req_id = tl.program_id(0)
+    req_state_idx = tl.load(idx_mapping_ptr + req_id)
+    cols = tl.arange(0, BLOCK_K)
+    mask = cols < num_spec_steps
+    dt = tl.load(
+        draft_tokens_ptr + req_state_idx * draft_tokens_stride + cols,
+        mask=mask,
+        other=-1,
+    )
+    num_drafted = tl.sum((dt != -1).to(tl.int64), axis=0)
+    logits_start = tl.load(cu_num_logits_ptr + req_id)
+    logits_end = tl.load(cu_num_logits_ptr + req_id + 1)
+    num_in_forward = (logits_end - logits_start - num_bonus_tokens).to(tl.int64)
+    num_verified = tl.minimum(num_in_forward, num_drafted)
+    tl.store(num_drafted_ptr + req_id, num_drafted)
+    tl.store(num_verified_ptr + req_id, num_verified)
+
+
+def count_drafted_and_verified(
+    draft_tokens: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    num_bonus_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-launch replacement for the 6-op _get_num_drafted_and_verified."""
+    num_reqs = idx_mapping.shape[0]
+    num_spec_steps = draft_tokens.shape[-1]
+    num_drafted = torch.empty(num_reqs, dtype=torch.int64, device=draft_tokens.device)
+    num_verified = torch.empty(num_reqs, dtype=torch.int64, device=draft_tokens.device)
+    if num_reqs > 0:
+        _count_drafted_and_verified_kernel[(num_reqs,)](
+            draft_tokens,
+            draft_tokens.stride(0),
+            idx_mapping,
+            cu_num_logits,
+            num_drafted,
+            num_verified,
+            num_spec_steps,
+            num_bonus_tokens,
+            BLOCK_K=max(2, triton.next_power_of_2(num_spec_steps)),
+            num_warps=1,
+        )
+    return num_drafted, num_verified

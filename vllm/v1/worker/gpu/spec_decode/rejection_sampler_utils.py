@@ -267,10 +267,7 @@ def _exact_ze_verify_kernel(
             draft_tok = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
             tl.store(sampled_ptr + req_idx * sampled_stride + i, target_tok)
             accepted_length += 1
-            if draft_tok >= 0:
-                accepted = target_tok == draft_tok
-            else:
-                accepted = False
+            accepted = (draft_tok >= 0) & (target_tok == draft_tok)
     if accepted:
         bonus_tok = _compute_global_target_argmax(
             target_local_max_ptr,
@@ -286,6 +283,87 @@ def _exact_ze_verify_kernel(
         )
         accepted_length += 1
     tl.store(num_sampled_ptr + req_idx, accepted_length)
+
+
+@triton.jit
+def _exact_ze_verify_and_count_kernel(
+    # [num_reqs, num_speculative_steps + 1]
+    sampled_ptr,
+    sampled_stride,
+    # [num_reqs]
+    num_sampled_ptr,
+    # [num_reqs]
+    num_rejected_ptr,
+    # [num_logits]
+    draft_sampled_ptr,
+    # [num_logits, vocab_num_blocks]
+    target_local_max_ptr,
+    target_local_max_stride,
+    # [num_logits, vocab_num_blocks]
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    # [num_reqs + 1]
+    cu_num_logits_ptr,
+    # [num_reqs]
+    seq_lens_ptr,
+    # [num_reqs]
+    idx_mapping_ptr,
+    # [max_num_reqs]
+    prefill_len_ptr,
+    vocab_num_blocks,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+):
+    """Fused _exact_ze_verify_kernel + _get_num_sampled_and_rejected_kernel."""
+    req_idx = tl.program_id(0)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_logits = end_idx - start_idx
+    num_draft_tokens = num_logits - 1
+
+    accepted = True
+    accepted_length = 0
+    for i in range(num_draft_tokens):
+        if accepted:
+            logit_idx = start_idx + i
+            target_tok = _compute_global_target_argmax(
+                target_local_max_ptr,
+                target_local_max_stride,
+                target_local_argmax_ptr,
+                target_local_argmax_stride,
+                logit_idx,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+            )
+            draft_tok = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
+            tl.store(sampled_ptr + req_idx * sampled_stride + i, target_tok)
+            accepted_length += 1
+            accepted = (draft_tok >= 0) & (target_tok == draft_tok)
+    if accepted:
+        bonus_tok = _compute_global_target_argmax(
+            target_local_max_ptr,
+            target_local_max_stride,
+            target_local_argmax_ptr,
+            target_local_argmax_stride,
+            start_idx + num_draft_tokens,
+            vocab_num_blocks,
+            PADDED_VOCAB_NUM_BLOCKS,
+        )
+        tl.store(
+            sampled_ptr + req_idx * sampled_stride + num_draft_tokens, bonus_tok
+        )
+        accepted_length += 1
+
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx)
+    seq_len = tl.load(seq_lens_ptr + req_idx)
+    prefill_len = tl.load(prefill_len_ptr + req_state_idx)
+    is_chunked_prefilling = seq_len < prefill_len
+
+    final_sampled = tl.where(is_chunked_prefilling, 0, accepted_length)
+    final_rejected = tl.where(
+        is_chunked_prefilling, 0, num_logits.to(tl.int32) - final_sampled
+    )
+    tl.store(num_sampled_ptr + req_idx, final_sampled.to(tl.int32))
+    tl.store(num_rejected_ptr + req_idx, final_rejected.to(tl.int32))
 
 
 @triton.jit
