@@ -86,25 +86,6 @@ __device__ __forceinline__ uint16_t load_cv_u16(const uint16_t* ptr) {
 #endif
 }
 
-__device__ __forceinline__ void copy_bf16_vec(
-    uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int n) {
-    const int tid = threadIdx.x;
-    const bool aligned =
-        (((reinterpret_cast<uintptr_t>(dst) |
-           reinterpret_cast<uintptr_t>(src)) & 15u) == 0);
-    if (aligned && (n & 7) == 0) {
-        const int vec = n >> 3;
-        const uint4* s4 = reinterpret_cast<const uint4*>(src);
-        uint4* d4 = reinterpret_cast<uint4*>(dst);
-        for (int i = tid; i < vec; i += blockDim.x) {
-            d4[i] = s4[i];
-        }
-    } else {
-        for (int i = tid; i < n; i += blockDim.x) {
-            dst[i] = src[i];
-        }
-    }
-}
 // 128-bit ld.global.cv vector loads for system-scope (bypass L1/L2)
 // reads of the host-mapped mailbox. Used by the vault unpack and join
 // kernels when the source/destination pointers are 16-byte aligned.
@@ -135,50 +116,108 @@ __device__ __forceinline__ float4 load_cv_v4_f32(
     return v;
 }
 
-// Rings the vault doorbell with the staged vault routes. Runs once from
-// the dispatch stall (single CTA), on the miss path before the LRU
-// promotion scan; also used as the standalone vault ring when there are
-// no misses.
+static_assert(CPU_MOE_MAX_M % 4 == 0 && CPU_MOE_MAX_M <= 8,
+              "CPU_MOE_MAX_M must be a multiple of 4 and <= 8");
+
+__device__ __forceinline__ int pack_active_rows(
+    int M, uint32_t row_mask, uint32_t* packed_out) {
+    uint32_t packed = 0u;
+    int n = 0;
+    for (int m = 0; m < M; ++m) {
+        if ((row_mask & (1u << m)) != 0u) {
+            packed |= static_cast<uint32_t>(m) << (n << 2);
+            ++n;
+        }
+    }
+    *packed_out = packed;
+    return n;
+}
+
+__device__ __forceinline__ void copy_bf16_masked_vec(
+    uint16_t* __restrict__ dst, const uint16_t* __restrict__ src,
+    int M, int K, uint32_t row_mask) {
+    uint32_t packed = 0u;
+    const int n_active = pack_active_rows(M, row_mask, &packed);
+    if (n_active == 0) return;
+    const int tid = threadIdx.x;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(dst) |
+           reinterpret_cast<uintptr_t>(src)) & 15u) == 0);
+    if (aligned && (K & 7) == 0) {
+        const int vec_per_row = K >> 3;
+        const int total_vec = n_active * vec_per_row;
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        for (int idx = tid; idx < total_vec; idx += blockDim.x) {
+            const int r = idx / vec_per_row;
+            const int c = idx - r * vec_per_row;
+            const int m = static_cast<int>((packed >> (r << 2)) & 0xFu);
+            const int off = m * vec_per_row + c;
+            d4[off] = s4[off];
+        }
+    } else {
+        const int total_elems = n_active * K;
+        for (int idx = tid; idx < total_elems; idx += blockDim.x) {
+            const int r = idx / K;
+            const int c = idx - r * K;
+            const int m = static_cast<int>((packed >> (r << 2)) & 0xFu);
+            const int off = m * K + c;
+            dst[off] = src[off];
+        }
+    }
+}
+
+// Stages vault route/weight/active-row payloads into RemoteVaultMailbox
+// without issuing a fence or ringing the doorbell (caller coalesces the
+// fence when both CPU and Vault are active).
+__device__ __forceinline__ void stage_vault_payload(
+    const int32_t* __restrict__ s_topk_ids,
+    const float* __restrict__ s_weights,
+    RemoteVaultMailbox* __restrict__ vmb,
+    const uint16_t* __restrict__ x_bf16,
+    int M, int topk, int K, uint32_t vault_row_mask) {
+    const int tid = threadIdx.x;
+    const int total_k = M * topk;
+    const bool k_aligned =
+        (((reinterpret_cast<uintptr_t>(s_topk_ids) |
+           reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
+           reinterpret_cast<uintptr_t>(s_weights) |
+           reinterpret_cast<uintptr_t>(vmb->vault_weights)) &
+          15u) == 0);
+    if (k_aligned && (total_k & 3) == 0) {
+        const int vec_k = total_k >> 2;
+        const int4* src4 = reinterpret_cast<const int4*>(s_topk_ids);
+        int4* dst4 = reinterpret_cast<int4*>(vmb->vault_topk_ids);
+        for (int i = tid; i < vec_k; i += blockDim.x) {
+            dst4[i] = src4[i];
+        }
+        const float4* srcf4 = reinterpret_cast<const float4*>(s_weights);
+        float4* dstf4 = reinterpret_cast<float4*>(vmb->vault_weights);
+        for (int i = tid; i < vec_k; i += blockDim.x) {
+            dstf4[i] = srcf4[i];
+        }
+    } else {
+        for (int i = tid; i < total_k; i += blockDim.x) {
+            vmb->vault_topk_ids[i] = s_topk_ids[i];
+            vmb->vault_weights[i] = s_weights[i];
+        }
+    }
+    copy_bf16_masked_vec(vmb->x_bf16, x_bf16, M, K, vault_row_mask);
+}
+
+// Standalone vault dispatch (used when n_miss == 0).
 __device__ __forceinline__ void dispatch_vault_stage(
     const int32_t* __restrict__ s_topk_ids,
     const float* __restrict__ s_weights,
     RemoteVaultMailbox* __restrict__ vmb,
     uint32_t* __restrict__ vault_dev_seq,
     const uint16_t* __restrict__ x_bf16,
-    int total_x, int layer_idx, int M, int topk,
-    int n_vault) {
+    int layer_idx, int M, int topk, int K,
+    int n_vault, uint32_t vault_row_mask) {
     const int tid = threadIdx.x;
     if (n_vault > 0) {
-        const int total_k = M * topk;
-        const bool k_aligned =
-            (((reinterpret_cast<uintptr_t>(s_topk_ids) |
-               reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
-               reinterpret_cast<uintptr_t>(s_weights) |
-               reinterpret_cast<uintptr_t>(vmb->vault_weights)) &
-              15u) == 0);
-        if (k_aligned && (total_k & 3) == 0) {
-            const int vec_k = total_k >> 2;
-            const int4* src4 =
-                reinterpret_cast<const int4*>(s_topk_ids);
-            int4* dst4 =
-                reinterpret_cast<int4*>(vmb->vault_topk_ids);
-            for (int i = tid; i < vec_k; i += blockDim.x) {
-                dst4[i] = src4[i];
-            }
-            const float4* srcf4 =
-                reinterpret_cast<const float4*>(s_weights);
-            float4* dstf4 =
-                reinterpret_cast<float4*>(vmb->vault_weights);
-            for (int i = tid; i < vec_k; i += blockDim.x) {
-                dstf4[i] = srcf4[i];
-            }
-        } else {
-            for (int i = tid; i < total_k; i += blockDim.x) {
-                vmb->vault_topk_ids[i] = s_topk_ids[i];
-                vmb->vault_weights[i] = s_weights[i];
-            }
-        }
-        copy_bf16_vec(vmb->x_bf16, x_bf16, total_x);
+        stage_vault_payload(s_topk_ids, s_weights, vmb, x_bf16,
+                            M, topk, K, vault_row_mask);
         __syncthreads();
         if (tid == 0) {
             vmb->layer_idx = layer_idx;
@@ -439,6 +478,8 @@ __global__ void hybrid_dispatch_kernel(
 ) {
     __shared__ int s_n_miss;
     __shared__ int s_n_vault;
+    __shared__ uint32_t s_miss_row_mask;
+    __shared__ uint32_t s_vault_row_mask;
     __shared__ int64_t s_cur_step;
     __shared__ int s_n_promo;
     __shared__ int s_n_gpu_hits;
@@ -458,7 +499,6 @@ __global__ void hybrid_dispatch_kernel(
     __shared__ __align__(16) int s_hash_j[256];
     __shared__ int s_tok_hit_counts[CPU_MOE_MAX_M];
     const int tid = threadIdx.x;
-    const int total_x = M * K;
     const int layer_base = layer_idx * num_experts;
     const bool vault_enabled =
         vmb != nullptr && vault_slot_of != nullptr && vault_dev_seq != nullptr;
@@ -494,10 +534,13 @@ __global__ void hybrid_dispatch_kernel(
         s_cur_step = cur_step;
         s_n_miss = 0;
         s_n_vault = 0;
+        s_miss_row_mask = 0u;
+        s_vault_row_mask = 0u;
         s_n_active_routes = 0;
         mb->layer_idx = layer_idx;
         mb->M = M;
         mb->n_miss_experts = 0;
+        mb->miss_row_mask = 0u;
     }
     if (tid < M) s_tok_hit_counts[tid] = 0;
     for (int i = tid; i < CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
@@ -568,9 +611,11 @@ __global__ void hybrid_dispatch_kernel(
             s_vault_topk_ids[r] = e;
             s_vault_weights[r] = topk_weights[r];
             atomicAdd(&s_n_vault, 1);
+            atomicOr(&s_vault_row_mask, 1u << m);
         } else {
             hit_topk_ids[r] = -1;
             if (vault_enabled) s_vault_topk_ids[r] = -1;
+            atomicOr(&s_miss_row_mask, 1u << m);
             // Register the miss expert in the shared linear-probe hash.
             unsigned h =
                 (static_cast<unsigned>(e) * 2654435761u) & 255u;
@@ -628,32 +673,30 @@ __global__ void hybrid_dispatch_kernel(
                            ? s_n_miss
                            : CPU_MOE_MAX_MISS;
     const int n_vault = s_n_vault;
+    const uint32_t miss_row_mask = s_miss_row_mask;
+    const uint32_t vault_row_mask = s_vault_row_mask;
     if (tid == 0) {
         stats[0] += 1;
         stats[1] += s_n_active_routes;
         stats[2] += n_miss;
     }
     if (n_miss > 0) {
-        // Flush staged miss entries with coalesced vectorized stores.
-        for (int i = tid; i < CPU_MOE_MAX_MISS; i += blockDim.x) {
+        // Flush ONLY active n_miss entries (10-40x smaller PCIe write) and
+        // active miss rows of x_bf16. When Vault is also active, stage its
+        // payload before ONE coalesced __threadfence_system() and ring Vault
+        // first to give PCIe x1 GPU1 a head start.
+        for (int i = tid; i < n_miss; i += blockDim.x) {
             mb->miss_eids[i] = s_miss_eids[i];
             mb->miss_ntoks[i] = s_miss_ntoks[i];
         }
         {
-            const int total_miss_cells =
-                CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
-            const int vec_miss = total_miss_cells >> 2;
+            const int vec_miss = (n_miss * CPU_MOE_MAX_M) >> 2;
             const uint4* src4 =
                 reinterpret_cast<const uint4*>(s_miss_toks);
             uint4* dst4 = reinterpret_cast<uint4*>(mb->miss_toks);
             for (int i = tid; i < vec_miss; i += blockDim.x) {
                 dst4[i] = src4[i];
             }
-        }
-        {
-            const int total_miss_cells =
-                CPU_MOE_MAX_MISS * CPU_MOE_MAX_M;
-            const int vec_miss = total_miss_cells >> 2;
             const float4* srcf4 =
                 reinterpret_cast<const float4*>(s_miss_weights);
             float4* dstf4 = reinterpret_cast<float4*>(mb->miss_weights);
@@ -661,22 +704,39 @@ __global__ void hybrid_dispatch_kernel(
                 dstf4[i] = srcf4[i];
             }
         }
-        copy_bf16_vec(mb->x_bf16, x_bf16, total_x);
+        copy_bf16_masked_vec(mb->x_bf16, x_bf16, M, K, miss_row_mask);
+        if (vault_enabled && n_vault > 0) {
+            stage_vault_payload(s_vault_topk_ids, s_vault_weights,
+                                vmb, x_bf16, M, topk, K, vault_row_mask);
+        }
         __syncthreads();
         if (tid == 0) {
             mb->n_miss_experts = n_miss;
+            mb->miss_row_mask = miss_row_mask;
             uint32_t seq = dev_seq[0] + 1;
             if (seq == 0) seq = 1;
             dev_seq[0] = seq;
             dev_seq[1] = seq;
+            uint32_t vseq = 0;
+            if (vault_enabled) {
+                if (n_vault > 0) {
+                    vmb->layer_idx = layer_idx;
+                    vmb->M = M;
+                    vmb->topk = topk;
+                    vmb->n_vault_routes = n_vault;
+                    vseq = vault_dev_seq[0] + 1;
+                    if (vseq == 0) vseq = 1;
+                    vault_dev_seq[0] = vseq;
+                    vault_dev_seq[1] = vseq;
+                } else {
+                    vault_dev_seq[1] = 0;
+                }
+            }
             __threadfence_system();
+            if (vseq != 0) {
+                store_release_sys_u32(&vmb->doorbell, vseq);
+            }
             store_release_sys_u32(&mb->doorbell, seq);
-        }
-        // Ring the vault doorbell before the LRU promotion scan below.
-        if (vault_enabled) {
-            dispatch_vault_stage(s_vault_topk_ids, s_vault_weights,
-                                 vmb, vault_dev_seq, x_bf16, total_x,
-                                 layer_idx, M, topk, n_vault);
         }
     
         // Lazy hot-miss promotion: while the CPU runs the missed routes, swap
@@ -827,7 +887,11 @@ __global__ void hybrid_dispatch_kernel(
                                 ghost_step[old_owner] = cur_step;
                             owner[best_slot] = new_owner;
                             slot_of[new_owner] = best_slot;
-                            last_step[best_slot] = cur_step;
+                            // Pin promoted slot across remaining layers of this
+                            // step so deferred _promo_stream fetches cannot be
+                            // evicted before layer-27 join (W10-11 race fix).
+                            last_step[best_slot] =
+                                cur_step + (num_layers > 0 ? num_layers : 28);
                             usage[best_slot] = cur_step +
                                 (s_cand_ghost[p] ? max_bonus : hit_bonus);
                             if (ghost_step != nullptr) ghost_step[new_owner] = 0;
@@ -848,8 +912,8 @@ __global__ void hybrid_dispatch_kernel(
     // Ring the vault doorbell before the eviction/promotion scan below.
     if (vault_enabled) {
         dispatch_vault_stage(s_vault_topk_ids, s_vault_weights,
-                             vmb, vault_dev_seq, x_bf16, total_x,
-                             layer_idx, M, topk, n_vault);
+                             vmb, vault_dev_seq, x_bf16,
+                             layer_idx, M, topk, K, n_vault, vault_row_mask);
     }
         const bool vault_promo_active =
             max_promote > 0 && vault_enabled &&
@@ -968,7 +1032,8 @@ __global__ void hybrid_dispatch_kernel(
                                 ghost_step[old_owner] = cur_step;
                             owner[best_slot] = new_owner;
                             slot_of[new_owner] = best_slot;
-                            last_step[best_slot] = cur_step;
+                            last_step[best_slot] =
+                                cur_step + (num_layers > 0 ? num_layers : 28);
                             usage[best_slot] =
                                 cur_step + (s_cand_ghost[p] ? max_bonus : hit_bonus);
                             if (ghost_step != nullptr) ghost_step[new_owner] = 0;
@@ -1038,6 +1103,9 @@ __global__ void hybrid_join_kernel(
 ) {
     __shared__ uint32_t s_expected;
     __shared__ uint32_t s_vault_expected;
+    __shared__ uint32_t s_hit_mask;
+    __shared__ uint32_t s_miss_mask;
+    __shared__ uint32_t s_vault_mask;
     const int tid = threadIdx.x;
     if (tid == 0) {
         uint32_t expected = dev_seq[1];
@@ -1060,13 +1128,42 @@ __global__ void hybrid_join_kernel(
             }
         }
         __threadfence_system();
+        uint32_t hmask = 0u;
+        for (int m = 0; m < M; ++m) {
+            if (tok_hit_counts[m] > 0) hmask |= (1u << m);
+        }
+        uint32_t mmask = 0u;
+        if (expected != 0) {
+            mmask = load_cv_u32(
+                reinterpret_cast<const volatile uint32_t*>(&mb->miss_row_mask));
+            if (mmask == 0u) mmask = 0xFFFFFFFFu;
+        }
+        uint32_t vmask = 0u;
+        if (vault_expected != 0) {
+            vmask = load_cv_u32(
+                reinterpret_cast<const volatile uint32_t*>(
+                    &vmb->vault_row_mask));
+            if (vmask == 0u) vmask = 0xFFFFFFFFu;
+        }
+        s_hit_mask = hmask;
+        s_miss_mask = mmask;
+        s_vault_mask = vmask;
     }
     __syncthreads();
     const uint32_t expected = s_expected;
     const uint32_t vault_expected = s_vault_expected;
     if (expected == 0 && vault_expected == 0) return;
+    const uint32_t hit_mask = s_hit_mask;
+    const uint32_t miss_mask = s_miss_mask;
+    const uint32_t vault_mask = s_vault_mask;
+    // Skip hit-only rows (has_hit && !has_miss && !has_vault); compact all
+    // remaining rows into a single 256-thread flat loop so PCIe loads saturate
+    // all 8 warps simultaneously instead of 96 threads per row.
+    const uint32_t work_mask = (~hit_mask) | miss_mask | vault_mask;
+    uint32_t packed_work = 0u;
+    const int n_work = pack_active_rows(M, work_mask, &packed_work);
+    if (n_work == 0) return;
 
-    const int total = M * K;
     const uintptr_t vmb_addr = (vault_expected != 0)
         ? reinterpret_cast<uintptr_t>(vmb->y_bf16) : 0u;
     const bool aligned =
@@ -1074,51 +1171,49 @@ __global__ void hybrid_join_kernel(
            reinterpret_cast<uintptr_t>(mb->y_f32) |
            vmb_addr) & 15u) == 0);
     if (aligned && (K & 7) == 0) {
-        const int vec = total >> 3;
-        for (int i = tid; i < vec; i += blockDim.x) {
-            const int off = i << 3;
-            const int m = off / K;
-            const uint4 out4 =
-                *reinterpret_cast<const uint4*>(
-                    reinterpret_cast<const __nv_bfloat16*>(output) + off);
-            const float4 y0 =
-                (expected != 0)
-                    ? load_cv_v4_f32(mb->y_f32 + off)
-                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const float4 y1 =
-                (expected != 0)
-                    ? load_cv_v4_f32(mb->y_f32 + off + 4)
-                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const uint4 v0 =
-                (vault_expected != 0)
-                    ? load_cv_v4_u32(
-                          reinterpret_cast<const uint32_t*>(
-                              vmb->y_bf16 + off))
-                    : make_uint4(0u, 0u, 0u, 0u);
-            const uint16_t* ot =
-                reinterpret_cast<const uint16_t*>(&out4);
-            const uint16_t* vt =
-                reinterpret_cast<const uint16_t*>(&v0);
+        const int vec_per_row = K >> 3;
+        const int total_vec = n_work * vec_per_row;
+        for (int idx = tid; idx < total_vec; idx += blockDim.x) {
+            const int r = idx / vec_per_row;
+            const int c = idx - r * vec_per_row;
+            const int m = static_cast<int>((packed_work >> (r << 2)) & 0xFu);
+            const uint32_t bit = 1u << m;
+            const bool has_hit = (hit_mask & bit) != 0u;
+            const bool has_miss = (miss_mask & bit) != 0u;
+            const bool has_vault = (vault_mask & bit) != 0u;
+            const int off = m * K + (c << 3);
             float a[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                a[j] = 0.0f;
-                if (tok_hit_counts[m] > 0) {
-                    a[j] += __bfloat162float(
-                        __ushort_as_bfloat16(ot[j]));
+            if (has_hit) {
+                const uint4 out4 =
+                    *reinterpret_cast<const uint4*>(
+                        reinterpret_cast<const __nv_bfloat16*>(output) + off);
+                const uint16_t* ot =
+                    reinterpret_cast<const uint16_t*>(&out4);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    a[j] = __bfloat162float(__ushort_as_bfloat16(ot[j]));
                 }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) a[j] = 0.0f;
             }
-            if (expected != 0) {
+            if (has_miss) {
+                const float4 y0 = load_cv_v4_f32(mb->y_f32 + off);
+                const float4 y1 = load_cv_v4_f32(mb->y_f32 + off + 4);
                 a[0] += y0.x; a[1] += y0.y;
                 a[2] += y0.z; a[3] += y0.w;
                 a[4] += y1.x; a[5] += y1.y;
                 a[6] += y1.z; a[7] += y1.w;
             }
-            if (vault_expected != 0) {
+            if (has_vault) {
+                const uint4 v0 = load_cv_v4_u32(
+                    reinterpret_cast<const uint32_t*>(
+                        vmb->y_bf16 + off));
+                const uint16_t* vt =
+                    reinterpret_cast<const uint16_t*>(&v0);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    a[j] += __bfloat162float(
-                        __ushort_as_bfloat16(vt[j]));
+                    a[j] += __bfloat162float(__ushort_as_bfloat16(vt[j]));
                 }
             }
             __nv_bfloat16 out_bf[8];
@@ -1131,24 +1226,30 @@ __global__ void hybrid_join_kernel(
                 *reinterpret_cast<const uint4*>(out_bf);
         }
     } else {
-        for (int i = tid; i < total; i += blockDim.x) {
-            int m = i / K;
-            float acc = 0.0f;
-            if (tok_hit_counts[m] > 0) acc += __bfloat162float(output[i]);
-            if (expected != 0) acc += load_cv_f32(&mb->y_f32[i]);
-            if (vault_expected != 0) {
+        const int total_elems = n_work * K;
+        for (int idx = tid; idx < total_elems; idx += blockDim.x) {
+            const int r = idx / K;
+            const int c = idx - r * K;
+            const int m = static_cast<int>((packed_work >> (r << 2)) & 0xFu);
+            const uint32_t bit = 1u << m;
+            const bool has_hit = (hit_mask & bit) != 0u;
+            const bool has_miss = (miss_mask & bit) != 0u;
+            const bool has_vault = (vault_mask & bit) != 0u;
+            const int off = m * K + c;
+            float acc = has_hit ? __bfloat162float(output[off]) : 0.0f;
+            if (has_miss) acc += load_cv_f32(&mb->y_f32[off]);
+            if (has_vault) {
                 acc += __bfloat162float(
-                    __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[i])));
+                    __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[off])));
             }
-            output[i] = __float2bfloat16(acc);
+            output[off] = __float2bfloat16(acc);
         }
     }
 }
 
-// Single-CTA (256 threads) CUDA-graph-capturable vault unpack kernel: copies
-// BF16 activations, topk ids, and weights out of the remote vault mailbox
-// into local tensors, then records the vault layer index and per-row live
-// route counts.
+// Single-CTA (256 threads) CUDA-graph-capturable vault unpack kernel: loads
+// topk/weights FIRST to determine active rows, then reads ONLY active rows of
+// vmb->x_bf16 over PCIe x1 (zeroing inactive rows locally in GPU1 VRAM).
 __global__ void vault_unpack_kernel(
     const RemoteVaultMailbox* __restrict__ vmb,
     uint16_t* __restrict__ dst_x,
@@ -1158,26 +1259,9 @@ __global__ void vault_unpack_kernel(
     int32_t* __restrict__ dst_tok_counts,
     int M, int topk, int K
 ) {
+    __shared__ int s_tok_counts[CPU_MOE_MAX_M];
     const int tid = threadIdx.x;
-    const int total_x = M * K;
     const int total_k = M * topk;
-    const bool x_aligned =
-        (((reinterpret_cast<uintptr_t>(vmb->x_bf16) |
-           reinterpret_cast<uintptr_t>(dst_x)) & 15u) == 0);
-    if (x_aligned && (total_x & 7) == 0) {
-        const int vec = total_x >> 3;
-        const uint4* src4 =
-            reinterpret_cast<const uint4*>(vmb->x_bf16);
-        uint4* dst4 = reinterpret_cast<uint4*>(dst_x);
-        for (int i = tid; i < vec; i += blockDim.x) {
-            dst4[i] = load_cv_v4_u32(
-                reinterpret_cast<const uint32_t*>(src4 + i));
-        }
-    } else {
-        for (int i = tid; i < total_x; i += blockDim.x) {
-            dst_x[i] = load_cv_u16(&vmb->x_bf16[i]);
-        }
-    }
     const bool k_aligned =
         (((reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
            reinterpret_cast<uintptr_t>(dst_topk)) & 15u) == 0 &&
@@ -1201,22 +1285,74 @@ __global__ void vault_unpack_kernel(
                 load_cv_f32(&vmb->vault_weights[i]);
         }
     }
-    __syncthreads();
     if (tid == 0) {
         *dst_layer_idx = load_cv_i32(&vmb->layer_idx);
-        for (int m = 0; m < M; ++m) {
-            int cnt = 0;
-            for (int k = 0; k < topk; ++k) {
-                if (dst_topk[m * topk + k] >= 0) ++cnt;
-            }
-            dst_tok_counts[m] = cnt;
+    }
+    __syncthreads();
+    if (tid < M) {
+        int cnt = 0;
+        const int base = tid * topk;
+        for (int k = 0; k < topk; ++k) {
+            if (dst_topk[base + k] >= 0) ++cnt;
+        }
+        s_tok_counts[tid] = cnt;
+        dst_tok_counts[tid] = cnt;
+    }
+    __syncthreads();
+    uint32_t active_mask = 0u;
+    for (int m = 0; m < M; ++m) {
+        if (s_tok_counts[m] > 0) active_mask |= (1u << m);
+    }
+    uint32_t packed_act = 0u, packed_zero = 0u;
+    const int n_act = pack_active_rows(M, active_mask, &packed_act);
+    const int n_zero = pack_active_rows(M, ~active_mask, &packed_zero);
+    const bool x_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->x_bf16) |
+           reinterpret_cast<uintptr_t>(dst_x)) & 15u) == 0);
+    if (x_aligned && (K & 7) == 0) {
+        const int vec_per_row = K >> 3;
+        const uint4* src4 = reinterpret_cast<const uint4*>(vmb->x_bf16);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_x);
+        const int act_vec = n_act * vec_per_row;
+        for (int idx = tid; idx < act_vec; idx += blockDim.x) {
+            const int r = idx / vec_per_row;
+            const int c = idx - r * vec_per_row;
+            const int m = static_cast<int>((packed_act >> (r << 2)) & 0xFu);
+            const int off = m * vec_per_row + c;
+            dst4[off] = load_cv_v4_u32(
+                reinterpret_cast<const uint32_t*>(src4 + off));
+        }
+        const int zero_vec = n_zero * vec_per_row;
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int idx = tid; idx < zero_vec; idx += blockDim.x) {
+            const int r = idx / vec_per_row;
+            const int c = idx - r * vec_per_row;
+            const int m = static_cast<int>((packed_zero >> (r << 2)) & 0xFu);
+            dst4[m * vec_per_row + c] = z;
+        }
+    } else {
+        const int act_elems = n_act * K;
+        for (int idx = tid; idx < act_elems; idx += blockDim.x) {
+            const int r = idx / K;
+            const int c = idx - r * K;
+            const int m = static_cast<int>((packed_act >> (r << 2)) & 0xFu);
+            const int off = m * K + c;
+            dst_x[off] = load_cv_u16(&vmb->x_bf16[off]);
+        }
+        const int zero_elems = n_zero * K;
+        for (int idx = tid; idx < zero_elems; idx += blockDim.x) {
+            const int r = idx / K;
+            const int c = idx - r * K;
+            const int m = static_cast<int>((packed_zero >> (r << 2)) & 0xFu);
+            dst_x[m * K + c] = 0;
         }
     }
 }
 
 // Single-CTA (256 threads) fused vault unpack + moe_align_block_size +
-// vault_remap_eids kernel: unpacks mailbox activations/routes/weights and
-// produces aligned sorted_ids + remapped vault expert_ids in one launch.
+// vault_remap_eids kernel: loads topk/weights FIRST, reads ONLY active rows
+// of vmb->x_bf16 over PCIe x1, and produces aligned sorted_ids + remapped
+// vault expert_ids in one launch.
 __global__ void vault_unpack_and_align_kernel(
     const RemoteVaultMailbox* __restrict__ vmb,
     uint16_t* __restrict__ dst_x,
@@ -1231,26 +1367,9 @@ __global__ void vault_unpack_and_align_kernel(
     int M, int topk, int K, int num_experts, int block_size, int max_pad
 ) {
     __shared__ int s_layer_idx;
+    __shared__ int s_tok_counts[CPU_MOE_MAX_M];
     const int tid = threadIdx.x;
-    const int total_x = M * K;
     const int total_k = M * topk;
-    const bool x_aligned =
-        (((reinterpret_cast<uintptr_t>(vmb->x_bf16) |
-           reinterpret_cast<uintptr_t>(dst_x)) & 15u) == 0);
-    if (x_aligned && (total_x & 7) == 0) {
-        const int vec = total_x >> 3;
-        const uint4* src4 =
-            reinterpret_cast<const uint4*>(vmb->x_bf16);
-        uint4* dst4 = reinterpret_cast<uint4*>(dst_x);
-        for (int i = tid; i < vec; i += blockDim.x) {
-            dst4[i] = load_cv_v4_u32(
-                reinterpret_cast<const uint32_t*>(src4 + i));
-        }
-    } else {
-        for (int i = tid; i < total_x; i += blockDim.x) {
-            dst_x[i] = load_cv_u16(&vmb->x_bf16[i]);
-        }
-    }
     const bool k_aligned =
         (((reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
            reinterpret_cast<uintptr_t>(dst_topk)) & 15u) == 0 &&
@@ -1286,7 +1405,57 @@ __global__ void vault_unpack_and_align_kernel(
         for (int k = 0; k < topk; ++k) {
             if (dst_topk[base + k] >= 0) ++cnt;
         }
+        s_tok_counts[tid] = cnt;
         dst_tok_counts[tid] = cnt;
+    }
+    __syncthreads();
+    uint32_t active_mask = 0u;
+    for (int m = 0; m < M; ++m) {
+        if (s_tok_counts[m] > 0) active_mask |= (1u << m);
+    }
+    uint32_t packed_act = 0u, packed_zero = 0u;
+    const int n_act = pack_active_rows(M, active_mask, &packed_act);
+    const int n_zero = pack_active_rows(M, ~active_mask, &packed_zero);
+    const bool x_aligned =
+        (((reinterpret_cast<uintptr_t>(vmb->x_bf16) |
+           reinterpret_cast<uintptr_t>(dst_x)) & 15u) == 0);
+    if (x_aligned && (K & 7) == 0) {
+        const int vec_per_row = K >> 3;
+        const uint4* src4 = reinterpret_cast<const uint4*>(vmb->x_bf16);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_x);
+        const int act_vec = n_act * vec_per_row;
+        for (int idx = tid; idx < act_vec; idx += blockDim.x) {
+            const int r = idx / vec_per_row;
+            const int c = idx - r * vec_per_row;
+            const int m = static_cast<int>((packed_act >> (r << 2)) & 0xFu);
+            const int off = m * vec_per_row + c;
+            dst4[off] = load_cv_v4_u32(
+                reinterpret_cast<const uint32_t*>(src4 + off));
+        }
+        const int zero_vec = n_zero * vec_per_row;
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int idx = tid; idx < zero_vec; idx += blockDim.x) {
+            const int r = idx / vec_per_row;
+            const int c = idx - r * vec_per_row;
+            const int m = static_cast<int>((packed_zero >> (r << 2)) & 0xFu);
+            dst4[m * vec_per_row + c] = z;
+        }
+    } else {
+        const int act_elems = n_act * K;
+        for (int idx = tid; idx < act_elems; idx += blockDim.x) {
+            const int r = idx / K;
+            const int c = idx - r * K;
+            const int m = static_cast<int>((packed_act >> (r << 2)) & 0xFu);
+            const int off = m * K + c;
+            dst_x[off] = load_cv_u16(&vmb->x_bf16[off]);
+        }
+        const int zero_elems = n_zero * K;
+        for (int idx = tid; idx < zero_elems; idx += blockDim.x) {
+            const int r = idx / K;
+            const int c = idx - r * K;
+            const int m = static_cast<int>((packed_zero >> (r << 2)) & 0xFu);
+            dst_x[m * K + c] = 0;
+        }
     }
     fused_align_epilogue(
         dst_topk, sorted_ids, expert_ids, num_tokens_padded_out,
@@ -1312,37 +1481,32 @@ __global__ void vault_remap_eids_kernel(
     }
 }
 
-// Single-CTA (256 threads) kernel: writes vault BF16 results back into the
-// mailbox (zeroing rows without vault routes), then echoes the doorbell
-// sequence to done with system-scope release semantics.
+// Single-CTA (256 threads) kernel: writes ONLY active vault BF16 rows back
+// into the mailbox (stopping empty zero-row writes over PCIe x1), publishes
+// vault_row_mask on the done cache line, then echoes doorbell -> done with
+// system-scope release semantics.
 __global__ void vault_pack_and_signal_kernel(
     const uint16_t* __restrict__ src_y,
     const int32_t* __restrict__ tok_counts,
     RemoteVaultMailbox* __restrict__ vmb,
     int M, int K
 ) {
-    const int total = M * K;
-    const bool aligned =
-        (((reinterpret_cast<uintptr_t>(vmb->y_bf16) |
-           reinterpret_cast<uintptr_t>(src_y)) & 15u) == 0);
-    if (aligned && (K & 7) == 0) {
-        const int vec_per_row = K >> 3;
-        const int total_vec = M * vec_per_row;
-        uint4* dst4 = reinterpret_cast<uint4*>(vmb->y_bf16);
-        const uint4* src4 = reinterpret_cast<const uint4*>(src_y);
-        for (int i = threadIdx.x; i < total_vec; i += blockDim.x) {
-            const int m = i / vec_per_row;
-            dst4[i] = (tok_counts[m] > 0) ? src4[i]
-                                          : make_uint4(0, 0, 0, 0);
+    __shared__ uint32_t s_rmask;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        uint32_t rmask = 0u;
+        for (int m = 0; m < M; ++m) {
+            if (tok_counts[m] > 0) rmask |= (1u << m);
         }
-    } else {
-        for (int i = threadIdx.x; i < total; i += blockDim.x) {
-            vmb->y_bf16[i] = (tok_counts[i / K] > 0) ? src_y[i] : 0;
-        }
+        s_rmask = rmask;
     }
     __syncthreads();
-    __threadfence_system();
-    if (threadIdx.x == 0) {
+    const uint32_t rmask = s_rmask;
+    copy_bf16_masked_vec(vmb->y_bf16, src_y, M, K, rmask);
+    __syncthreads();
+    if (tid == 0) {
+        vmb->vault_row_mask = rmask;
+        __threadfence_system();
         const uint32_t cur = load_cv_u32(&vmb->doorbell);
         store_release_sys_u32(&vmb->done, cur);
     }
@@ -1431,15 +1595,15 @@ void cuda_moe_launch_dispatch(
         knob_int_env("VLLM_HUMMING_LAYER_DIST_WEIGHT", 2);
     const int brake_pct =
         knob_int_env("VLLM_HUMMING_PROMO_BRAKE_PCT", 92);
+    const int vault_promote_thresh = knob_int_env(
+        "VLLM_HUMMING_VAULT_PROMOTE_THRESH", 0);
     const int vault_swap_env =
         knob_int_env("VLLM_HUMMING_VAULT_SWAP", 1);
     const int vault_swap_active =
-        (vault_swap_env > 0 &&
+        (vault_swap_env > 0 && vault_promote_thresh > 0 &&
          g_vault_swap_registered.load(std::memory_order_acquire) != 0)
             ? 1
             : 0;
-    const int vault_promote_thresh = knob_int_env(
-        "VLLM_HUMMING_VAULT_PROMOTE_THRESH", 0);
     const int ghost_window =
         knob_int_env("VLLM_HUMMING_GHOST_WINDOW", 1024);
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
@@ -1487,15 +1651,15 @@ void cuda_moe_launch_dispatch_fused(
         knob_int_env("VLLM_HUMMING_LAYER_DIST_WEIGHT", 2);
     const int brake_pct =
         knob_int_env("VLLM_HUMMING_PROMO_BRAKE_PCT", 92);
+    const int vault_promote_thresh = knob_int_env(
+        "VLLM_HUMMING_VAULT_PROMOTE_THRESH", 0);
     const int vault_swap_env =
         knob_int_env("VLLM_HUMMING_VAULT_SWAP", 1);
     const int vault_swap_active =
-        (vault_swap_env > 0 &&
+        (vault_swap_env > 0 && vault_promote_thresh > 0 &&
          g_vault_swap_registered.load(std::memory_order_acquire) != 0)
             ? 1
             : 0;
-    const int vault_promote_thresh = knob_int_env(
-        "VLLM_HUMMING_VAULT_PROMOTE_THRESH", 0);
     const int ghost_window =
         knob_int_env("VLLM_HUMMING_GHOST_WINDOW", 1024);
     assert(align_sorted_ids == nullptr || num_experts <= CPU_MOE_ALIGN_MAX_EXPERTS);

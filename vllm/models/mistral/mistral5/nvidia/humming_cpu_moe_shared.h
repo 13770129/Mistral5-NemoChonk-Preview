@@ -18,7 +18,7 @@ struct alignas(64) CpuMoeMailbox {
     int32_t layer_idx;
     int32_t M;
     int32_t n_miss_experts;
-    int32_t _pad2;
+    uint32_t miss_row_mask;  // bit m set iff token m has >=1 CPU miss route
     int32_t miss_eids[CPU_MOE_MAX_MISS];
     int32_t miss_ntoks[CPU_MOE_MAX_MISS];
     int32_t miss_toks[CPU_MOE_MAX_MISS][CPU_MOE_MAX_M];
@@ -71,7 +71,8 @@ struct alignas(64) RemoteVaultMailbox {
     volatile uint32_t doorbell;
     uint32_t _pad0[15];
     volatile uint32_t done;
-    uint32_t _pad1[15];
+    uint32_t vault_row_mask;  // same cache line as done; bit m iff tok_counts[m]>0
+    uint32_t _pad1[14];
     int32_t layer_idx;
     int32_t M;
     int32_t topk;
