@@ -242,6 +242,8 @@ def gumbel_block_argmax(
     TEMP_SCALE: tl.constexpr = 1.0,
     HAS_TEMP_SCALE: tl.constexpr = False,
     keys=None,
+    vocab_id_map_ptr=None,
+    HAS_VOCAB_ID_MAP: tl.constexpr = False,
 ):
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
     is_valid_req = req_state_idx >= 0
@@ -278,37 +280,70 @@ def gumbel_block_argmax(
             mask=mask & (row >= 0),
         )
 
-    seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req, other=0)
-    pos = tl.load(pos_ptr + token_idx)
-    if logits_cache_ptr is not None:
-        seed = spec_step_seed(seed, col)
-    if HAS_MIN_P:
-        mp = tl.load(
-            min_p_ptr + req_state_idx, mask=is_valid_req, other=0.0
-        ).to(tl.float32)
-        if temp != 0.0 and mp > 0.0:
-            if ROW_MAX_ORDERED:
-                u = tl.load(row_max_ptr + token_idx).to(tl.uint32, bitcast=True)
-                flip = tl.where(
-                    (u & 0x80000000) != 0, 0x7FFFFFFF, 0x00000000
-                ).to(tl.uint32)
-                r_max = (u ^ flip).to(tl.float32, bitcast=True)
+    if temp == 0.0:
+        # Greedy argmax: skip vocab_id_map load, min_p/seed/pos loads, and
+        # Gumbel PRNG completely (bit-exact with gumbel_noised_argmax at T=0).
+        greedy_logits = logits.to(tl.float64) if USE_FP64 else logits
+        value, idx = tl.max(greedy_logits, axis=0, return_indices=True)
+    else:
+        skip_block = False
+        if HAS_MIN_P:
+            mp = tl.load(
+                min_p_ptr + req_state_idx, mask=is_valid_req, other=0.0
+            ).to(tl.float32)
+            if mp > 0.0:
+                if ROW_MAX_ORDERED:
+                    u = tl.load(row_max_ptr + token_idx).to(
+                        tl.uint32, bitcast=True
+                    )
+                    flip = tl.where(
+                        (u & 0x80000000) != 0, 0x7FFFFFFF, 0x00000000
+                    ).to(tl.uint32)
+                    r_max = (u ^ flip).to(tl.float32, bitcast=True)
+                else:
+                    r_max = tl.load(row_max_ptr + token_idx).to(tl.float32)
+                thresh = r_max + temp * tl.log(tl.minimum(mp, 1.0))
+                below_thresh = logits < thresh
+                # NaN-safe survival check: ~(NaN < thresh) is True, matching
+                # tl.where(below_thresh, -inf, logits) bit-for-bit.
+                if tl.sum((mask & (~below_thresh)).to(tl.int32), axis=0) == 0:
+                    skip_block = True
+                else:
+                    logits = tl.where(below_thresh, float("-inf"), logits)
+        if skip_block:
+            value = tl.full(
+                (),
+                float("-inf"),
+                dtype=tl.float64 if USE_FP64 else tl.float32,
+            )
+            idx = tl.full((), 0, dtype=tl.int32)
+        else:
+            seed = tl.load(
+                seeds_ptr + req_state_idx, mask=is_valid_req, other=0
+            )
+            pos = tl.load(pos_ptr + token_idx)
+            if logits_cache_ptr is not None:
+                seed = spec_step_seed(seed, col)
+            if keys is not None:
+                noise_keys = keys
+            elif HAS_VOCAB_ID_MAP:
+                noise_keys = tl.load(
+                    vocab_id_map_ptr + block, mask=mask, other=0
+                )
             else:
-                r_max = tl.load(row_max_ptr + token_idx).to(tl.float32)
-            thresh = r_max + temp * tl.log(tl.minimum(mp, 1.0))
-            logits = tl.where(logits < thresh, float("-inf"), logits)
-    noise_keys = block if keys is None else keys
-    return gumbel_noised_argmax(
-        logits,
-        noise_keys,
-        mask,
-        seed,
-        pos,
-        temp,
-        IS_DRAFTING=IS_DRAFTING,
-        USE_FP64=USE_FP64,
-        APPLY_TEMPERATURE=APPLY_TEMPERATURE,
-    )
+                noise_keys = block
+            value, idx = gumbel_noised_argmax(
+                logits,
+                noise_keys,
+                mask,
+                seed,
+                pos,
+                temp,
+                IS_DRAFTING=IS_DRAFTING,
+                USE_FP64=USE_FP64,
+                APPLY_TEMPERATURE=APPLY_TEMPERATURE,
+            )
+    return value, idx
 
 
 @triton.jit
@@ -364,10 +399,6 @@ def _gumbel_sample_kernel(
         bias = tl.load(bias_ptr + token_idx * bias_stride + block, mask=mask, other=0.0)
         logits = (logits.to(tl.float32) + bias.to(tl.float32)).to(logits.dtype)
     logits = logits.to(tl.float32)
-    if HAS_VOCAB_ID_MAP:
-        keys = tl.load(vocab_id_map_ptr + block, mask=mask, other=0)
-    else:
-        keys = block
 
     value, idx = gumbel_block_argmax(
         logits,
@@ -396,7 +427,8 @@ def _gumbel_sample_kernel(
         ROW_MAX_ORDERED=ROW_MAX_ORDERED,
         TEMP_SCALE=TEMP_SCALE,
         HAS_TEMP_SCALE=HAS_TEMP_SCALE,
-        keys=keys,
+        vocab_id_map_ptr=vocab_id_map_ptr,
+        HAS_VOCAB_ID_MAP=HAS_VOCAB_ID_MAP,
     )
     local_pos = block_idx * BLOCK_SIZE + idx
     if HAS_VOCAB_ID_MAP:

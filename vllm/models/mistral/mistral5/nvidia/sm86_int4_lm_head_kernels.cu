@@ -21,10 +21,10 @@
 
 namespace {
 
-__device__ __forceinline__ uint2 ldcs_u2(const uint32_t* p) {
-  uint2 v;
-  asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];"
-               : "=r"(v.x), "=r"(v.y)
+__device__ __forceinline__ uint4 ldcs_u4(const uint32_t* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(p));
   return v;
 }
@@ -36,8 +36,20 @@ __device__ __forceinline__ float nib_to_f32(uint32_t nib) {
   return __uint_as_float(0x4B400000u | nib) - 12582920.0f;
 }
 
-__device__ __forceinline__ float dot8_word_bf16(uint32_t qword,
-                                                const uint4 ax) {
+__device__ __forceinline__ void decode8_word(uint32_t qword, float w[8]) {
+  w[0] = nib_to_f32(qword & 0xFu);
+  w[1] = nib_to_f32((qword >> 4) & 0xFu);
+  w[2] = nib_to_f32((qword >> 8) & 0xFu);
+  w[3] = nib_to_f32((qword >> 12) & 0xFu);
+  w[4] = nib_to_f32((qword >> 16) & 0xFu);
+  w[5] = nib_to_f32((qword >> 20) & 0xFu);
+  w[6] = nib_to_f32((qword >> 24) & 0xFu);
+  w[7] = nib_to_f32((qword >> 28) & 0xFu);
+}
+
+__device__ __forceinline__ void dot8_decoded_bf16_pair(
+    const float w0[8], const float w1[8], const uint4 ax, float& acc0,
+    float& acc1) {
   const float2 f0 =
       __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ax.x));
   const float2 f1 =
@@ -46,15 +58,24 @@ __device__ __forceinline__ float dot8_word_bf16(uint32_t qword,
       __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ax.z));
   const float2 f3 =
       __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ax.w));
-  float dot = nib_to_f32(qword & 0xFu) * f0.x;
-  dot = fmaf(nib_to_f32((qword >> 4) & 0xFu), f0.y, dot);
-  dot = fmaf(nib_to_f32((qword >> 8) & 0xFu), f1.x, dot);
-  dot = fmaf(nib_to_f32((qword >> 12) & 0xFu), f1.y, dot);
-  dot = fmaf(nib_to_f32((qword >> 16) & 0xFu), f2.x, dot);
-  dot = fmaf(nib_to_f32((qword >> 20) & 0xFu), f2.y, dot);
-  dot = fmaf(nib_to_f32((qword >> 24) & 0xFu), f3.x, dot);
-  dot = fmaf(nib_to_f32((qword >> 28) & 0xFu), f3.y, dot);
-  return dot;
+  float d0 = w0[0] * f0.x;
+  float d1 = w1[0] * f0.x;
+  d0 = fmaf(w0[1], f0.y, d0);
+  d1 = fmaf(w1[1], f0.y, d1);
+  d0 = fmaf(w0[2], f1.x, d0);
+  d1 = fmaf(w1[2], f1.x, d1);
+  d0 = fmaf(w0[3], f1.y, d0);
+  d1 = fmaf(w1[3], f1.y, d1);
+  d0 = fmaf(w0[4], f2.x, d0);
+  d1 = fmaf(w1[4], f2.x, d1);
+  d0 = fmaf(w0[5], f2.y, d0);
+  d1 = fmaf(w1[5], f2.y, d1);
+  d0 = fmaf(w0[6], f3.x, d0);
+  d1 = fmaf(w1[6], f3.x, d1);
+  d0 = fmaf(w0[7], f3.y, d0);
+  d1 = fmaf(w1[7], f3.y, d1);
+  acc0 += d0;
+  acc1 += d1;
 }
 
 __device__ __forceinline__ int32_t f32_to_ordered_i32(float f) {
@@ -65,8 +86,9 @@ __device__ __forceinline__ int32_t f32_to_ordered_i32(float f) {
   return bits ^ ((bits >> 31) & 0x7FFFFFFF);
 }
 
-// 2-rows/warp streaming-load (__ldcs) INT4-g128 GEMV for BM in {1, 2, 4}.
-// Every 16-col lane chunk [c, c+16) sits inside a single group-128 (g = c >> 7).
+// 2-rows/warp 128-bit streaming-load (__ldcs) INT4-g128 GEMV for BM in {1, 2, 4, 8}.
+// Every 32-col lane chunk [c, c+32) sits inside a single group-128 (g = c >> 7),
+// halving K-loop iterations, weight loads, and scale loads vs 64-bit ldcs_u2.
 // When HAS_ROW_MAX is true, computes the bit-exact BF16-rounded per-row maximum
 // across N in ordered-int32 form without early-returning before __syncthreads.
 template <int BM, bool HAS_ROW_MAX>
@@ -98,24 +120,38 @@ __global__ void __launch_bounds__(128) sm86_int4_g128_gemv_2r_cs(
     const uint32_t* qrow1 = has1 ? (qweight + (int64_t)row1 * q_stride) : qrow0;
     const __half* srow1 = has1 ? (scales + (int64_t)row1 * s_stride) : srow0;
 
-    for (int c = lane * 16; c < K; c += 512) {
+    for (int c = lane * 32; c < K; c += 1024) {
       const int qw_off = c >> 3;
       const int g = c >> 7;
-      const uint2 q0 = ldcs_u2(qrow0 + qw_off);
+      const uint4 q0 = ldcs_u4(qrow0 + qw_off);
       const float s0 = __half2float(__ldg(srow0 + g));
-      const uint2 q1 = ldcs_u2(qrow1 + qw_off);
+      const uint4 q1 = ldcs_u4(qrow1 + qw_off);
       const float s1 = __half2float(__ldg(srow1 + g));
+      const uint32_t qw0[4] = {q0.x, q0.y, q0.z, q0.w};
+      const uint32_t qw1[4] = {q1.x, q1.y, q1.z, q1.w};
+      float d0[BM] = {0.0f};
+      float d1[BM] = {0.0f};
 
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        float w0[8];
+        float w1[8];
+        decode8_word(qw0[p], w0);
+        decode8_word(qw1[p], w1);
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          if (m < M) {
+            const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c + p * 8;
+            const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+            dot8_decoded_bf16_pair(w0, w1, ax, d0[m], d1[m]);
+          }
+        }
+      }
 #pragma unroll
       for (int m = 0; m < BM; ++m) {
         if (m < M) {
-          const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
-          const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
-          const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
-          const float d0 = dot8_word_bf16(q0.x, ax) + dot8_word_bf16(q0.y, ay);
-          const float d1 = dot8_word_bf16(q1.x, ax) + dot8_word_bf16(q1.y, ay);
-          acc0[m] = fmaf(d0, s0, acc0[m]);
-          acc1[m] = fmaf(d1, s1, acc1[m]);
+          acc0[m] = fmaf(d0[m], s0, acc0[m]);
+          acc1[m] = fmaf(d1[m], s1, acc1[m]);
         }
       }
     }
@@ -174,90 +210,6 @@ __global__ void __launch_bounds__(128) sm86_int4_g128_gemv_2r_cs(
   }
 }
 
-// 1-row/warp streaming-load (__ldcs) INT4-g128 GEMV for BM == 8.
-template <int BM, bool HAS_ROW_MAX>
-__global__ void __launch_bounds__(128) sm86_int4_g128_gemv_1r_cs(
-    const __nv_bfloat16* __restrict__ x_bf16,
-    const uint32_t* __restrict__ qweight, const __half* __restrict__ scales,
-    __nv_bfloat16* __restrict__ out_bf16, int32_t* __restrict__ row_max_ord,
-    int M, int N, int K) {
-  const int warp = threadIdx.x >> 5;
-  const int row = blockIdx.x * 4 + warp;
-  const bool has0 = (row < N);
-  if (!HAS_ROW_MAX && !has0) {
-    return;
-  }
-  const int lane = threadIdx.x & 31;
-
-  __shared__ int32_t smem_ord[BM][4];
-
-  float acc[BM] = {0.0f};
-
-  if (has0) {
-    const int q_stride = K >> 3;
-    const int s_stride = K >> 7;
-    const uint32_t* qrow = qweight + (int64_t)row * q_stride;
-    const __half* srow = scales + (int64_t)row * s_stride;
-
-    for (int c = lane * 16; c < K; c += 512) {
-      const uint2 q = ldcs_u2(qrow + (c >> 3));
-      const float s = __half2float(__ldg(srow + (c >> 7)));
-
-#pragma unroll
-      for (int m = 0; m < BM; ++m) {
-        if (m < M) {
-          const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
-          const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
-          const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
-          const float d = dot8_word_bf16(q.x, ax) + dot8_word_bf16(q.y, ay);
-          acc[m] = fmaf(d, s, acc[m]);
-        }
-      }
-    }
-
-#pragma unroll
-    for (int m = 0; m < BM; ++m) {
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) {
-        acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
-      }
-    }
-  }
-
-  if (lane == 0) {
-#pragma unroll
-    for (int m = 0; m < BM; ++m) {
-      if (m < M) {
-        if (has0) {
-          const __nv_bfloat16 b0 = __float2bfloat16(acc[m]);
-          out_bf16[(int64_t)m * N + row] = b0;
-          if (HAS_ROW_MAX) {
-            smem_ord[m][warp] = f32_to_ordered_i32(__bfloat162float(b0));
-          }
-        } else if (HAS_ROW_MAX) {
-          smem_ord[m][warp] = static_cast<int32_t>(0x807FFFFFu);
-        }
-      }
-    }
-  }
-
-  if (HAS_ROW_MAX) {
-    __syncthreads();
-    if (warp == 0 && lane < M) {
-      int32_t a = smem_ord[lane][0];
-      const int32_t b = smem_ord[lane][1];
-      const int32_t c = smem_ord[lane][2];
-      const int32_t d = smem_ord[lane][3];
-      if (b > a) a = b;
-      if (c > a) a = c;
-      if (d > a) a = d;
-      if (a > row_max_ord[lane]) {
-        atomicMax(row_max_ord + lane, a);
-      }
-    }
-  }
-}
-
 template <bool HAS_ROW_MAX>
 int launch_int4_g128_gemv(const __nv_bfloat16* x, const uint32_t* qw,
                           const __half* sc, __nv_bfloat16* out,
@@ -293,7 +245,7 @@ int launch_int4_g128_gemv(const __nv_bfloat16* x, const uint32_t* qw,
           xm, qw, sc, om, rm, rem, N, K);
     } else {
       step = rem < 8 ? rem : 8;
-      sm86_int4_g128_gemv_1r_cs<8, HAS_ROW_MAX><<<(N + 3) / 4, 128, 0, st>>>(
+      sm86_int4_g128_gemv_2r_cs<8, HAS_ROW_MAX><<<(N + 7) / 8, 128, 0, st>>>(
           xm, qw, sc, om, rm, step, N, K);
     }
     if (cudaGetLastError() != cudaSuccess) {
@@ -312,7 +264,9 @@ extern "C" int sm86_int4_g128_gemv(const void* x_bf16, const void* qweight,
                                    const void* scales, void* out_bf16, int M,
                                    int N, int K, void* stream) {
   if (!x_bf16 || !qweight || !scales || !out_bf16 || M <= 0 || N <= 0 ||
-      K <= 0 || (K & 127) != 0) {
+      K <= 0 || (K & 127) != 0 ||
+      ((reinterpret_cast<uintptr_t>(qweight) & 15u) != 0) ||
+      ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) != 0)) {
     return -1;
   }
   return launch_int4_g128_gemv<false>(
@@ -331,7 +285,9 @@ extern "C" int sm86_int4_g128_gemv_rowmax(const void* x_bf16,
                                           void* row_max_ord, int M, int N,
                                           int K, void* stream) {
   if (!x_bf16 || !qweight || !scales || !out_bf16 || !row_max_ord || M <= 0 ||
-      N <= 0 || K <= 0 || (K & 127) != 0) {
+      N <= 0 || K <= 0 || (K & 127) != 0 ||
+      ((reinterpret_cast<uintptr_t>(qweight) & 15u) != 0) ||
+      ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) != 0)) {
     return -1;
   }
   return launch_int4_g128_gemv<true>(
