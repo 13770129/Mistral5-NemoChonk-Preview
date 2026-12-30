@@ -488,6 +488,12 @@ class SplitDF12LMHead:
         self._off_pos = off
         off += self.max_rows * 4
         off = a16(off)
+        self._off_rm_init = off
+        off += self.max_rows * 4
+        off = a16(off)
+        self._off_key_init = off
+        off += self.max_rows * 8
+        off = a16(off)
         self._off_hidden = off
         off += self.max_rows * self.K * 2
         self._in_bytes = off
@@ -497,6 +503,27 @@ class SplitDF12LMHead:
             self._in_bytes, dtype=torch.uint8, device=self.dev1)
         self._in_host = torch.empty(
             self._in_bytes, dtype=torch.uint8, pin_memory=True)
+
+        # W10-17 V2 compact ordered-int32 row_max and uint64 argmax key staging.
+        self._row_max0_i32 = torch.empty(
+            (self.max_rows,), dtype=torch.int32, device=self.dev0)
+        self._row_max0_dev1_i32 = torch.empty(
+            (self.max_rows,), dtype=torch.int32, device=self.dev1)
+        self._row_max1_dev0_i32 = torch.empty(
+            (self.max_rows,), dtype=torch.int32, device=self.dev0)
+        self._rm0_host_i32 = torch.empty(
+            (self.max_rows,), dtype=torch.int32, pin_memory=True)
+        self._rm1_host_i32 = torch.empty(
+            (self.max_rows,), dtype=torch.int32, pin_memory=True)
+        self._best_key0_u64 = torch.empty(
+            (self.max_rows,), dtype=torch.int64, device=self.dev0)
+        self._best_key1_dev0_u64 = torch.empty(
+            (self.max_rows,), dtype=torch.int64, device=self.dev0)
+        self._out_key_host_u64 = torch.empty(
+            (self.max_rows,), dtype=torch.int64, pin_memory=True)
+        self._v2_enabled = os.environ.get(
+            "VLLM_SPLIT_LM_HEAD_V2", "1"
+        ).strip().lower() not in ("0", "false", "no")
 
         # Packed GPU1->GPU0 output staging layout.
         off = self.max_rows * self._val_bytes
@@ -645,6 +672,87 @@ class SplitDF12LMHead:
                 self._num_blocks,
                 PADDED_BLOCKS=self._padded_blocks,
             )
+            if self._can_use_v2(use_fp64):
+                lib = _load_or_build_lib()
+                st0 = cur0.cuda_stream
+                _, _, _, _, _, hidden0 = self._input_views(self._in_gpu0)
+                w_temp = torch.zeros((1,), dtype=torch.float32, device=self.dev0)
+                w_seeds = torch.zeros((1,), dtype=torch.int64, device=self.dev0)
+                w_minp = torch.zeros((1,), dtype=torch.float32, device=self.dev0)
+                w_exp = torch.zeros((1,), dtype=torch.int32, device=self.dev0)
+                w_pos = torch.zeros((1,), dtype=torch.int32, device=self.dev0)
+                w_hid = torch.zeros(
+                    (1, self.K), dtype=torch.bfloat16, device=self.dev0
+                )
+                lib.sm86_split_pack_inputs(
+                    ctypes.c_void_p(w_temp.data_ptr()), 1,
+                    ctypes.c_void_p(w_seeds.data_ptr()), 1,
+                    ctypes.c_void_p(w_minp.data_ptr()), 1,
+                    ctypes.c_void_p(w_exp.data_ptr()), 0,
+                    ctypes.c_void_p(w_pos.data_ptr()), 0,
+                    ctypes.c_void_p(w_hid.data_ptr()), 1, self.K,
+                    ctypes.c_void_p(self._in_gpu0.data_ptr()),
+                    self._off_temp, self._off_seeds, self._off_minp,
+                    self._off_exp, self._off_pos, self._off_rm_init,
+                    self._off_key_init, self._off_hidden,
+                    ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+                    ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                    ctypes.c_void_p(st0),
+                )
+                for wm in (1, 2, 3, 5):
+                    if wm > self.max_rows:
+                        continue
+                    self._row_max0_i32[:wm].fill_(-2139095041)
+                    self._best_key0_u64[:wm].zero_()
+                    self._gemv_out(hidden0[:wm], self.lo, self._logits0[:wm])
+                    self._gemv_rowmax_out(
+                        hidden0[:wm],
+                        self.lo,
+                        self._logits0[:wm],
+                        self._row_max0_i32,
+                    )
+                    self._gemv_ze_argmax_out(
+                        hidden0[:wm],
+                        self.lo,
+                        exp0,
+                        temp0,
+                        seeds0,
+                        pos0,
+                        self._best_key0_u64,
+                        0,
+                    )
+                if self._mask_ok:
+                    lib.sm86_apply_mask_rowmax_i32(
+                        ctypes.c_void_p(self._logits0[:1].data_ptr()),
+                        self._logits0.stride(0),
+                        ctypes.c_void_p(self._mask0[:1].data_ptr()),
+                        self._mask_words_lo,
+                        ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+                        1, self.half, ctypes.c_void_p(st0),
+                    )
+                self._row_max1_dev0_i32[:1].copy_(self._row_max0_i32[:1])
+                lib.sm86_ze_argmax_from_logits(
+                    ctypes.c_void_p(self._logits0[:1].data_ptr()),
+                    self._logits0.stride(0),
+                    ctypes.c_void_p(exp0.data_ptr()),
+                    ctypes.c_void_p(temp0.data_ptr()),
+                    ctypes.c_void_p(seeds0.data_ptr()),
+                    ctypes.c_void_p(pos0.data_ptr()),
+                    ctypes.c_void_p(minp0.data_ptr()),
+                    ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+                    ctypes.c_void_p(self._row_max1_dev0_i32.data_ptr()),
+                    ctypes.c_void_p(0), 0,
+                    ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                    1, self.half, 0, 1, ctypes.c_void_p(st0),
+                )
+                self._best_key1_dev0_u64[:1].zero_()
+                lib.sm86_combine_split_keys(
+                    ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                    ctypes.c_void_p(self._best_key1_dev0_u64.data_ptr()),
+                    ctypes.c_void_p(self._best_tok0.data_ptr()),
+                    ctypes.c_void_p(self._best_val0.data_ptr()),
+                    1, ctypes.c_void_p(st0),
+                )
 
         with torch.accelerator.device_index(self.dev1.index), torch.cuda.stream(
             self.stream1
@@ -710,6 +818,54 @@ class SplitDF12LMHead:
                 self._num_blocks,
                 PADDED_BLOCKS=self._padded_blocks,
             )
+            if self._can_use_v2(use_fp64):
+                lib = _load_or_build_lib()
+                st1 = self.stream1.cuda_stream
+                _, _, _, _, _, hidden1 = self._input_views(self._in_gpu1)
+                rm1_i32, key1_u64 = self._v2_dev1_views(self._in_gpu1)
+                self._row_max0_dev1_i32[:1].fill_(-2139095041)
+                for wm in (1, 2, 3, 5):
+                    if wm > self.max_rows:
+                        continue
+                    rm1_i32[:wm].fill_(-2139095041)
+                    key1_u64[:wm].zero_()
+                    self._gemv_out(hidden1[:wm], self.hi, self._logits1[:wm])
+                    self._gemv_rowmax_out(
+                        hidden1[:wm], self.hi, self._logits1[:wm], rm1_i32
+                    )
+                    self._gemv_ze_argmax_out(
+                        hidden1[:wm],
+                        self.hi,
+                        exp1,
+                        temp1,
+                        seeds1,
+                        pos1,
+                        key1_u64,
+                        self.half,
+                    )
+                if self._mask_ok:
+                    lib.sm86_apply_mask_rowmax_i32(
+                        ctypes.c_void_p(self._logits1[:1].data_ptr()),
+                        self._logits1.stride(0),
+                        ctypes.c_void_p(self._mask1[:1].data_ptr()),
+                        self._mask_words_hi,
+                        ctypes.c_void_p(rm1_i32.data_ptr()),
+                        1, self.half, ctypes.c_void_p(st1),
+                    )
+                lib.sm86_ze_argmax_from_logits(
+                    ctypes.c_void_p(self._logits1[:1].data_ptr()),
+                    self._logits1.stride(0),
+                    ctypes.c_void_p(exp1.data_ptr()),
+                    ctypes.c_void_p(temp1.data_ptr()),
+                    ctypes.c_void_p(seeds1.data_ptr()),
+                    ctypes.c_void_p(pos1.data_ptr()),
+                    ctypes.c_void_p(minp1.data_ptr()),
+                    ctypes.c_void_p(rm1_i32.data_ptr()),
+                    ctypes.c_void_p(self._row_max0_dev1_i32.data_ptr()),
+                    ctypes.c_void_p(0), 0,
+                    ctypes.c_void_p(key1_u64.data_ptr()),
+                    1, self.half, self.half, 1, ctypes.c_void_p(st1),
+                )
         torch.cuda.set_stream(cur0)
         cur0.synchronize()
         self.stream1.synchronize()
@@ -730,6 +886,15 @@ class SplitDF12LMHead:
             self._off_hidden:self._off_hidden + self.max_rows * self.K * 2
         ].view(torch.bfloat16).view(self.max_rows, self.K)
         return temp, seeds, minp, exp, pos, hidden
+
+    def _v2_dev1_views(self, buf: torch.Tensor):
+        rm = buf[
+            self._off_rm_init:self._off_rm_init + self.max_rows * 4
+        ].view(torch.int32)
+        key = buf[
+            self._off_key_init:self._off_key_init + self.max_rows * 8
+        ].view(torch.int64)
+        return rm, key
 
     def _output_views(self, buf: torch.Tensor):
         val = buf[:self.max_rows * self._val_bytes].view(self._val_dtype)
@@ -760,6 +925,72 @@ class SplitDF12LMHead:
             ctypes.c_int(df12.exp_base),
             ctypes.c_void_p(stream),
         )
+
+    def _gemv_rowmax_out(
+        self,
+        x2d: torch.Tensor,
+        df12: DF12Weight,
+        out: torch.Tensor,
+        row_max_i32: torch.Tensor,
+    ) -> None:
+        lib = _load_or_build_lib()
+        m, n = x2d.shape[0], out.shape[1]
+        assert df12.K % 16 == 0
+        stream = torch.cuda.current_stream(x2d.device).cuda_stream
+        rc = lib.sm86_df12_gemv_rowmax(
+            ctypes.c_void_p(x2d.data_ptr()),
+            ctypes.c_void_p(df12.sm_u8.data_ptr()),
+            ctypes.c_void_p(df12.exp_nib.data_ptr()),
+            ctypes.c_void_p(df12.esc_row_ptr.data_ptr()),
+            ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
+            ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_void_p(row_max_i32.data_ptr()),
+            ctypes.c_int(m),
+            ctypes.c_int(n),
+            ctypes.c_int(df12.K),
+            ctypes.c_int(df12.exp_base),
+            ctypes.c_void_p(stream),
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm86_df12_gemv_rowmax failed (rc={rc})")
+
+    def _gemv_ze_argmax_out(
+        self,
+        x2d: torch.Tensor,
+        df12: DF12Weight,
+        exp_idx: torch.Tensor,
+        temp: torch.Tensor,
+        seeds: torch.Tensor,
+        pos: torch.Tensor,
+        best_key_u64: torch.Tensor,
+        vocab_offset: int,
+    ) -> None:
+        lib = _load_or_build_lib()
+        m = x2d.shape[0]
+        assert df12.K % 16 == 0
+        stream = torch.cuda.current_stream(x2d.device).cuda_stream
+        rc = lib.sm86_df12_gemv_ze_argmax(
+            ctypes.c_void_p(x2d.data_ptr()),
+            ctypes.c_void_p(df12.sm_u8.data_ptr()),
+            ctypes.c_void_p(df12.exp_nib.data_ptr()),
+            ctypes.c_void_p(df12.esc_row_ptr.data_ptr()),
+            ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
+            ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
+            ctypes.c_void_p(exp_idx.data_ptr()),
+            ctypes.c_void_p(temp.data_ptr()),
+            ctypes.c_void_p(seeds.data_ptr()),
+            ctypes.c_void_p(pos.data_ptr()),
+            ctypes.c_void_p(best_key_u64.data_ptr()),
+            ctypes.c_int(m),
+            ctypes.c_int(df12.N),
+            ctypes.c_int(df12.K),
+            ctypes.c_int(df12.exp_base),
+            ctypes.c_uint32(vocab_offset),
+            ctypes.c_void_p(stream),
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm86_df12_gemv_ze_argmax failed (rc={rc})")
 
     def draft_linear(self, hidden_states: torch.Tensor,
                      n_rows: int | None = None) -> torch.Tensor:
@@ -1067,7 +1298,434 @@ class SplitDF12LMHead:
             grammar_mask=grammar_mask,
         )
 
+    def _can_use_v2(self, use_fp64: bool) -> bool:
+        """True iff V2 fused CUDA kernels are enabled and bit-exact for this head."""
+        if (
+            not self._v2_enabled
+            or use_fp64
+            or self._val_dtype != torch.float32
+            or self.lo.exp_base < 0
+            or self.hi.exp_base < 0
+            or self.K % 16 != 0
+        ):
+            return False
+        # v3_rowmax / v3_ze_argmax use 32-lane/row reduction, matching
+        # sm86_df12_gemv (v3_1r / 2r_cs) bit-for-bit on production shapes;
+        # avoid 16-lane v3_hw and 64-lane v3_2wpr small-shape regimes.
+        if self.half <= 1024 and self.K >= 2048:
+            return False
+        return not (self.K <= 1024 and (self.K & 255) == 0)
+
     def _exact_ze_argmax_core(
+        self,
+        hidden_states: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        pos: torch.Tensor,
+        min_p: torch.Tensor | None,
+        has_min_p: bool,
+        use_fp64: bool,
+        grammar_mask: np.ndarray | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._can_use_v2(use_fp64):
+            return self._exact_ze_argmax_core_v2(
+                hidden_states,
+                expanded_idx_mapping,
+                temperature,
+                seeds,
+                pos,
+                min_p,
+                has_min_p,
+                grammar_mask=grammar_mask,
+            )
+        return self._exact_ze_argmax_core_legacy(
+            hidden_states,
+            expanded_idx_mapping,
+            temperature,
+            seeds,
+            pos,
+            min_p,
+            has_min_p,
+            use_fp64,
+            grammar_mask=grammar_mask,
+        )
+
+    def _exact_ze_argmax_core_v2(
+        self,
+        hidden_states: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        pos: torch.Tensor,
+        min_p: torch.Tensor | None,
+        has_min_p: bool,
+        grammar_mask: np.ndarray | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """W10-17 zero-waste fused pipeline (bit-exact to legacy Triton path):
+        - 1-launch input packing + GPU0/GPU1 accumulator init
+        - Early GPU1 stream1 dispatch ahead of GPU0 GEMV
+        - Zero-logits-write fused DF12 GEMV + Murmur3 Gumbel argmax (non-min_p)
+        - Fused DF12 GEMV + ordered-int32 row_max & 1-pass min_p argmax
+        """
+        lib = _load_or_build_lib()
+        m = hidden_states.shape[0]
+        x2d = hidden_states.contiguous().view(m, self.K)
+        cur0 = torch.cuda.current_stream(self.dev0)
+        st0 = cur0.cuda_stream
+        st1 = self.stream1.cuda_stream
+
+        ev_input = torch.cuda.Event()
+        ev_output = torch.cuda.Event()
+
+        temp_c = (
+            temperature
+            if temperature.dtype == torch.float32
+            else temperature.to(torch.float32)
+        ).contiguous()
+        seeds_c = (
+            seeds if seeds.dtype == torch.int64 else seeds.to(torch.int64)
+        ).contiguous()
+        temp_len = temp_c.numel()
+        seeds_len = seeds_c.numel()
+        mreq = max(self.max_num_reqs, self.max_rows)
+        minp_ptr = 0
+        minp_len = 0
+        if has_min_p:
+            assert min_p is not None
+            minp_c = (
+                min_p if min_p.dtype == torch.float32 else min_p.to(torch.float32)
+            ).contiguous()
+            minp_ptr = minp_c.data_ptr()
+            minp_len = minp_c.numel()
+        if temp_len > mreq or seeds_len > mreq or minp_len > mreq:
+            raise ValueError(
+                f"sampling buffer length exceeds staging capacity {mreq}: "
+                f"temp={temp_len}, seeds={seeds_len}, min_p={minp_len}"
+            )
+        exp_c = expanded_idx_mapping[:m].contiguous()
+        pos_c = pos[:m].contiguous()
+        exp_is_i64 = 1 if exp_c.dtype == torch.int64 else 0
+        pos_is_i64 = 1 if pos_c.dtype == torch.int64 else 0
+        if exp_c.dtype not in (torch.int32, torch.int64):
+            exp_c = exp_c.to(torch.int32)
+            exp_is_i64 = 0
+        if pos_c.dtype not in (torch.int32, torch.int64):
+            pos_c = pos_c.to(torch.int32)
+            pos_is_i64 = 0
+
+        rc = lib.sm86_split_pack_inputs(
+            ctypes.c_void_p(temp_c.data_ptr()),
+            temp_len,
+            ctypes.c_void_p(seeds_c.data_ptr()),
+            seeds_len,
+            ctypes.c_void_p(minp_ptr),
+            minp_len,
+            ctypes.c_void_p(exp_c.data_ptr()),
+            exp_is_i64,
+            ctypes.c_void_p(pos_c.data_ptr()),
+            pos_is_i64,
+            ctypes.c_void_p(x2d.data_ptr()),
+            m,
+            self.K,
+            ctypes.c_void_p(self._in_gpu0.data_ptr()),
+            self._off_temp,
+            self._off_seeds,
+            self._off_minp,
+            self._off_exp,
+            self._off_pos,
+            self._off_rm_init,
+            self._off_key_init,
+            self._off_hidden,
+            ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+            ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+            ctypes.c_void_p(st0),
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm86_split_pack_inputs failed (rc={rc})")
+
+        tot_in = self._off_hidden + m * self.K * 2
+        self._in_host[:tot_in].copy_(
+            self._in_gpu0[:tot_in], non_blocking=True
+        )
+        ev_input.record(cur0)
+
+        need_lo_mask = False
+        need_hi_mask = False
+        mask_slot = -1
+        if grammar_mask is not None:
+            lo_mask = grammar_mask[:, : self._mask_words_lo]
+            hi_mask = grammar_mask[:, self._mask_words_lo :]
+            if self._forced_skip_enabled:
+                need_lo_mask = not _is_half_mask_unconstrained(lo_mask)
+                need_hi_mask = not _is_half_mask_unconstrained(hi_mask)
+            else:
+                need_lo_mask = True
+                need_hi_mask = True
+            if need_lo_mask or need_hi_mask:
+                mask_slot = self._mask_slot
+                self._mask_slot = (mask_slot + 1) % 4
+                if need_hi_mask:
+                    if self._mask_slot_used1[mask_slot]:
+                        self._mask_ev1[mask_slot].synchronize()
+                    self._mask_slot_used1[mask_slot] = True
+                    self._mask_host1[mask_slot][:m].numpy()[:] = hi_mask
+                if need_lo_mask:
+                    if self._mask_slot_used0[mask_slot]:
+                        self._mask_ev0[mask_slot].synchronize()
+                    self._mask_slot_used0[mask_slot] = True
+                    self._mask_host0[mask_slot][:m].numpy()[:] = lo_mask
+                    self._mask0[:m].copy_(
+                        self._mask_host0[mask_slot][:m], non_blocking=True
+                    )
+                    self._mask_ev0[mask_slot].record(cur0)
+
+        temp0, seeds0, minp0, exp0, pos0, _ = self._input_views(self._in_gpu0)
+        temp1, seeds1, minp1, exp1, pos1, hidden1 = self._input_views(
+            self._in_gpu1
+        )
+        rm1_i32, key1_u64 = self._v2_dev1_views(self._in_gpu1)
+
+        if not has_min_p:
+            # Dispatch GPU1 FIRST so PCIe x1 H2D + hi GEMV starts immediately.
+            with torch.accelerator.device_index(
+                self.dev1.index
+            ), torch.cuda.stream(self.stream1):
+                self.stream1.wait_event(ev_input)
+                self._in_gpu1[:tot_in].copy_(
+                    self._in_host[:tot_in], non_blocking=True
+                )
+                if not need_hi_mask:
+                    self._gemv_ze_argmax_out(
+                        hidden1[:m],
+                        self.hi,
+                        exp1,
+                        temp1,
+                        seeds1,
+                        pos1,
+                        key1_u64,
+                        self.half,
+                    )
+                else:
+                    self._mask1[:m].copy_(
+                        self._mask_host1[mask_slot][:m], non_blocking=True
+                    )
+                    self._mask_ev1[mask_slot].record(self.stream1)
+                    self._gemv_out(hidden1[:m], self.hi, self._logits1[:m])
+                    rc = lib.sm86_ze_argmax_from_logits(
+                        ctypes.c_void_p(self._logits1[:m].data_ptr()),
+                        self._logits1.stride(0),
+                        ctypes.c_void_p(exp1.data_ptr()),
+                        ctypes.c_void_p(temp1.data_ptr()),
+                        ctypes.c_void_p(seeds1.data_ptr()),
+                        ctypes.c_void_p(pos1.data_ptr()),
+                        ctypes.c_void_p(0),
+                        ctypes.c_void_p(0),
+                        ctypes.c_void_p(0),
+                        ctypes.c_void_p(self._mask1[:m].data_ptr()),
+                        self._mask_words_hi,
+                        ctypes.c_void_p(key1_u64.data_ptr()),
+                        m,
+                        self.half,
+                        self.half,
+                        0,
+                        ctypes.c_void_p(st1),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"sm86_ze_argmax_from_logits(hi) failed (rc={rc})"
+                        )
+                self._out_key_host_u64[:m].copy_(
+                    key1_u64[:m], non_blocking=True
+                )
+                ev_output.record(self.stream1)
+            torch.cuda.set_stream(cur0)
+
+            if not need_lo_mask:
+                self._gemv_ze_argmax_out(
+                    x2d,
+                    self.lo,
+                    exp0,
+                    temp0,
+                    seeds0,
+                    pos0,
+                    self._best_key0_u64,
+                    0,
+                )
+            else:
+                self._gemv_out(x2d, self.lo, self._logits0[:m])
+                rc = lib.sm86_ze_argmax_from_logits(
+                    ctypes.c_void_p(self._logits0[:m].data_ptr()),
+                    self._logits0.stride(0),
+                    ctypes.c_void_p(exp0.data_ptr()),
+                    ctypes.c_void_p(temp0.data_ptr()),
+                    ctypes.c_void_p(seeds0.data_ptr()),
+                    ctypes.c_void_p(pos0.data_ptr()),
+                    ctypes.c_void_p(0),
+                    ctypes.c_void_p(0),
+                    ctypes.c_void_p(0),
+                    ctypes.c_void_p(self._mask0[:m].data_ptr()),
+                    self._mask_words_lo,
+                    ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                    m,
+                    self.half,
+                    0,
+                    0,
+                    ctypes.c_void_p(st0),
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        f"sm86_ze_argmax_from_logits(lo) failed (rc={rc})"
+                    )
+        else:
+            ev_rowmax0 = torch.cuda.Event()
+            ev_rowmax1 = torch.cuda.Event()
+
+            # Phase 1 on GPU1 FIRST: H2D + hi GEMV (+ fused row_max) + D2H rm1.
+            with torch.accelerator.device_index(
+                self.dev1.index
+            ), torch.cuda.stream(self.stream1):
+                self.stream1.wait_event(ev_input)
+                self._in_gpu1[:tot_in].copy_(
+                    self._in_host[:tot_in], non_blocking=True
+                )
+                if not need_hi_mask:
+                    self._gemv_rowmax_out(
+                        hidden1[:m], self.hi, self._logits1[:m], rm1_i32
+                    )
+                else:
+                    self._mask1[:m].copy_(
+                        self._mask_host1[mask_slot][:m], non_blocking=True
+                    )
+                    self._mask_ev1[mask_slot].record(self.stream1)
+                    self._gemv_out(hidden1[:m], self.hi, self._logits1[:m])
+                    rc = lib.sm86_apply_mask_rowmax_i32(
+                        ctypes.c_void_p(self._logits1[:m].data_ptr()),
+                        self._logits1.stride(0),
+                        ctypes.c_void_p(self._mask1[:m].data_ptr()),
+                        self._mask_words_hi,
+                        ctypes.c_void_p(rm1_i32.data_ptr()),
+                        m,
+                        self.half,
+                        ctypes.c_void_p(st1),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"sm86_apply_mask_rowmax_i32(hi) failed (rc={rc})"
+                        )
+                self._rm1_host_i32[:m].copy_(rm1_i32[:m], non_blocking=True)
+                ev_rowmax1.record(self.stream1)
+            torch.cuda.set_stream(cur0)
+
+            # Phase 1 on GPU0: lo GEMV (+ fused row_max) + D2H rm0.
+            if not need_lo_mask:
+                self._gemv_rowmax_out(
+                    x2d, self.lo, self._logits0[:m], self._row_max0_i32
+                )
+            else:
+                self._gemv_out(x2d, self.lo, self._logits0[:m])
+                rc = lib.sm86_apply_mask_rowmax_i32(
+                    ctypes.c_void_p(self._logits0[:m].data_ptr()),
+                    self._logits0.stride(0),
+                    ctypes.c_void_p(self._mask0[:m].data_ptr()),
+                    self._mask_words_lo,
+                    ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+                    m,
+                    self.half,
+                    ctypes.c_void_p(st0),
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        f"sm86_apply_mask_rowmax_i32(lo) failed (rc={rc})"
+                    )
+            self._rm0_host_i32[:m].copy_(
+                self._row_max0_i32[:m], non_blocking=True
+            )
+            ev_rowmax0.record(cur0)
+
+            # Phase 2 on GPU1 FIRST: H2D rm0 + fused min_p argmax + D2H key1.
+            with torch.accelerator.device_index(
+                self.dev1.index
+            ), torch.cuda.stream(self.stream1):
+                self.stream1.wait_event(ev_rowmax0)
+                self._row_max0_dev1_i32[:m].copy_(
+                    self._rm0_host_i32[:m], non_blocking=True
+                )
+                rc = lib.sm86_ze_argmax_from_logits(
+                    ctypes.c_void_p(self._logits1[:m].data_ptr()),
+                    self._logits1.stride(0),
+                    ctypes.c_void_p(exp1.data_ptr()),
+                    ctypes.c_void_p(temp1.data_ptr()),
+                    ctypes.c_void_p(seeds1.data_ptr()),
+                    ctypes.c_void_p(pos1.data_ptr()),
+                    ctypes.c_void_p(minp1.data_ptr()),
+                    ctypes.c_void_p(rm1_i32.data_ptr()),
+                    ctypes.c_void_p(self._row_max0_dev1_i32.data_ptr()),
+                    ctypes.c_void_p(0),
+                    0,
+                    ctypes.c_void_p(key1_u64.data_ptr()),
+                    m,
+                    self.half,
+                    self.half,
+                    1,
+                    ctypes.c_void_p(st1),
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        f"sm86_ze_argmax_from_logits(hi,minp) failed (rc={rc})"
+                    )
+                self._out_key_host_u64[:m].copy_(
+                    key1_u64[:m], non_blocking=True
+                )
+                ev_output.record(self.stream1)
+            torch.cuda.set_stream(cur0)
+
+            # Phase 2 on GPU0: H2D rm1 + fused min_p argmax.
+            cur0.wait_event(ev_rowmax1)
+            self._row_max1_dev0_i32[:m].copy_(
+                self._rm1_host_i32[:m], non_blocking=True
+            )
+            rc = lib.sm86_ze_argmax_from_logits(
+                ctypes.c_void_p(self._logits0[:m].data_ptr()),
+                self._logits0.stride(0),
+                ctypes.c_void_p(exp0.data_ptr()),
+                ctypes.c_void_p(temp0.data_ptr()),
+                ctypes.c_void_p(seeds0.data_ptr()),
+                ctypes.c_void_p(pos0.data_ptr()),
+                ctypes.c_void_p(minp0.data_ptr()),
+                ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+                ctypes.c_void_p(self._row_max1_dev0_i32.data_ptr()),
+                ctypes.c_void_p(0),
+                0,
+                ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                m,
+                self.half,
+                0,
+                1,
+                ctypes.c_void_p(st0),
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"sm86_ze_argmax_from_logits(lo,minp) failed (rc={rc})"
+                )
+
+        cur0.wait_event(ev_output)
+        self._best_key1_dev0_u64[:m].copy_(
+            self._out_key_host_u64[:m], non_blocking=True
+        )
+        rc = lib.sm86_combine_split_keys(
+            ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+            ctypes.c_void_p(self._best_key1_dev0_u64.data_ptr()),
+            ctypes.c_void_p(self._best_tok0.data_ptr()),
+            ctypes.c_void_p(self._best_val0.data_ptr()),
+            m,
+            ctypes.c_void_p(st0),
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm86_combine_split_keys failed (rc={rc})")
+        return self._best_tok0[:m], self._best_val0[:m]
+
+    def _exact_ze_argmax_core_legacy(
         self,
         hidden_states: torch.Tensor,
         expanded_idx_mapping: torch.Tensor,
