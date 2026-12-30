@@ -336,6 +336,9 @@ class HummingExpertCache:
         self._prefill_prefetch_enabled = os.getenv(
             "VLLM_HUMMING_PREFILL_PREFETCH", "0"
         ).strip().lower() not in ("0", "false", "no")
+        self._prefill_prefetch_min_tokens = (
+            self._parse_prefill_prefetch_min_tokens()
+        )
         try:
             retain_min_tokens = int(
                 os.getenv("VLLM_HUMMING_PREFILL_RETAIN_MIN_TOKENS", "8")
@@ -480,12 +483,21 @@ class HummingExpertCache:
     ) -> None:
         self._remote_vault.finish_prefill_async(output, num_tokens)
 
+    @staticmethod
+    def _parse_prefill_prefetch_min_tokens() -> int:
+        raw = os.getenv("VLLM_HUMMING_PREFILL_PREFETCH_MIN_TOKENS", "10240")
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 10240
+        return max(1024, parsed)
+
     def maybe_prefetch_next_layer(
         self, layer_idx: int, num_tokens: int
     ) -> None:
         if (
             not self._prefill_prefetch_enabled
-            or num_tokens < 1024
+            or num_tokens < self._prefill_prefetch_min_tokens
             or layer_idx + 1 >= self.num_layers
             or self.active_slots < (768 if self._remote_vault is not None else 1152)
             or torch.cuda.is_current_stream_capturing()
