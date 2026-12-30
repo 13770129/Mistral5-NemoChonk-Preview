@@ -55,6 +55,28 @@ static inline int64_t monotonic_ns() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+static bool parse_bool_env_default_true(const char* name) {
+    const char* s = std::getenv(name);
+    if (s == nullptr) return true;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    size_t len = std::strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        --len;
+    }
+    if (len == 0) return true;
+    std::string low(len, '\0');
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        low[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                        : static_cast<char>(c);
+    }
+    if (low == "0" || low == "false" || low == "no" || low == "off") {
+        return false;
+    }
+    return true;
+}
+
 constexpr int MAX_CCX = 16;
 constexpr int MAX_TASKS = 128;
 
@@ -71,7 +93,7 @@ struct CpuMoeTask {
 // chunk's K-tiles [nt_beg*4, nt_end*4) reading activations straight from
 // h_blk, so there is zero barrier between w13 and w2. Summing partial_Y
 // over all chunks of an expert equals the exact full w2 output.
-template <int M>
+template <int M, bool USE_ADAPTIVE_SPARSE = true>
 static void humming_mxfp4_fused_chunk(
     const float* __restrict__ X,
     const int32_t* __restrict__ W13,
@@ -184,19 +206,159 @@ static void humming_mxfp4_fused_chunk(
         }
 
         // Phase B: w2 on K-tiles [(nt_beg+nl0)*4, (nt_beg+nl0+nb)*4)
-        // step 2 across all output tiles of K1. For M >= 2 a dense
-        // branchless pass is bit-exact (zero activation times finite weight
-        // adds signed zero and leaves the FP32 accumulator unchanged) and
-        // faster than the quad zero-skip. M == 1 keeps the zero-skip path.
-        if constexpr (M >= 2) {
-            const int kt0 = (nt_beg + nl0) * 4;
-            const int kt1 = (nt_beg + nl0 + nb) * 4;
+        // step 2 across all output tiles of K1. When USE_ADAPTIVE_SPARSE is
+        // enabled, scan the 32 activations per kt with 4 AVX2 comparisons into
+        // a 32-bit mask: skip all-zero kt completely, use sparse ActiveQuad
+        // when active lanes < 20 (or always for M == 1), and fall back to dense
+        // when heavily active (>= 20/32). Bit-for-bit identical to dense
+        // IEEE-754 accumulation for all valid finite E8M0 scales.
+        const int kt0 = (nt_beg + nl0) * 4;
+        const int kt1 = (nt_beg + nl0 + nb) * 4;
+        auto run_dense_w2_kt = [&](const uint8_t* sc_row,
+                                   const int32_t* w_row0,
+                                   const int32_t* w_row1,
+                                   int lk_base) {
+            for (int nt2 = 0; nt2 < out_tiles; ++nt2) {
+                const uint8_t* sc_tile = sc_row + nt2 * 64;
+                const int32_t* w0_tile = w_row0 + nt2 * 128;
+                const int32_t* w1_tile = w_row1 + nt2 * 128;
+
+                for (int r = 0; r < 8; ++r) {
+                    __m128i sb = _mm_loadl_epi64(
+                        (const __m128i*)(sc_tile + r * 8));
+                    __m256 vsc = _mm256_mul_ps(
+                        half,
+                        _mm256_castsi256_ps(_mm256_slli_epi32(
+                            _mm256_cvtepu8_epi32(sb), 23)));
+                    __m256 gacc[M];
+                    for (int m = 0; m < M; ++m) {
+                        gacc[m] = _mm256_setzero_ps();
+                    }
+                    const int32_t* wp[2] = {
+                        w0_tile + r * 16, w1_tile + r * 16};
+                    for (int sub = 0; sub < 2; ++sub) {
+                        for (int kp = 0; kp < 4; ++kp) {
+                            __m128i pk = _mm_loadu_si128(
+                                (const __m128i*)(wp[sub] + kp * 4));
+                            __m128i vl = _mm_shuffle_epi8(
+                                lut, _mm_and_si128(pk, mask));
+                            __m128i vh = _mm_shuffle_epi8(
+                                lut, _mm_and_si128(
+                                    _mm_srli_epi16(pk, 4), mask));
+                            __m256 w0 = _mm256_cvtepi32_ps(
+                                _mm256_cvtepi8_epi32(
+                                    _mm_shuffle_epi8(vl, shuf_k0)));
+                            __m256 w1 = _mm256_cvtepi32_ps(
+                                _mm256_cvtepi8_epi32(
+                                    _mm_shuffle_epi8(vl, shuf_k1)));
+                            __m256 w2 = _mm256_cvtepi32_ps(
+                                _mm256_cvtepi8_epi32(
+                                    _mm_shuffle_epi8(vh, shuf_k0)));
+                            __m256 w3 = _mm256_cvtepi32_ps(
+                                _mm256_cvtepi8_epi32(
+                                    _mm_shuffle_epi8(vh, shuf_k1)));
+                            const int lk = lk_base + sub * 16 + kp * 2;
+                            for (int m = 0; m < M; ++m) {
+                                const float* xm =
+                                    h_blk + m * (nb * 64) + lk;
+                                __m256 a = gacc[m];
+                                a = _mm256_fmadd_ps(
+                                    w0, _mm256_broadcast_ss(xm + 0), a);
+                                a = _mm256_fmadd_ps(
+                                    w1, _mm256_broadcast_ss(xm + 1), a);
+                                a = _mm256_fmadd_ps(
+                                    w2, _mm256_broadcast_ss(xm + 8), a);
+                                a = _mm256_fmadd_ps(
+                                    w3, _mm256_broadcast_ss(xm + 9), a);
+                                gacc[m] = a;
+                            }
+                        }
+                    }
+                    for (int m = 0; m < M; ++m) {
+                        float* ar = acc_w2 +
+                            (size_t(nt2) * 64 + r * 8) * M + m * 8;
+                        _mm256_store_ps(
+                            ar,
+                            _mm256_fmadd_ps(
+                                gacc[m], vsc, _mm256_load_ps(ar)));
+                    }
+                }
+            }
+        };
+
+        if constexpr (!USE_ADAPTIVE_SPARSE) {
+            for (int kt = kt0; kt < kt1; kt += 2) {
+                const int k_grp = kt >> 1;
+                run_dense_w2_kt(
+                    S2 + size_t(k_grp) * K1,
+                    W2 + size_t(kt) * (2 * K1),
+                    W2 + size_t(kt + 1) * (2 * K1),
+                    (kt - kt0) * 16);
+            }
+        } else {
+            struct ActiveQuad {
+                uint8_t sub, kp, nz4;
+                uint16_t lk;
+            };
+            const __m256 z = _mm256_setzero_ps();
             for (int kt = kt0; kt < kt1; kt += 2) {
                 const int k_grp = kt >> 1;
                 const uint8_t* sc_row = S2 + size_t(k_grp) * K1;
                 const int32_t* w_row0 = W2 + size_t(kt) * (2 * K1);
                 const int32_t* w_row1 = W2 + size_t(kt + 1) * (2 * K1);
                 const int lk_base = (kt - kt0) * 16;
+
+                // Vectorized AVX2 nonzero bitmask across all M rows (_CMP_NEQ_UQ
+                // matches IEEE-754 `x != 0.0f` even on NaN).
+                __m256 o0 = z, o1 = z, o2 = z, o3 = z;
+                for (int m = 0; m < M; ++m) {
+                    const float* base = h_blk + m * (nb * 64) + lk_base;
+                    o0 = _mm256_or_ps(
+                        o0, _mm256_cmp_ps(_mm256_loadu_ps(base + 0), z,
+                                          _CMP_NEQ_UQ));
+                    o1 = _mm256_or_ps(
+                        o1, _mm256_cmp_ps(_mm256_loadu_ps(base + 8), z,
+                                          _CMP_NEQ_UQ));
+                    o2 = _mm256_or_ps(
+                        o2, _mm256_cmp_ps(_mm256_loadu_ps(base + 16), z,
+                                          _CMP_NEQ_UQ));
+                    o3 = _mm256_or_ps(
+                        o3, _mm256_cmp_ps(_mm256_loadu_ps(base + 24), z,
+                                          _CMP_NEQ_UQ));
+                }
+                const uint32_t m32 =
+                    uint32_t(_mm256_movemask_ps(o0))
+                    | (uint32_t(_mm256_movemask_ps(o1)) << 8)
+                    | (uint32_t(_mm256_movemask_ps(o2)) << 16)
+                    | (uint32_t(_mm256_movemask_ps(o3)) << 24);
+                if (m32 == 0) continue;
+
+                if constexpr (M >= 2) {
+                    if (__builtin_popcount(m32) >= 20) {
+                        run_dense_w2_kt(sc_row, w_row0, w_row1, lk_base);
+                        continue;
+                    }
+                }
+
+                ActiveQuad act[8];
+                int n_act = 0;
+                for (int sub = 0; sub < 2; ++sub) {
+                    const uint32_t s16 = m32 >> (sub * 16);
+                    if ((s16 & 0xFFFFu) == 0) continue;
+                    for (int kp = 0; kp < 4; ++kp) {
+                        const uint8_t nz4 = uint8_t(
+                            ((s16 >> (kp * 2)) & 3u)
+                            | (((s16 >> (8 + kp * 2)) & 3u) << 2));
+                        if (nz4) {
+                            act[n_act].sub = uint8_t(sub);
+                            act[n_act].kp = uint8_t(kp);
+                            act[n_act].nz4 = nz4;
+                            act[n_act].lk =
+                                uint16_t(lk_base + sub * 16 + kp * 2);
+                            ++n_act;
+                        }
+                    }
+                }
 
                 for (int nt2 = 0; nt2 < out_tiles; ++nt2) {
                     const uint8_t* sc_tile = sc_row + nt2 * 64;
@@ -210,47 +372,73 @@ static void humming_mxfp4_fused_chunk(
                             half,
                             _mm256_castsi256_ps(_mm256_slli_epi32(
                                 _mm256_cvtepu8_epi32(sb), 23)));
+
                         __m256 gacc[M];
                         for (int m = 0; m < M; ++m) {
                             gacc[m] = _mm256_setzero_ps();
                         }
+
                         const int32_t* wp[2] = {
                             w0_tile + r * 16, w1_tile + r * 16};
-                        for (int sub = 0; sub < 2; ++sub) {
-                            for (int kp = 0; kp < 4; ++kp) {
-                                __m128i pk = _mm_loadu_si128(
-                                    (const __m128i*)(wp[sub] + kp * 4));
+                        for (int a = 0; a < n_act; ++a) {
+                            const ActiveQuad& q = act[a];
+                            __m128i pk = _mm_loadu_si128(
+                                (const __m128i*)(wp[q.sub] + q.kp * 4));
+                            if (q.nz4 & 3) {
                                 __m128i vl = _mm_shuffle_epi8(
                                     lut, _mm_and_si128(pk, mask));
+                                if (q.nz4 & 1) {
+                                    __m256 w0 = _mm256_cvtepi32_ps(
+                                        _mm256_cvtepi8_epi32(
+                                            _mm_shuffle_epi8(vl, shuf_k0)));
+                                    for (int m = 0; m < M; ++m) {
+                                        const float* xm =
+                                            h_blk + m * (nb * 64) + q.lk;
+                                        gacc[m] = _mm256_fmadd_ps(
+                                            w0, _mm256_broadcast_ss(xm + 0),
+                                            gacc[m]);
+                                    }
+                                }
+                                if (q.nz4 & 2) {
+                                    __m256 w1 = _mm256_cvtepi32_ps(
+                                        _mm256_cvtepi8_epi32(
+                                            _mm_shuffle_epi8(vl, shuf_k1)));
+                                    for (int m = 0; m < M; ++m) {
+                                        const float* xm =
+                                            h_blk + m * (nb * 64) + q.lk;
+                                        gacc[m] = _mm256_fmadd_ps(
+                                            w1, _mm256_broadcast_ss(xm + 1),
+                                            gacc[m]);
+                                    }
+                                }
+                            }
+                            if (q.nz4 & 12) {
                                 __m128i vh = _mm_shuffle_epi8(
                                     lut, _mm_and_si128(
                                         _mm_srli_epi16(pk, 4), mask));
-                                __m256 w0 = _mm256_cvtepi32_ps(
-                                    _mm256_cvtepi8_epi32(
-                                        _mm_shuffle_epi8(vl, shuf_k0)));
-                                __m256 w1 = _mm256_cvtepi32_ps(
-                                    _mm256_cvtepi8_epi32(
-                                        _mm_shuffle_epi8(vl, shuf_k1)));
-                                __m256 w2 = _mm256_cvtepi32_ps(
-                                    _mm256_cvtepi8_epi32(
-                                        _mm_shuffle_epi8(vh, shuf_k0)));
-                                __m256 w3 = _mm256_cvtepi32_ps(
-                                    _mm256_cvtepi8_epi32(
-                                        _mm_shuffle_epi8(vh, shuf_k1)));
-                                const int lk = lk_base + sub * 16 + kp * 2;
-                                for (int m = 0; m < M; ++m) {
-                                    const float* xm =
-                                        h_blk + m * (nb * 64) + lk;
-                                    __m256 a = gacc[m];
-                                    a = _mm256_fmadd_ps(
-                                        w0, _mm256_broadcast_ss(xm + 0), a);
-                                    a = _mm256_fmadd_ps(
-                                        w1, _mm256_broadcast_ss(xm + 1), a);
-                                    a = _mm256_fmadd_ps(
-                                        w2, _mm256_broadcast_ss(xm + 8), a);
-                                    a = _mm256_fmadd_ps(
-                                        w3, _mm256_broadcast_ss(xm + 9), a);
-                                    gacc[m] = a;
+                                if (q.nz4 & 4) {
+                                    __m256 w2 = _mm256_cvtepi32_ps(
+                                        _mm256_cvtepi8_epi32(
+                                            _mm_shuffle_epi8(vh, shuf_k0)));
+                                    for (int m = 0; m < M; ++m) {
+                                        const float* xm =
+                                            h_blk + m * (nb * 64) + q.lk;
+                                        gacc[m] = _mm256_fmadd_ps(
+                                            w2, _mm256_broadcast_ss(xm + 8),
+                                            gacc[m]);
+                                    }
+                                }
+                                if (q.nz4 & 8) {
+                                    __m256 w3 = _mm256_cvtepi32_ps(
+                                        _mm256_cvtepi8_epi32(
+                                            _mm_shuffle_epi8(vh, shuf_k1)));
+                                    for (int m = 0; m < M; ++m) {
+                                        const float* xm =
+                                            h_blk + m * (nb * 64) + q.lk;
+                                        gacc[m] = _mm256_fmadd_ps(
+                                            w3, _mm256_broadcast_ss(xm + 9),
+                                            gacc[m]);
+                                    }
                                 }
                             }
                         }
@@ -265,111 +453,6 @@ static void humming_mxfp4_fused_chunk(
                     }
                 }
             }
-        } else {
-        // Phase B: w2 on K-tiles [(nt_beg+nl0)*4, (nt_beg+nl0+nb)*4)
-        // step 2 across all output tiles of K1. k_grp = kt >> 1 indexes
-        // S2 + k_grp * K1. Activations are read from h_blk at local offset
-        // (kt - (nt_beg+nl0)*4)*16 + kp*2 (+8 vh) and are identical for every
-        // output tile.
-        for (int kt = (nt_beg + nl0) * 4; kt < (nt_beg + nl0 + nb) * 4; kt += 2) {
-            const int k_grp = kt >> 1;
-            const uint8_t* sc_row = S2 + size_t(k_grp) * K1;
-            const int32_t* w_row0 = W2 + size_t(kt) * (2 * K1);
-            const int32_t* w_row1 = W2 + size_t(kt + 1) * (2 * K1);
-
-            // Bit-exact clamped_relu2 zero-skipping: scan the 8 (sub, kp)
-            // quads for nonzero activations in h_blk; skip the whole kt if
-            // all quads are zero.
-            struct ActiveQuad {
-                uint8_t sub, kp, nz4;
-                uint16_t lk;
-            };
-            ActiveQuad act[8];
-            int n_act = 0;
-            const int lk_base = (kt - (nt_beg + nl0) * 4) * 16;
-            for (int sub = 0; sub < 2; ++sub) {
-                for (int kp = 0; kp < 4; ++kp) {
-                    const int lk = lk_base + sub * 16 + kp * 2;
-                    uint8_t nz4 = 0;
-                    for (int m = 0; m < M; ++m) {
-                        const float* xm = h_blk + m * (nb * 64) + lk;
-                        if (xm[0] != 0.0f) nz4 |= 1;
-                        if (xm[1] != 0.0f) nz4 |= 2;
-                        if (xm[8] != 0.0f) nz4 |= 4;
-                        if (xm[9] != 0.0f) nz4 |= 8;
-                    }
-                    if (nz4) {
-                        act[n_act].sub = uint8_t(sub);
-                        act[n_act].kp = uint8_t(kp);
-                        act[n_act].nz4 = nz4;
-                        act[n_act].lk = uint16_t(lk);
-                        ++n_act;
-                    }
-                }
-            }
-            if (n_act == 0) continue;
-
-            for (int nt2 = 0; nt2 < out_tiles; ++nt2) {
-                const uint8_t* sc_tile = sc_row + nt2 * 64;
-                const int32_t* w0_tile = w_row0 + nt2 * 128;
-                const int32_t* w1_tile = w_row1 + nt2 * 128;
-
-                for (int r = 0; r < 8; ++r) {
-                    __m128i sb = _mm_loadl_epi64((const __m128i*)(sc_tile + r * 8));
-                    __m256 vsc = _mm256_mul_ps(
-                        half,
-                        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu8_epi32(sb), 23))
-                    );
-
-                    __m256 gacc[M];
-                    for (int m = 0; m < M; ++m) gacc[m] = _mm256_setzero_ps();
-
-                    const int32_t* wp[2] = {w0_tile + r * 16, w1_tile + r * 16};
-                    for (int a = 0; a < n_act; ++a) {
-                        const ActiveQuad& q = act[a];
-                        __m128i pk = _mm_loadu_si128((const __m128i*)(wp[q.sub] + q.kp * 4));
-                        if (q.nz4 & 3) {
-                            __m128i vl = _mm_shuffle_epi8(lut, _mm_and_si128(pk, mask));
-                            if (q.nz4 & 1) {
-                                __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vl, shuf_k0)));
-                                for (int m = 0; m < M; ++m) {
-                                    const float* xm = h_blk + m * (nb * 64) + q.lk;
-                                    gacc[m] = _mm256_fmadd_ps(w0, _mm256_broadcast_ss(xm + 0), gacc[m]);
-                                }
-                            }
-                            if (q.nz4 & 2) {
-                                __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vl, shuf_k1)));
-                                for (int m = 0; m < M; ++m) {
-                                    const float* xm = h_blk + m * (nb * 64) + q.lk;
-                                    gacc[m] = _mm256_fmadd_ps(w1, _mm256_broadcast_ss(xm + 1), gacc[m]);
-                                }
-                            }
-                        }
-                        if (q.nz4 & 12) {
-                            __m128i vh = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(pk, 4), mask));
-                            if (q.nz4 & 4) {
-                                __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vh, shuf_k0)));
-                                for (int m = 0; m < M; ++m) {
-                                    const float* xm = h_blk + m * (nb * 64) + q.lk;
-                                    gacc[m] = _mm256_fmadd_ps(w2, _mm256_broadcast_ss(xm + 8), gacc[m]);
-                                }
-                            }
-                            if (q.nz4 & 8) {
-                                __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(vh, shuf_k1)));
-                                for (int m = 0; m < M; ++m) {
-                                    const float* xm = h_blk + m * (nb * 64) + q.lk;
-                                    gacc[m] = _mm256_fmadd_ps(w3, _mm256_broadcast_ss(xm + 9), gacc[m]);
-                                }
-                            }
-                        }
-                    }
-                    for (int m = 0; m < M; ++m) {
-                        float* ar = acc_w2 + (size_t(nt2) * 64 + r * 8) * M + m * 8;
-                        _mm256_store_ps(ar, _mm256_fmadd_ps(gacc[m], vsc, _mm256_load_ps(ar)));
-                    }
-                }
-            }
-        }
         }
     }
 
@@ -390,24 +473,60 @@ static void humming_mxfp4_fused_chunk(
 static void dispatch_fused_chunk(
     int m_pad, const float* X, const int32_t* W13, const uint8_t* S13,
     const int32_t* W2, const uint8_t* S2, float* partial_Y,
-    int N1, int K1, int nt_beg, int nt_end
+    int N1, int K1, int nt_beg, int nt_end, bool sparse_m2,
+    bool allow_m1_dense = false
 ) {
-    switch (m_pad) {
-        case 1:
-            humming_mxfp4_fused_chunk<1>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
-            break;
-        case 2:
-            humming_mxfp4_fused_chunk<2>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
-            break;
-        case 3:
-            humming_mxfp4_fused_chunk<3>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
-            break;
-        case 4:
-            humming_mxfp4_fused_chunk<4>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
-            break;
-        default:
-            humming_mxfp4_fused_chunk<8>(X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
-            break;
+    if (sparse_m2) {
+        switch (m_pad) {
+            case 1:
+                humming_mxfp4_fused_chunk<1, true>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 2:
+                humming_mxfp4_fused_chunk<2, true>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 3:
+                humming_mxfp4_fused_chunk<3, true>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 4:
+                humming_mxfp4_fused_chunk<4, true>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            default:
+                humming_mxfp4_fused_chunk<8, false>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+        }
+    } else {
+        switch (m_pad) {
+            case 1:
+                if (allow_m1_dense) {
+                    humming_mxfp4_fused_chunk<1, false>(
+                        X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                } else {
+                    humming_mxfp4_fused_chunk<1, true>(
+                        X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                }
+                break;
+            case 2:
+                humming_mxfp4_fused_chunk<2, false>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 3:
+                humming_mxfp4_fused_chunk<3, false>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            case 4:
+                humming_mxfp4_fused_chunk<4, false>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+            default:
+                humming_mxfp4_fused_chunk<8, false>(
+                    X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end);
+                break;
+        }
     }
 }
 
@@ -518,6 +637,7 @@ struct CpuMoePoolState {
     std::vector<CpuMoeLayerDesc> layers;
     int num_threads = 12;
     int spin_ms = 0;
+    bool sparse_w2_m2 = true;
     std::atomic<int64_t> last_doorbell_ns{0};
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> cur_epoch{0};
@@ -580,7 +700,7 @@ struct CpuMoePoolState {
                              L.w2 + size_t(e) * w2_stride,
                              L.s2 + size_t(e) * s2_stride,
                              partial_y[task.task_id], N1, K1,
-                             task.nt_beg, task.nt_end);
+                             task.nt_beg, task.nt_end, sparse_w2_m2);
         completed_tasks.fetch_add(1, std::memory_order_release);
     }
 
@@ -930,6 +1050,8 @@ void cpu_moe_pool_start(CpuMoeMailbox* mb, const CpuMoeLayerDesc* layers, int nu
     // Optional post-work holdout (ms) for the CPU MoE threads;
     // 0/unset keeps the exact legacy idle behavior.
     g_pool->spin_ms = parse_spin_ms_env("VLLM_HUMMING_CPU_SPIN_MS");
+    g_pool->sparse_w2_m2 =
+        parse_bool_env_default_true("VLLM_HUMMING_CPU_SPARSE_W2");
 
     // Physical-core / L3-CCX discovery via sysfs; fall back to linear
     // 0..num_threads-1 with a single CCX when sysfs is unavailable.
@@ -977,6 +1099,17 @@ void cpu_moe_pool_start(CpuMoeMailbox* mb, const CpuMoeLayerDesc* layers, int nu
     for (int t = 1; t < g_pool->num_threads; ++t) {
         g_pool->threads.emplace_back(&CpuMoePoolState::worker_loop, g_pool, t);
     }
+}
+
+void cpu_moe_test_fused_chunk(
+    int m_pad, int sparse_m2,
+    const float* X, const int32_t* W13, const uint8_t* S13,
+    const int32_t* W2, const uint8_t* S2, float* partial_Y,
+    int N1, int K1, int nt_beg, int nt_end
+) {
+    dispatch_fused_chunk(
+        m_pad, X, W13, S13, W2, S2, partial_Y, N1, K1, nt_beg, nt_end,
+        sparse_m2 != 0, /*allow_m1_dense=*/true);
 }
 
 void cpu_moe_pool_stop() {
