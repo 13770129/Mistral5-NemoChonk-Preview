@@ -241,6 +241,7 @@ def gumbel_block_argmax(
     ROW_MAX_ORDERED: tl.constexpr = False,
     TEMP_SCALE: tl.constexpr = 1.0,
     HAS_TEMP_SCALE: tl.constexpr = False,
+    keys=None,
 ):
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
     is_valid_req = req_state_idx >= 0
@@ -296,9 +297,10 @@ def gumbel_block_argmax(
                 r_max = tl.load(row_max_ptr + token_idx).to(tl.float32)
             thresh = r_max + temp * tl.log(tl.minimum(mp, 1.0))
             logits = tl.where(logits < thresh, float("-inf"), logits)
+    noise_keys = block if keys is None else keys
     return gumbel_noised_argmax(
         logits,
-        block,
+        noise_keys,
         mask,
         seed,
         pos,
@@ -334,6 +336,7 @@ def _gumbel_sample_kernel(
     temp_ptr,
     min_p_ptr,
     row_max_ptr,
+    vocab_id_map_ptr,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
@@ -345,6 +348,7 @@ def _gumbel_sample_kernel(
     ROW_MAX_ORDERED: tl.constexpr,
     TEMP_SCALE: tl.constexpr,
     HAS_TEMP_SCALE: tl.constexpr,
+    HAS_VOCAB_ID_MAP: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -360,6 +364,10 @@ def _gumbel_sample_kernel(
         bias = tl.load(bias_ptr + token_idx * bias_stride + block, mask=mask, other=0.0)
         logits = (logits.to(tl.float32) + bias.to(tl.float32)).to(logits.dtype)
     logits = logits.to(tl.float32)
+    if HAS_VOCAB_ID_MAP:
+        keys = tl.load(vocab_id_map_ptr + block, mask=mask, other=0)
+    else:
+        keys = block
 
     value, idx = gumbel_block_argmax(
         logits,
@@ -388,8 +396,17 @@ def _gumbel_sample_kernel(
         ROW_MAX_ORDERED=ROW_MAX_ORDERED,
         TEMP_SCALE=TEMP_SCALE,
         HAS_TEMP_SCALE=HAS_TEMP_SCALE,
+        keys=keys,
     )
-    token_id = block_idx * BLOCK_SIZE + idx
+    local_pos = block_idx * BLOCK_SIZE + idx
+    if HAS_VOCAB_ID_MAP:
+        token_id = tl.load(
+            vocab_id_map_ptr + local_pos,
+            mask=local_pos < vocab_size,
+            other=0,
+        ).to(tl.int64)
+    else:
+        token_id = local_pos
     tl.store(local_argmax_ptr + token_idx * local_argmax_stride + block_idx, token_id)
     tl.store(local_max_ptr + token_idx * local_max_stride + block_idx, value)
 
@@ -443,6 +460,7 @@ def gumbel_sample(
     temp_scale: float = 1.0,
     row_max: torch.Tensor | None = None,  # [num_tokens] float32 or ordered int32
     row_max_is_ordered: bool = False,
+    vocab_id_map: torch.Tensor | None = None,  # [vocab_size] int32
 ) -> torch.Tensor:
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
@@ -462,6 +480,21 @@ def gumbel_sample(
         row_max = None
     # With a bias, the kernel caches the biased logits it samples from.
     assert bias is None or logits_cache_source is None
+    if vocab_id_map is not None:
+        assert logits_cache is None, (
+            "vocab_id_map cannot be combined with DraftLogitsCache"
+        )
+        assert vocab_id_map.ndim == 1 and vocab_id_map.shape[0] == vocab_size, (
+            f"vocab_id_map shape {tuple(vocab_id_map.shape)} != ({vocab_size},)"
+        )
+        assert vocab_id_map.device == logits.device, (
+            f"vocab_id_map device {vocab_id_map.device} != logits device "
+            f"{logits.device}"
+        )
+        assert vocab_id_map.dtype in (torch.int32, torch.int64), (
+            f"vocab_id_map dtype must be int32/int64, got {vocab_id_map.dtype}"
+        )
+        vocab_id_map = vocab_id_map.contiguous()
     if logits_cache is not None:
         # Without a separate source, the kernel caches the logits it samples.
         if logits_cache_source is None:
@@ -530,6 +563,7 @@ def gumbel_sample(
         temperature,
         min_p,
         row_max,
+        vocab_id_map,
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
         IS_DRAFTING=is_drafting,
@@ -541,6 +575,7 @@ def gumbel_sample(
         ROW_MAX_ORDERED=use_ordered_rm,
         TEMP_SCALE=float(temp_scale),
         HAS_TEMP_SCALE=float(temp_scale) != 1.0,
+        HAS_VOCAB_ID_MAP=vocab_id_map is not None,
     )
     sampled = logits.new_empty(num_tokens, dtype=torch.int64)
     _gumbel_combine_kernel[(num_tokens,)](

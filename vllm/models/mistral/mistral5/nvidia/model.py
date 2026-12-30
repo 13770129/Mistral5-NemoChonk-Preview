@@ -1148,6 +1148,10 @@ class Mistral5ForCausalLM(
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.quant_config = vllm_config.quant_config
+        self._model_dir = vllm_config.model_config.model
+        self._tokenizer_dir = vllm_config.model_config.tokenizer
+        self._spec_config = vllm_config.speculative_config
+        self._watermark_config = getattr(vllm_config, "watermark_config", None)
         self._split_lm_head = None
         self._use_fp64_gumbel = bool(
             getattr(vllm_config.model_config, "use_fp64_gumbel", False)
@@ -1503,6 +1507,7 @@ class Mistral5ForCausalLM(
             and self.lm_head.weight.shape[1] % 128 == 0
         ):
             from vllm.models.mistral.mistral5.nvidia.sm86_int4_lm_head import (
+                build_tekken_ranked_vocab_ids,
                 quantize_bf16_to_int4_g128,
             )
 
@@ -1520,20 +1525,85 @@ class Mistral5ForCausalLM(
             max_int4 = w_head.shape[0] // 2 if is_split_i4 else w_head.shape[0]
             raw_cap = os.environ.get("VLLM_MTP_DRAFT_VOCAB_CAP", "").strip()
             cap_val = int(raw_cap) if raw_cap.isdigit() else 0
+            default_cap = min(131072, w_head.shape[0] // 2)
             n_int4 = (
                 min(cap_val, max_int4)
                 if cap_val > 0
-                else min(131072, max_int4)
+                else min(default_cap, max_int4)
             )
             if n_int4 >= 1256:
-                int4_w = quantize_bf16_to_int4_g128(w_head[:n_int4])
-                self.lm_head._draft_int4_weight = int4_w
-                logger.info(
-                    "VLLM_MTP_DRAFT_INT4_LM_HEAD=1: draft-only INT4-g128 "
-                    "lm_head [0..%d) %.1f MiB GPU0 (target stays bit-exact)",
-                    n_int4,
-                    int4_w.nbytes / (1024 * 1024),
+                use_ranked = (
+                    os.environ.get("VLLM_MTP_DRAFT_RANKED_VOCAB", "0")
+                    .strip()
+                    .lower()
+                    in ("1", "true", "yes")
                 )
+                rej_method = (
+                    getattr(self._spec_config, "rejection_sample_method", None)
+                    if self._spec_config is not None
+                    else None
+                )
+                exact_ze_on = (
+                    os.environ.get("VLLM_EXACT_ZE", "0").strip().lower()
+                    in ("1", "true", "yes")
+                    and self._watermark_config is None
+                    and rej_method not in ("block", "fly", "synthetic")
+                )
+                draft_prob = (
+                    self._spec_config is not None
+                    and getattr(self._spec_config, "draft_sample_method", None)
+                    == "probabilistic"
+                )
+                ranked_ids: torch.Tensor | None = None
+                if use_ranked and (exact_ze_on or not draft_prob):
+                    ranked_ids = build_tekken_ranked_vocab_ids(
+                        self._tokenizer_dir or self._model_dir,
+                        n_int4,
+                        w_head.shape[0],
+                    )
+                    if ranked_ids is None and self._model_dir != self._tokenizer_dir:
+                        ranked_ids = build_tekken_ranked_vocab_ids(
+                            self._model_dir, n_int4, w_head.shape[0]
+                        )
+                    if ranked_ids is None:
+                        logger.warning(
+                            "VLLM_MTP_DRAFT_RANKED_VOCAB=1 requested but "
+                            "tekken.json could not be loaded for %s; falling "
+                            "back to contiguous [0..%d).",
+                            self._tokenizer_dir or self._model_dir,
+                            n_int4,
+                        )
+                elif use_ranked:
+                    logger.warning(
+                        "VLLM_MTP_DRAFT_RANKED_VOCAB=1 skipped because "
+                        "probabilistic DraftLogitsCache is active without "
+                        "compatible VLLM_EXACT_ZE=1 (rej_method=%s, "
+                        "watermark=%s).",
+                        rej_method,
+                        self._watermark_config is not None,
+                    )
+                if ranked_ids is not None:
+                    int4_w = quantize_bf16_to_int4_g128(
+                        w_head, row_indices=ranked_ids
+                    )
+                    self.lm_head._draft_int4_weight = int4_w
+                    logger.info(
+                        "VLLM_MTP_DRAFT_INT4_LM_HEAD=1 + RANKED_VOCAB=1: "
+                        "draft-only INT4-g128 lm_head %d/%d ranked Tekken rows "
+                        "%.1f MiB GPU0 (target stays bit-exact)",
+                        n_int4,
+                        w_head.shape[0],
+                        int4_w.nbytes / (1024 * 1024),
+                    )
+                else:
+                    int4_w = quantize_bf16_to_int4_g128(w_head[:n_int4])
+                    self.lm_head._draft_int4_weight = int4_w
+                    logger.info(
+                        "VLLM_MTP_DRAFT_INT4_LM_HEAD=1: draft-only INT4-g128 "
+                        "lm_head [0..%d) %.1f MiB GPU0 (target stays bit-exact)",
+                        n_int4,
+                        int4_w.nbytes / (1024 * 1024),
+                    )
         if (
             os.environ.get("VLLM_DFLOAT11_LM_HEAD") == "1"
             and isinstance(self.lm_head, ParallelLMHead)

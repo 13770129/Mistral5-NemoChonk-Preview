@@ -574,20 +574,47 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
     ) -> None:
         self.model.set_kv_only_last_token_indices(indices)
 
+    def _int4_draft_expected_n(self, int4_w) -> int | None:
+        """Return `expected_n` iff `int4_w` can legally serve draft logits.
+
+        Ranked INT4 weights (`vocab_id_map is not None`) require exact
+        `expected_n == int4_w.N` so `compute_logits*` and `draft_vocab_id_map`
+        stay in strict lockstep without truncating upper-vocab ranked entries.
+        """
+        cap = self.draft_vocab_cap
+        expected_n = cap or getattr(
+            self.logits_processor, "vocab_size", int4_w.N
+        )
+        if int4_w.vocab_id_map is not None:
+            if (
+                expected_n == int4_w.N
+                and int4_w.vocab_id_map.shape[0] == expected_n
+            ):
+                return expected_n
+            return None
+        return expected_n if expected_n <= int4_w.N else None
+
+    @property
+    def draft_vocab_id_map(self) -> torch.Tensor | None:
+        """Optional int32[N] map from draft logit col -> full vocab token ID."""
+        int4_w = getattr(self.lm_head, "_draft_int4_weight", None)
+        if int4_w is None or int4_w.vocab_id_map is None:
+            return None
+        if self._int4_draft_expected_n(int4_w) is not None:
+            return int4_w.vocab_id_map
+        return None
+
     def compute_logits_with_row_max(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Compute draft logits and optional fused ordered-int32 per-row max."""
         int4_w = getattr(self.lm_head, "_draft_int4_weight", None)
         if int4_w is not None:
-            cap = self.draft_vocab_cap
-            expected_n = cap or getattr(
-                self.logits_processor, "vocab_size", int4_w.N
-            )
+            expected_n = self._int4_draft_expected_n(int4_w)
             sc = self.logits_processor.soft_cap
             head_dtype = self.logits_processor.head_dtype
             if (
-                expected_n <= int4_w.N
+                expected_n is not None
                 and sc is None
                 and (head_dtype is None or head_dtype == torch.bfloat16)
             ):
@@ -607,11 +634,8 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         int4_w = getattr(self.lm_head, "_draft_int4_weight", None)
         if int4_w is not None:
-            cap = self.draft_vocab_cap
-            expected_n = cap or getattr(
-                self.logits_processor, "vocab_size", int4_w.N
-            )
-            if expected_n <= int4_w.N:
+            expected_n = self._int4_draft_expected_n(int4_w)
+            if expected_n is not None:
                 from vllm.models.mistral.mistral5.nvidia.sm86_int4_lm_head import (
                     int4_g128_linear,
                 )

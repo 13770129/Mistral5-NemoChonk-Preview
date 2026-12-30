@@ -686,7 +686,16 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         else:
             logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+        vocab_id_map = (
+            None
+            if logits_as_input
+            else getattr(self.model, "draft_vocab_id_map", None)
+        )
         if draft_logits is not None and self.draft_watermarker is not None:
+            assert vocab_id_map is None, (
+                "Ranked draft_vocab_id_map cannot be used with DraftWatermarker "
+                "or DraftLogitsCache"
+            )
             sampled = self.draft_watermarker.sample(
                 logits,
                 idx_mapping,
@@ -701,6 +710,11 @@ class DraftModelSpeculator(BaseSpeculator):
                 num_steps=num_steps,
             )
         elif self.use_exact_ze and self.draft_watermarker is None:
+            if vocab_id_map is not None:
+                assert vocab_id_map.shape[0] == logits.shape[-1], (
+                    f"draft_vocab_id_map len {vocab_id_map.shape[0]} != "
+                    f"draft logits dim {logits.shape[-1]}"
+                )
             sampled = gumbel_sample(
                 logits,
                 idx_mapping,
@@ -714,8 +728,12 @@ class DraftModelSpeculator(BaseSpeculator):
                 temp_scale=self.draft_rheo_alpha,
                 row_max=row_max_ord,
                 row_max_is_ordered=(row_max_ord is not None),
+                vocab_id_map=vocab_id_map,
             )
         elif draft_logits is not None:
+            assert vocab_id_map is None, (
+                "Ranked draft_vocab_id_map cannot be used with DraftLogitsCache"
+            )
             sampled = gumbel_sample(
                 logits,
                 idx_mapping,
@@ -731,6 +749,12 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         else:
             sampled = greedy_argmax(logits)
+            if vocab_id_map is not None:
+                assert vocab_id_map.shape[0] == logits.shape[-1], (
+                    f"draft_vocab_id_map len {vocab_id_map.shape[0]} != "
+                    f"draft logits dim {logits.shape[-1]}"
+                )
+                sampled = vocab_id_map[sampled].to(torch.int64)
         if self.early_exit_tau > 0.0 and getattr(self, "_is_step0_prefill", False):
             lf = logits.float()
             mx = lf.max(dim=-1, keepdim=True).values
