@@ -161,6 +161,13 @@ class EngineCore:
             not in ("0", "false", "no")
         )
         self._elastic_reexpand_last = -float("inf")
+        self._elastic_regrow_last = -float("inf")
+        try:
+            self._elastic_regrow_cooldown_s = float(
+                os.getenv("VLLM_ELASTIC_REGROW_COOLDOWN_S", "2.0")
+            )
+        except ValueError:
+            self._elastic_regrow_cooldown_s = 2.0
 
         # plugins need to be loaded at the engine/scheduler level too
         from vllm.plugins import load_general_plugins
@@ -1116,15 +1123,19 @@ class EngineCore:
     def _maybe_reclaim_elastic_kv_cache(self) -> None:
         """Regrow the elastic expert cache after a burst shrunk it.
 
-        Fires on a drain edge, throttled by a cooldown, and only when a
-        worker reports the expert cache below its peak; the worker performs
-        the actual reclaim after the prefix cache is reset, so no block
-        table references an unmapped block.
+        First attempts a fast non-destructive regrow (freeing idle PyTorch
+        prefill workspace without unmapping KV or resetting the prefix cache)
+        on a short cooldown. Only falls back to the 300s full KV-unmap +
+        prefix-cache reset when mapped KV granules still hold VRAM below peak.
         """
         if not self._elastic_reexpand_enabled or self.is_sleeping():
             return
         now = time.monotonic()
-        if now - self._elastic_reexpand_last < 300:
+        regrow_cd = getattr(self, "_elastic_regrow_cooldown_s", 2.0)
+        regrow_last = getattr(self, "_elastic_regrow_last", -float("inf"))
+        can_fast = regrow_cd >= 0.0 and (now - regrow_last >= regrow_cd)
+        can_full = now - self._elastic_reexpand_last >= 300
+        if not can_fast and not can_full:
             return
         result = self.model_executor.collective_rpc(
             "should_reclaim_elastic_kv_cache"
@@ -1133,6 +1144,20 @@ class EngineCore:
             any(result) if isinstance(result, (list, tuple)) else bool(result)
         )
         if not shrunk:
+            return
+        if can_fast:
+            self._elastic_regrow_last = now
+            regrow_res = self.model_executor.collective_rpc(
+                "regrow_elastic_expert_cache"
+            )
+            at_peak = (
+                all(regrow_res)
+                if isinstance(regrow_res, (list, tuple))
+                else bool(regrow_res)
+            )
+            if at_peak:
+                return
+        if not can_full:
             return
         self._elastic_reexpand_last = now
         if not self.scheduler.reset_prefix_cache():

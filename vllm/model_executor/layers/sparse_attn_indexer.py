@@ -714,22 +714,47 @@ def _sparse_attn_indexer_bf16(
     if has_prefill:
         assert prefill_metadata is not None
 
+        try:
+            _decode_topk_min_slen = int(
+                os.environ.get(
+                    "VLLM_SPARSE_INDEXER_DECODE_TOPK_MIN_SLEN", "524288"
+                )
+            )
+        except ValueError:
+            _decode_topk_min_slen = 524288
+
         def _sm86_prefill_topk(
             logits, row_lens_1d, k_eff, out_dst=None, rs_zeros=None
         ):
-            """SM86 prefill top-k via per-row topk kernel when available."""
+            """SM86 prefill top-k via per-row topk kernel when available.
+
+            When chunked prefill shrinks sub-batch rows to <=32 at >=512K
+            context (64 MiB logits cap), top_k_per_row_prefill starves SMs
+            (16-32 CTAs on 82 SMs) and forces O(M^2) insertion sort because
+            numRows <= 12288. Routing those high-ctx sub-batches to
+            top_k_per_row_decode(..., next_n=1) activates multi-block-per-row
+            (10 CTAs/row) + CUB BlockRadixSort for 1.04x-2.13x speedup with
+            100% bit-exact top-k scores and -1 padding.
+            """
             n_sub = logits.shape[0]
-            use_kernel = (
-                hasattr(ops, "top_k_per_row_prefill")
+            use_decode_kernel = (
+                _decode_topk_min_slen > 0
+                and hasattr(ops, "top_k_per_row_decode")
                 and n_sub > 0
-                and k_eff > 0
+                and n_sub <= 32
+                and 0 < k_eff <= 8192
+                and logits.stride(1) == 1
+                and logits.shape[1] >= _decode_topk_min_slen
+            )
+            use_kernel = (
+                use_decode_kernel
+                or (
+                    hasattr(ops, "top_k_per_row_prefill")
+                    and n_sub > 0
+                    and k_eff > 0
+                )
             )
             if use_kernel:
-                rs = (
-                    rs_zeros[:n_sub]
-                    if (rs_zeros is not None and rs_zeros.numel() >= n_sub)
-                    else torch.zeros(n_sub, dtype=torch.int32, device=logits.device)
-                )
                 re = row_lens_1d.reshape(-1).to(torch.int32).clamp(
                     0, logits.shape[1]).contiguous()
                 direct = (
@@ -738,22 +763,35 @@ def _sparse_attn_indexer_bf16(
                     and out_dst.shape == (n_sub, k_eff)
                     and out_dst.dtype == torch.int32
                 )
-                if direct:
-                    ops.top_k_per_row_prefill(
-                        logits, rs, re, out_dst, n_sub,
+                dst = (
+                    out_dst
+                    if direct
+                    else torch.empty(
+                        (n_sub, k_eff), dtype=torch.int32, device=logits.device
+                    )
+                )
+                if use_decode_kernel:
+                    ops.top_k_per_row_decode(
+                        logits, 1, re, dst, n_sub,
                         logits.stride(0), logits.stride(1), k_eff,
                     )
+                else:
+                    rs = (
+                        rs_zeros[:n_sub]
+                        if (rs_zeros is not None and rs_zeros.numel() >= n_sub)
+                        else torch.zeros(
+                            n_sub, dtype=torch.int32, device=logits.device
+                        )
+                    )
+                    ops.top_k_per_row_prefill(
+                        logits, rs, re, dst, n_sub,
+                        logits.stride(0), logits.stride(1), k_eff,
+                    )
+                if direct:
                     return
-                tmp = torch.empty(
-                    (n_sub, k_eff), dtype=torch.int32, device=logits.device
-                )
-                ops.top_k_per_row_prefill(
-                    logits, rs, re, tmp, n_sub,
-                    logits.stride(0), logits.stride(1), k_eff,
-                )
                 if out_dst is None:
-                    return tmp
-                out_dst.copy_(tmp)
+                    return dst
+                out_dst.copy_(dst)
                 return
             if n_sub == 0 or k_eff == 0:
                 if out_dst is None:

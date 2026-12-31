@@ -248,6 +248,7 @@ class HummingExpertCache:
             atexit.register(self._dump_route_counts)
         else:
             self.route_counts = None
+        self._last_shrink_time = -float("inf")
 
         reserved_keys: set[int] | None = None
         after_gpu0 = os.getenv("VLLM_HUMMING_VAULT_AFTER_GPU0", "0").strip().lower()
@@ -1073,6 +1074,7 @@ class HummingExpertCache:
             * self._vmm_pool.bytes_per_slab
         )
         if freed > 0:
+            self._last_shrink_time = time.monotonic()
             logger.info(
                 "HummingExpertCache elastic VMM shrunk: %d -> %d slots"
                 " (freed %.2f GiB for KV)",

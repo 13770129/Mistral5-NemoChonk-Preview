@@ -832,6 +832,16 @@ class Worker(WorkerBase):
             return False
         return kv_cache.should_reclaim_elastic_kv_cache()
 
+    def regrow_elastic_expert_cache(self) -> bool:
+        """Regrow transiently lent prefill-workspace expert slots without
+        unmapping KV granules or resetting the prefix cache."""
+        kv_cache = getattr(
+            self.model_runner, "extensible_kv_cache", None
+        )
+        if kv_cache is None:
+            return True
+        return kv_cache.regrow_idle_without_reset()
+
     def reclaim_elastic_kv_cache(self) -> None:
         """Reclaim idle KV granules and regrow the elastic
         expert cache.

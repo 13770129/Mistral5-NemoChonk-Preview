@@ -6,6 +6,7 @@ import copy
 import gc
 import math
 import os
+import time
 from bisect import bisect_right
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -334,6 +335,44 @@ class ExtensibleKVCache:
         return expert is not None and getattr(
             expert, "active_slots", 0
         ) < getattr(expert, "_peak_active_slots", 0)
+
+    def regrow_idle_without_reset(self) -> bool:
+        """Regrow transiently lent prefill-workspace VMM expert slabs without
+        unmapping KV granules or resetting the prefix cache.
+
+        Waits until at least VLLM_ELASTIC_REGROW_SETTLE_S (default 5.0s) has
+        elapsed since the last VMM shrink so back-to-back prefills do not
+        thrash expand/shrink between requests.
+
+        Returns True when active_slots is back at (or above) _peak_active_slots
+        or still inside the burst settle window, False if mapped KV granules
+        hold VRAM below peak after settling."""
+        expert = self._elastic_expert_cache
+        if expert is None:
+            return True
+        peak = getattr(expert, "_peak_active_slots", 0)
+        if getattr(expert, "active_slots", 0) >= peak:
+            return True
+        try:
+            settle_s = float(os.getenv("VLLM_ELASTIC_REGROW_SETTLE_S", "5.0"))
+        except ValueError:
+            settle_s = 5.0
+        last_shrink = getattr(expert, "_last_shrink_time", -float("inf"))
+        if settle_s > 0.0 and (time.monotonic() - last_shrink) < settle_s:
+            # Still inside active burst settle window: defer both regrow and
+            # destructive full KV reclaim so back-to-back prefills do not thrash.
+            return True
+        if torch.accelerator.is_available():
+            torch.accelerator.synchronize()
+            torch.accelerator.empty_cache()
+        transient = max(
+            self.reserved_headroom_bytes, self.torch_reserve_growth_bytes
+        )
+        expert.elastic_grow_to_available(
+            reserve_bytes=transient + (512 << 20),
+            max_vram_target_bytes=getattr(expert, "_vram_target_b", 0),
+        )
+        return getattr(expert, "active_slots", 0) >= peak
 
     def reclaim_idle_and_expand(self) -> None:
         """Release KV granules above the committed minimum
