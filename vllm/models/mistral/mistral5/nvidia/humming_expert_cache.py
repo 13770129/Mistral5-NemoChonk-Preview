@@ -289,6 +289,8 @@ class HummingExpertCache:
                 hot_order=self._hot_order,
                 reserved_keys=reserved_keys,
             )
+            if self._remote_vault.vmb_host:
+                self._cpu_moe.set_vault_mailbox(self._remote_vault.vmb_host)
             vault_swap_env = os.getenv(
                 "VLLM_HUMMING_VAULT_SWAP", "1"
             ).strip().lower() not in ("0", "false", "no")

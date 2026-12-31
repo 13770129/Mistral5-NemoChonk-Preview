@@ -24,6 +24,12 @@ static_assert(offsetof(RemoteVaultMailbox, vault_topk_ids) % 16 == 0,
               "vault_topk_ids must be 16B aligned");
 static_assert(offsetof(RemoteVaultMailbox, vault_weights) % 16 == 0,
               "vault_weights must be 16B aligned");
+static_assert(CPU_MOE_MAX_M <= 8,
+              "row masks must fit in top 8 bits of dev_seq[1]");
+
+constexpr uint32_t SEQ24_MASK = 0x00FFFFFFu;
+
+extern "C" void cpu_moe_set_vault_x_ptr(const void* vmb_host_ptr);
 
 namespace {
 
@@ -239,10 +245,10 @@ __device__ __forceinline__ void dispatch_vault_stage(
             vmb->M = M;
             vmb->topk = topk;
             vmb->n_vault_routes = n_vault;
-            uint32_t vseq = vault_dev_seq[0] + 1;
-            if (vseq == 0) vseq = 1;
+            uint32_t vseq = (vault_dev_seq[0] + 1u) & SEQ24_MASK;
+            if (vseq == 0u) vseq = 1u;
             vault_dev_seq[0] = vseq;
-            vault_dev_seq[1] = vseq;
+            vault_dev_seq[1] = ((vault_row_mask & 0xFFu) << 24) | vseq;
             __threadfence_system();
             store_release_sys_u32(&vmb->doorbell, vseq);
         }
@@ -489,7 +495,8 @@ __global__ void hybrid_dispatch_kernel(
     int brake_pct = 92,
     int vault_promote_thresh = 0,
     int ghost_window = 1024,
-    int vault_swap_enabled = 0
+    int vault_swap_enabled = 0,
+    int dedup_x_bf16 = 0
 ) {
     __shared__ int s_n_miss;
     __shared__ int s_n_vault;
@@ -717,7 +724,14 @@ __global__ void hybrid_dispatch_kernel(
                 dstf4[i] = srcf4[i];
             }
         }
-        copy_bf16_masked_vec(mb->x_bf16, x_bf16, M, K, miss_row_mask);
+        const uint32_t overlap_mask =
+            (dedup_x_bf16 != 0 && vault_enabled && n_vault > 0)
+                ? (miss_row_mask & vault_row_mask)
+                : 0u;
+        const uint32_t mb_x_mask = miss_row_mask & ~overlap_mask;
+        if (mb_x_mask != 0u) {
+            copy_bf16_masked_vec(mb->x_bf16, x_bf16, M, K, mb_x_mask);
+        }
         if (vault_enabled && n_vault > 0) {
             stage_vault_payload(s_vault_topk_ids, s_vault_weights,
                                 vmb, x_bf16, M, topk, K, vault_row_mask);
@@ -728,10 +742,11 @@ __global__ void hybrid_dispatch_kernel(
             mb->M = M;
             mb->n_miss_experts = n_miss;
             mb->miss_row_mask = miss_row_mask;
-            uint32_t seq = dev_seq[0] + 1;
-            if (seq == 0) seq = 1;
+            mb->alt_x_row_mask = overlap_mask;
+            uint32_t seq = (dev_seq[0] + 1u) & SEQ24_MASK;
+            if (seq == 0u) seq = 1u;
             dev_seq[0] = seq;
-            dev_seq[1] = seq;
+            dev_seq[1] = ((miss_row_mask & 0xFFu) << 24) | seq;
             uint32_t vseq = 0;
             if (vault_enabled) {
                 if (n_vault > 0) {
@@ -739,10 +754,10 @@ __global__ void hybrid_dispatch_kernel(
                     vmb->M = M;
                     vmb->topk = topk;
                     vmb->n_vault_routes = n_vault;
-                    vseq = vault_dev_seq[0] + 1;
-                    if (vseq == 0) vseq = 1;
+                    vseq = (vault_dev_seq[0] + 1u) & SEQ24_MASK;
+                    if (vseq == 0u) vseq = 1u;
                     vault_dev_seq[0] = vseq;
-                    vault_dev_seq[1] = vseq;
+                    vault_dev_seq[1] = ((vault_row_mask & 0xFFu) << 24) | vseq;
                 } else {
                     vault_dev_seq[1] = 0;
                 }
@@ -1123,19 +1138,21 @@ __global__ void hybrid_join_kernel(
     __shared__ uint32_t s_vault_mask;
     const int tid = threadIdx.x;
     if (tid == 0) {
-        uint32_t expected = dev_seq[1];
-        uint32_t vault_expected =
-            (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0;
+        const uint32_t raw_seq = dev_seq[1];
+        const uint32_t expected = raw_seq & SEQ24_MASK;
+        const uint32_t raw_vseq =
+            (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0u;
+        const uint32_t vault_expected = raw_vseq & SEQ24_MASK;
         s_expected = expected;
         s_vault_expected = vault_expected;
-        if (expected != 0) {
+        if (expected != 0u) {
             while (load_acquire_sys_u32(&mb->done) != expected) {
                 #if __CUDA_ARCH__ >= 700
                 __nanosleep(200);
                 #endif
             }
         }
-        if (vault_expected != 0) {
+        if (vault_expected != 0u) {
             while (load_acquire_sys_u32(&vmb->done) != vault_expected) {
                 #if __CUDA_ARCH__ >= 700
                 __nanosleep(200);
@@ -1147,17 +1164,23 @@ __global__ void hybrid_join_kernel(
             if (tok_hit_counts[m] > 0) hmask |= (1u << m);
         }
         uint32_t mmask = 0u;
-        if (expected != 0) {
-            mmask = load_cv_u32(
-                reinterpret_cast<const volatile uint32_t*>(&mb->miss_row_mask));
-            if (mmask == 0u) mmask = 0xFFFFFFFFu;
+        if (expected != 0u) {
+            mmask = raw_seq >> 24;
+            if (mmask == 0u) {
+                mmask = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(&mb->miss_row_mask));
+                if (mmask == 0u) mmask = 0xFFFFFFFFu;
+            }
         }
         uint32_t vmask = 0u;
-        if (vault_expected != 0) {
-            vmask = load_cv_u32(
-                reinterpret_cast<const volatile uint32_t*>(
-                    &vmb->vault_row_mask));
-            if (vmask == 0u) vmask = 0xFFFFFFFFu;
+        if (vault_expected != 0u) {
+            vmask = raw_vseq >> 24;
+            if (vmask == 0u) {
+                vmask = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &vmb->vault_row_mask));
+                if (vmask == 0u) vmask = 0xFFFFFFFFu;
+            }
         }
         s_hit_mask = hmask;
         s_miss_mask = mmask;
@@ -1359,19 +1382,21 @@ __global__ void hybrid_mul_sum_join_kernel(
 
     // Phase 2: wait for CPU/Vault completion (if dispatched) & merge row m.
     if (tid == 0) {
-        uint32_t expected = dev_seq[1];
-        uint32_t vault_expected =
-            (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0;
+        const uint32_t raw_seq = dev_seq[1];
+        const uint32_t expected = raw_seq & SEQ24_MASK;
+        const uint32_t raw_vseq =
+            (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0u;
+        const uint32_t vault_expected = raw_vseq & SEQ24_MASK;
         s_expected = expected;
         s_vault_expected = vault_expected;
-        if (expected != 0) {
+        if (expected != 0u) {
             while (load_acquire_sys_u32(&mb->done) != expected) {
                 #if __CUDA_ARCH__ >= 700
                 __nanosleep(200);
                 #endif
             }
         }
-        if (vault_expected != 0) {
+        if (vault_expected != 0u) {
             while (load_acquire_sys_u32(&vmb->done) != vault_expected) {
                 #if __CUDA_ARCH__ >= 700
                 __nanosleep(200);
@@ -1380,17 +1405,23 @@ __global__ void hybrid_mul_sum_join_kernel(
         }
         uint32_t mmask = 0u;
         uint32_t vmask = 0u;
-        if (expected != 0) {
-            mmask = load_cv_u32(
-                reinterpret_cast<const volatile uint32_t*>(
-                    &mb->miss_row_mask));
-            if (mmask == 0u) mmask = 0xFFFFFFFFu;
+        if (expected != 0u) {
+            mmask = raw_seq >> 24;
+            if (mmask == 0u) {
+                mmask = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &mb->miss_row_mask));
+                if (mmask == 0u) mmask = 0xFFFFFFFFu;
+            }
         }
-        if (vault_expected != 0) {
-            vmask = load_cv_u32(
-                reinterpret_cast<const volatile uint32_t*>(
-                    &vmb->vault_row_mask));
-            if (vmask == 0u) vmask = 0xFFFFFFFFu;
+        if (vault_expected != 0u) {
+            vmask = raw_vseq >> 24;
+            if (vmask == 0u) {
+                vmask = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &vmb->vault_row_mask));
+                if (vmask == 0u) vmask = 0xFFFFFFFFu;
+            }
         }
         s_miss_mask = mmask;
         s_vault_mask = vmask;
@@ -1445,7 +1476,7 @@ __global__ void hybrid_mul_sum_join_kernel(
                 }
             }
         }
-        __nv_bfloat16 out_bf[8];
+        alignas(16) __nv_bfloat16 out_bf[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             out_bf[j] = __float2bfloat16(hit_r[j]);
@@ -1467,6 +1498,215 @@ __global__ void hybrid_mul_sum_join_kernel(
             }
             output[off] = __float2bfloat16(acc);
         }
+    }
+}
+
+// W10-34 Single-CTA Single-Poller fused epilogue (<<<1, 256>>>):
+// Computes all M rows' BF16-rounded hit partials into 12 KiB static SMEM
+// BEFORE waiting on CPU/Vault, polls mb->done & vmb->done from ONE single
+// thread (cutting PCIe non-posted read traffic 4x-8x vs <<<M, 128>>>), reads
+// miss/vault row masks directly from GPU0 VRAM dev_seq[1] (0 PCIe mask reads),
+// and merges all M rows in parallel with vectorized 128-bit loads/stores.
+// Bit-for-bit identical (torch.equal) to hybrid_mul_sum_join_kernel.
+__global__ void __launch_bounds__(256)
+hybrid_mul_sum_join_1cta_kernel(
+    const uint16_t* __restrict__ down_output,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ hit_topk_ids,
+    __nv_bfloat16* __restrict__ output,
+    const uint32_t* __restrict__ dev_seq,
+    CpuMoeMailbox* __restrict__ mb,
+    int M, int topk, int K,
+    const uint32_t* __restrict__ vault_dev_seq,
+    RemoteVaultMailbox* __restrict__ vmb
+) {
+    __shared__ uint32_t s_k_mask[CPU_MOE_MAX_M];
+    __shared__ float s_w[CPU_MOE_MAX_M][VAULT_MAX_TOPK];
+    __shared__ __align__(16) uint16_t s_hit_bf16[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
+    __shared__ uint32_t s_expected;
+    __shared__ uint32_t s_vault_expected;
+    __shared__ uint32_t s_miss_mask;
+    __shared__ uint32_t s_vault_mask;
+
+    const int tid = threadIdx.x;
+    if (tid < M) {
+        uint32_t km = 0u;
+        const int base = tid * topk;
+        for (int k = 0; k < topk; ++k) {
+            if (hit_topk_ids[base + k] >= 0) {
+                km |= (1u << k);
+                s_w[tid][k] = topk_weights[base + k];
+            }
+        }
+        s_k_mask[tid] = km;
+    }
+    __syncthreads();
+
+    // Phase 1: compute hit-only weighted sums for all M rows into s_hit_bf16
+    // with exact BF16 intermediate rounding before waiting on PCIe.
+    const int vec_per_row = K >> 3;
+    const int total_vec = M * vec_per_row;
+    for (int idx = tid; idx < total_vec; idx += 256) {
+        const int m = idx / vec_per_row;
+        const uint32_t km_init = s_k_mask[m];
+        if (km_init == 0u) continue;
+        const int c8 = (idx - m * vec_per_row) << 3;
+        const uint16_t* row_in = down_output + m * topk * K + c8;
+        float hit_r[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        uint32_t km = km_init;
+        while (km) {
+            const int k = __ffs(km) - 1;
+            km &= km - 1;
+            const float w = s_w[m][k];
+            const uint4 v =
+                *reinterpret_cast<const uint4*>(row_in + k * K);
+            const uint16_t* vu = reinterpret_cast<const uint16_t*>(&v);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                hit_r[j] = fmaf(
+                    __bfloat162float(__ushort_as_bfloat16(vu[j])),
+                    w, hit_r[j]);
+            }
+        }
+        alignas(16) __nv_bfloat16 bf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            bf[j] = __float2bfloat16(hit_r[j]);
+        }
+        *reinterpret_cast<uint4*>(s_hit_bf16 + m * K + c8) =
+            *reinterpret_cast<const uint4*>(bf);
+    }
+
+    // Phase 2: single-thread PCIe poller (1 thread total, 0 PCIe mask reads).
+    if (tid == 0) {
+        const uint32_t raw_seq = dev_seq[1];
+        const uint32_t expected = raw_seq & SEQ24_MASK;
+        const uint32_t raw_vseq =
+            (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0u;
+        const uint32_t vault_expected = raw_vseq & SEQ24_MASK;
+        s_expected = expected;
+        s_vault_expected = vault_expected;
+        if (expected != 0u) {
+            while (load_acquire_sys_u32(&mb->done) != expected) {
+                #if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+                #endif
+            }
+        }
+        if (vault_expected != 0u) {
+            while (load_acquire_sys_u32(&vmb->done) != vault_expected) {
+                #if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+                #endif
+            }
+        }
+        uint32_t mmask = 0u;
+        uint32_t vmask = 0u;
+        if (expected != 0u) {
+            mmask = raw_seq >> 24;
+            if (mmask == 0u) {
+                mmask = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &mb->miss_row_mask));
+                if (mmask == 0u) mmask = 0xFFFFFFFFu;
+            }
+        }
+        if (vault_expected != 0u) {
+            vmask = raw_vseq >> 24;
+            if (vmask == 0u) {
+                vmask = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &vmb->vault_row_mask));
+                if (vmask == 0u) vmask = 0xFFFFFFFFu;
+            }
+        }
+        s_miss_mask = mmask;
+        s_vault_mask = vmask;
+    }
+    __syncthreads();
+
+    // Phase 3: merge all M rows in parallel and write output once.
+    const uint32_t expected = s_expected;
+    const uint32_t vault_expected = s_vault_expected;
+    const uint32_t miss_mask = s_miss_mask;
+    const uint32_t vault_mask = s_vault_mask;
+    const uintptr_t mb_addr =
+        (expected != 0u && mb != nullptr)
+            ? reinterpret_cast<uintptr_t>(mb->y_f32)
+            : 0u;
+    const uintptr_t vmb_addr =
+        (vault_expected != 0u && vmb != nullptr)
+            ? reinterpret_cast<uintptr_t>(vmb->y_bf16)
+            : 0u;
+    const bool mb_aligned = (((mb_addr | vmb_addr) & 15u) == 0);
+
+    for (int idx = tid; idx < total_vec; idx += 256) {
+        const int m = idx / vec_per_row;
+        const bool has_hit = (s_k_mask[m] != 0u);
+        if (expected == 0u && vault_expected == 0u && !has_hit) continue;
+        const uint32_t bit = 1u << m;
+        const bool has_miss = (miss_mask & bit) != 0u;
+        const bool has_vault = (vault_mask & bit) != 0u;
+        const int c8 = (idx - m * vec_per_row) << 3;
+        const int off = m * K + c8;
+        if (has_hit && !has_miss && !has_vault) {
+            *reinterpret_cast<uint4*>(
+                reinterpret_cast<__nv_bfloat16*>(output) + off) =
+                *reinterpret_cast<const uint4*>(s_hit_bf16 + off);
+            continue;
+        }
+        float hit_r[8];
+        if (has_hit) {
+            const uint4 hv = *reinterpret_cast<const uint4*>(s_hit_bf16 + off);
+            const uint16_t* hu = reinterpret_cast<const uint16_t*>(&hv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                hit_r[j] = __bfloat162float(__ushort_as_bfloat16(hu[j]));
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) hit_r[j] = 0.0f;
+        }
+        if (has_miss) {
+            if (mb_aligned) {
+                const float4 y0 = load_cv_v4_f32(mb->y_f32 + off);
+                const float4 y1 = load_cv_v4_f32(mb->y_f32 + off + 4);
+                hit_r[0] += y0.x; hit_r[1] += y0.y;
+                hit_r[2] += y0.z; hit_r[3] += y0.w;
+                hit_r[4] += y1.x; hit_r[5] += y1.y;
+                hit_r[6] += y1.z; hit_r[7] += y1.w;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    hit_r[j] += load_cv_f32(&mb->y_f32[off + j]);
+                }
+            }
+        }
+        if (has_vault) {
+            if (mb_aligned) {
+                const uint4 v0 = load_cv_v4_u32(
+                    reinterpret_cast<const uint32_t*>(vmb->y_bf16 + off));
+                const uint16_t* vt = reinterpret_cast<const uint16_t*>(&v0);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    hit_r[j] += __bfloat162float(__ushort_as_bfloat16(vt[j]));
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    hit_r[j] += __bfloat162float(
+                        __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[off + j])));
+                }
+            }
+        }
+        alignas(16) __nv_bfloat16 out_bf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            out_bf[j] = __float2bfloat16(hit_r[j]);
+        }
+        *reinterpret_cast<uint4*>(
+            reinterpret_cast<__nv_bfloat16*>(output) + off) =
+            *reinterpret_cast<const uint4*>(out_bf);
     }
 }
 
@@ -1885,8 +2125,13 @@ static bool g_vault_owned[CPU_MOE_MAX_M + 1] = {};
 static std::thread g_vault_thread;
 static std::atomic<bool> g_vault_stop{false};
 static std::atomic<int> g_vault_swap_registered{0};
+static std::atomic<int> g_vault_x_dedup_registered{0};
 
 extern "C" {
+
+void cuda_moe_set_vault_x_registered(int enabled) {
+    g_vault_x_dedup_registered.store(enabled ? 1 : 0, std::memory_order_release);
+}
 
 CpuMoeMailbox* cuda_moe_alloc_mailbox(CpuMoeMailbox** dev_ptr_out) {
     CpuMoeMailbox* host_ptr = nullptr;
@@ -1935,6 +2180,11 @@ void cuda_moe_launch_dispatch(
             : 0;
     const int ghost_window =
         knob_int_env("VLLM_HUMMING_GHOST_WINDOW", 1024);
+    const int dedup_x_bf16 =
+        (knob_int_env("VLLM_HUMMING_DEDUP_X_BF16", 1) > 0 &&
+         g_vault_x_dedup_registered.load(std::memory_order_acquire) != 0)
+            ? 1
+            : 0;
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
         (const uint16_t*)x_bf16, (const int32_t*)topk_ids, (const float*)topk_weights,
         (int32_t*)hit_topk_ids, (int32_t*)tok_hit_counts,
@@ -1948,7 +2198,8 @@ void cuda_moe_launch_dispatch(
         route_counts, hit_bonus, max_bonus,
         nullptr, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr,
             num_layers, layer_dist_weight, brake_pct,
-            vault_promote_thresh, ghost_window, vault_swap_active
+            vault_promote_thresh, ghost_window, vault_swap_active,
+            dedup_x_bf16
     );
 }
 
@@ -1991,6 +2242,11 @@ void cuda_moe_launch_dispatch_fused(
             : 0;
     const int ghost_window =
         knob_int_env("VLLM_HUMMING_GHOST_WINDOW", 1024);
+    const int dedup_x_bf16 =
+        (knob_int_env("VLLM_HUMMING_DEDUP_X_BF16", 1) > 0 &&
+         g_vault_x_dedup_registered.load(std::memory_order_acquire) != 0)
+            ? 1
+            : 0;
     assert(align_sorted_ids == nullptr || num_experts <= CPU_MOE_ALIGN_MAX_EXPERTS);
     if (align_sorted_ids != nullptr && num_experts > CPU_MOE_ALIGN_MAX_EXPERTS) {
         return;
@@ -2012,7 +2268,8 @@ void cuda_moe_launch_dispatch_fused(
         (int32_t*)align_sorted_ids2, (int32_t*)align_expert_ids2,
         (int32_t*)align_num_tokens_padded2,
             num_layers, layer_dist_weight, brake_pct,
-            vault_promote_thresh, ghost_window, vault_swap_active
+            vault_promote_thresh, ghost_window, vault_swap_active,
+            dedup_x_bf16
     );
 }
 
@@ -2037,6 +2294,23 @@ void cuda_moe_launch_mul_sum_join(
     void* cuda_stream
 ) {
     if (M <= 0) return;
+    const bool use_1cta =
+        knob_int_env("VLLM_HUMMING_SINGLE_POLLER_JOIN", 1) > 0 &&
+        M <= CPU_MOE_MAX_M &&
+        K > 0 && K <= CPU_MOE_MAX_K &&
+        (K & 7) == 0 &&
+        topk > 0 && topk <= VAULT_MAX_TOPK &&
+        (((reinterpret_cast<uintptr_t>(output) |
+           reinterpret_cast<uintptr_t>(down_output)) & 15u) == 0);
+    if (use_1cta) {
+        hybrid_mul_sum_join_1cta_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
+            (const uint16_t*)down_output, (const float*)topk_weights,
+            (const int32_t*)hit_topk_ids, (__nv_bfloat16*)output,
+            (const uint32_t*)dev_seq, (CpuMoeMailbox*)mb_dev_ptr,
+            M, topk, K, vault_dev_seq, vmb
+        );
+        return;
+    }
     hybrid_mul_sum_join_kernel<<<M, 128, 0, (cudaStream_t)cuda_stream>>>(
         (const uint16_t*)down_output, (const float*)topk_weights,
         (const int32_t*)hit_topk_ids, (__nv_bfloat16*)output,
@@ -2067,6 +2341,8 @@ RemoteVaultMailbox* cuda_vault_alloc_mailbox(RemoteVaultMailbox** dev0_out,
 
 void cuda_vault_free_mailbox(RemoteVaultMailbox* host_ptr) {
     g_vault_swap_registered.store(0, std::memory_order_release);
+    g_vault_x_dedup_registered.store(0, std::memory_order_release);
+    cpu_moe_set_vault_x_ptr(nullptr);
     if (host_ptr) cudaFreeHost(host_ptr);
 }
 

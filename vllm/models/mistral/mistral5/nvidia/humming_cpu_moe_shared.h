@@ -12,7 +12,8 @@ constexpr int VAULT_SWAP_MAX_LAYERS = 64;
 
 struct alignas(64) CpuMoeMailbox {
     volatile uint32_t doorbell;
-    uint32_t _pad0[15];
+    uint32_t alt_x_row_mask; // same cache line as doorbell; bit m set iff row m lives in vmb->x_bf16
+    uint32_t _pad0[14];
     volatile uint32_t done;
     uint32_t _pad1[15];
     int32_t layer_idx;

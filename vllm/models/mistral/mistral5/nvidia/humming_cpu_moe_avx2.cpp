@@ -21,6 +21,9 @@
 
 #include "humming_cpu_moe_shared.h"
 
+static std::atomic<const uint16_t*> g_alt_x_bf16_host{nullptr};
+static std::atomic<bool> g_alt_x_in_use{false};
+
 namespace {
 
 static inline float bf16_to_f32(uint16_t b) {
@@ -1472,10 +1475,17 @@ struct CpuMoePoolState {
                     }
                 }
                 uint32_t bits = row_mask;
+                const uint32_t alt_mask = mb->alt_x_row_mask;
+                g_alt_x_in_use.store(true, std::memory_order_seq_cst);
+                const uint16_t* alt_x =
+                    g_alt_x_bf16_host.load(std::memory_order_seq_cst);
                 while (bits) {
                     const int m = __builtin_ctz(bits);
                     bits &= bits - 1u;
-                    const uint16_t* src = mb->x_bf16 + size_t(m) * K1;
+                    const uint16_t* src =
+                        ((alt_mask & (1u << m)) && alt_x != nullptr)
+                            ? (alt_x + size_t(m) * K1)
+                            : (mb->x_bf16 + size_t(m) * K1);
                     float* dst = x_f32 + size_t(m) * K1;
                     int d = 0;
                     for (; d + 8 <= K1; d += 8) {
@@ -1487,10 +1497,21 @@ struct CpuMoePoolState {
                     }
                     for (; d < K1; ++d) dst[d] = bf16_to_f32(src[d]);
                 }
+                g_alt_x_in_use.store(false, std::memory_order_release);
             } else {
-                for (int i = 0; i < total_x; ++i) {
-                    x_f32[i] = bf16_to_f32(mb->x_bf16[i]);
+                const uint32_t alt_mask = mb->alt_x_row_mask;
+                g_alt_x_in_use.store(true, std::memory_order_seq_cst);
+                const uint16_t* alt_x =
+                    g_alt_x_bf16_host.load(std::memory_order_seq_cst);
+                for (int m = 0; m < M; ++m) {
+                    const uint16_t* src =
+                        ((alt_mask & (1u << m)) && alt_x != nullptr)
+                            ? (alt_x + size_t(m) * K1)
+                            : (mb->x_bf16 + size_t(m) * K1);
+                    float* dst = x_f32 + size_t(m) * K1;
+                    for (int d = 0; d < K1; ++d) dst[d] = bf16_to_f32(src[d]);
                 }
+                g_alt_x_in_use.store(false, std::memory_order_release);
             }
 
             // Adaptive chunking: keep per-expert parallelism inside the home
@@ -1777,6 +1798,19 @@ struct CpuMoePoolState {
 
 static CpuMoePoolState* g_pool = nullptr;
 
+extern "C" void cpu_moe_set_vault_x_ptr(const void* vmb_host_ptr) {
+    if (vmb_host_ptr != nullptr) {
+        const auto* vmb =
+            static_cast<const RemoteVaultMailbox*>(vmb_host_ptr);
+        g_alt_x_bf16_host.store(vmb->x_bf16, std::memory_order_seq_cst);
+    } else {
+        g_alt_x_bf16_host.store(nullptr, std::memory_order_seq_cst);
+        while (g_alt_x_in_use.load(std::memory_order_acquire)) {
+            _mm_pause();
+        }
+    }
+}
+
 
 // Strip reserved physical cores (plus SMT siblings) and cores outside the
 // process CPU mask from every pool, keeping every pool non-empty.
@@ -1968,6 +2002,7 @@ void cpu_moe_test_fused_chunk_v2(
 }
 
 void cpu_moe_pool_stop() {
+    g_alt_x_bf16_host.store(nullptr, std::memory_order_release);
     if (g_pool == nullptr) return;
     g_pool->stop.store(true, std::memory_order_release);
     for (auto& th : g_pool->threads) {

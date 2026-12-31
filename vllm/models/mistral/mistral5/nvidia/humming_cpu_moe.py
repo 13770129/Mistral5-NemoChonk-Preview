@@ -161,6 +161,10 @@ def _load_or_build_lib() -> ctypes.CDLL:
     lib.cpu_moe_pool_start.restype = None
     lib.cpu_moe_pool_stop.argtypes = []
     lib.cpu_moe_pool_stop.restype = None
+    lib.cpu_moe_set_vault_x_ptr.argtypes = [ctypes.c_void_p]
+    lib.cpu_moe_set_vault_x_ptr.restype = None
+    lib.cuda_moe_set_vault_x_registered.argtypes = [ctypes.c_int]
+    lib.cuda_moe_set_vault_x_registered.restype = None
 
     lib.cuda_moe_launch_dispatch.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -276,10 +280,27 @@ class HummingCpuMoe:
             len(layers_data), self.n1, self.k1, self.num_threads,
         )
 
+    def set_vault_mailbox(self, vmb_host_ptr: int | None) -> None:
+        ptr = int(vmb_host_ptr) if vmb_host_ptr else 0
+        if ptr:
+            self.lib.cpu_moe_set_vault_x_ptr(ptr)
+            self.lib.cuda_moe_set_vault_x_registered(1)
+        else:
+            self.lib.cuda_moe_set_vault_x_registered(0)
+            self.lib.cpu_moe_set_vault_x_ptr(0)
+
     def close(self) -> None:
         if getattr(self, "_mb_host", None):
             try:
+                self.lib.cuda_moe_set_vault_x_registered(0)
+            except Exception:
+                pass
+            try:
                 self.lib.cpu_moe_pool_stop()
+            except Exception:
+                pass
+            try:
+                self.lib.cpu_moe_set_vault_x_ptr(0)
             except Exception:
                 pass
             try:
