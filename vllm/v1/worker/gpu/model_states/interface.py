@@ -183,7 +183,10 @@ class ModelState(ABC):
         idx_mapping: torch.Tensor,
         num_sampled: torch.Tensor,
         num_computed_tokens: torch.Tensor | None = None,
+        *,
+        num_accepted_already_scattered: bool = False,
     ) -> None:
+        del num_accepted_already_scattered
         return None
 
     @abstractmethod

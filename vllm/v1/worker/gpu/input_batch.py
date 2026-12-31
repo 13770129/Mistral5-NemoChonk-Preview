@@ -629,6 +629,7 @@ def _post_update_kernel(
     draft_tokens_ptr,
     draft_tokens_out_ptr,
     num_draft_tokens,
+    num_accepted_tokens_out_ptr,
 ):
     req_id = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
@@ -645,6 +646,11 @@ def _post_update_kernel(
 
     total_len = tl.load(total_len_ptr + req_state_idx)
     num_sampled = tl.load(num_sampled_ptr + req_id)
+    if num_accepted_tokens_out_ptr is not None:
+        tl.store(
+            num_accepted_tokens_out_ptr + req_state_idx,
+            tl.maximum(num_sampled, 1),
+        )
     if num_sampled > 0:
         token_id = tl.load(
             sampled_tokens_ptr + req_id * sampled_tokens_stride + num_sampled - 1
@@ -707,6 +713,8 @@ def post_update(
     draft_tokens: torch.Tensor | None = None,
     # [max_num_reqs, num_speculative_steps], contiguous; required with draft_tokens
     draft_tokens_out: torch.Tensor | None = None,
+    # Optional [max_num_reqs] int32 buffer fused from _scatter_num_accepted_kernel
+    num_accepted_tokens_out: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     if draft_tokens is not None:
@@ -731,6 +739,7 @@ def post_update(
         draft_tokens,
         draft_tokens_out,
         draft_tokens.shape[1] if draft_tokens is not None else 0,
+        num_accepted_tokens_out,
         num_warps=1,
     )
 

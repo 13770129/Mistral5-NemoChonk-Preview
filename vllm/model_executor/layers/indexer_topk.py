@@ -3,6 +3,7 @@
 """Top-k kernels for the DSA sparse attention indexer."""
 
 import functools
+import os
 import time
 
 import torch
@@ -202,6 +203,19 @@ class SparseIndexerTopk(torch.nn.Module):
             and not current_platform.is_device_capability_family(110)
             and not current_platform.is_device_capability_family(120)
         )
+        # On SM < 90 (e.g. SM86 RTX 3090, 82 SMs, occupancy == 1 at 48-64 KiB
+        # SMEM), persistent_topk reserves only 1 CTA headroom and can deadlock
+        # its cooperative spin-wait barrier whenever async side-streams hold
+        # >= 2 SMs; per_row has no cooperative barrier and is also 1.35x-1.55x
+        # faster for seq_len <= 8K.
+        self._prefer_sm86_per_row = (
+            self._is_cuda
+            and not current_platform.has_device_capability(90)
+            and os.environ.get("VLLM_SM86_INDEXER_TOPK_PER_ROW", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off")
+        )
         self._is_rocm = current_platform.is_rocm()
         self._aiter_enabled = False
         self._aiter_capable = False
@@ -337,6 +351,8 @@ class SparseIndexerTopk(torch.nn.Module):
         """
         if not self._cooperative_constraints(logits, topk_tokens, num_rows):
             return "cooperative"
+        if self._prefer_sm86_per_row:
+            return "per_row"
         if self._is_cuda and topk_tokens in (512, 1024, 2048):
             return "persistent"
         return "per_row"

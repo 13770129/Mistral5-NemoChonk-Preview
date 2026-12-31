@@ -876,9 +876,6 @@ def _sparse_attn_indexer_bf16(
         if max_ctx > 0 and num_decode_tokens > 0:
             max_active = min(max_ctx, attn_metadata_narrowed.max_seq_len)
             if max_active > 0:
-                n_active_blocks = (max_active + block_size - 1) // block_size
-                pos = torch.arange(max_active, device=q.device)
-                k_eff = min(topk_tokens, max_active)
                 needs_padded = decode_metadata.requires_padding or (
                     num_decode_tokens % batch_size != 0
                 )

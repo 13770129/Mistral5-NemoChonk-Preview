@@ -670,7 +670,15 @@ def build_attn_metadata(
         save = (
             md_reuse is not None
             and md_reuse_key is not None
-            and all(isinstance(g.kv_cache_spec, MambaSpec) for g in groups)
+            and all(
+                isinstance(g.kv_cache_spec, MambaSpec)
+                or getattr(
+                    g.get_metadata_builder(ubatch_idx),
+                    "supports_decode_md_reuse",
+                    False,
+                )
+                for g in groups
+            )
         )
         block_table = block_tables[i]
         slot_mapping = slot_mappings[i]

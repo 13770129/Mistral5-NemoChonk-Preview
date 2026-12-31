@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -87,6 +88,8 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
+    supports_fused_num_accepted_scatter: bool = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -133,6 +136,27 @@ class MambaHybridModelState(DefaultModelState):
             )
             else None
         )
+        self._mamba_align_fast_skip = (
+            self.prefix_caching
+            and not self._use_replayssm_trackers
+            and self.recoverssm is None
+            and not self.cache_config.use_replayssm
+            and vllm_config.parallel_config.pipeline_parallel_size == 1
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and not (
+                vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.enable_adaptive_verification
+            )
+            and os.environ.get("VLLM_MAMBA_ALIGN_FAST_SKIP", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off")
+        )
+        self._mamba_confirmed_block_idx = np.full(
+            self.max_num_reqs, -1, dtype=np.int32
+        )
+        self._postprocess_skip_align_idx: torch.Tensor | None = None
+        self._postprocess_skip_align_n: int = 0
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -151,6 +175,7 @@ class MambaHybridModelState(DefaultModelState):
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
+        self._mamba_confirmed_block_idx[req_index] = -1
         if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
@@ -173,6 +198,9 @@ class MambaHybridModelState(DefaultModelState):
                 isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values()
             )
         )
+        self._mamba_confirmed_block_idx.fill(-1)
+        self._postprocess_skip_align_idx = None
+        self._postprocess_skip_align_n = 0
         if self._md_reuse is not None:
             self._md_reuse.clear()
         if self.cache_config.use_replayssm:
@@ -212,6 +240,19 @@ class MambaHybridModelState(DefaultModelState):
             [block_tables.input_block_tables[gid] for gid in mamba_group_ids],
         )
 
+    def _mamba_async_lag(self) -> int:
+        if not self.vllm_config.scheduler_config.async_scheduling:
+            return 0
+        depth = max(
+            getattr(self.vllm_config.scheduler_config, "async_scheduling_depth", 2),
+            2,
+        )
+        return (
+            max(self.num_speculative_tokens, 1) * depth
+            + self.num_speculative_tokens
+            + 2
+        )
+
     def preprocess_state(
         self,
         input_batch: InputBatch,
@@ -224,6 +265,8 @@ class MambaHybridModelState(DefaultModelState):
         Copy from the worker's previous live column to its actual new column.
         Dummy runs skip this.
         """
+        self._postprocess_skip_align_idx = None
+        self._postprocess_skip_align_n = 0
         if not self.prefix_caching:
             return
         num_reqs = input_batch.num_reqs
@@ -233,6 +276,57 @@ class MambaHybridModelState(DefaultModelState):
         assert ctx is not None
 
         replayssm = ctx.replayssm
+        if self._mamba_align_fast_skip and replayssm is None:
+            idx_np = input_batch.idx_mapping_np
+            confirmed = self._mamba_confirmed_block_idx
+            if (
+                input_batch.has_prefill
+                or getattr(input_batch, "pcp", None) is not None
+                or getattr(input_batch, "num_admitted_draft_tokens", None) is not None
+            ):
+                for b in range(num_reqs):
+                    req_idx = int(idx_np[b])
+                    if req_idx >= 0:
+                        confirmed[req_idx] = -1
+            else:
+                block_size = ctx.block_size
+                lag = self._mamba_async_lag()
+                computed_np = input_batch.num_computed_tokens_np
+                qsl_np = input_batch.query_start_loc_np
+                can_skip_pre = True
+                can_skip_post = True
+                next_confirmed: list[tuple[int, int]] = []
+                for b in range(num_reqs):
+                    req_idx = int(idx_np[b])
+                    qlen = int(qsl_np[b + 1] - qsl_np[b])
+                    if req_idx < 0 or qlen <= 0:
+                        can_skip_pre = False
+                        can_skip_post = False
+                        if req_idx >= 0:
+                            next_confirmed.append((req_idx, -1))
+                        continue
+                    c_cpu = int(computed_np[b])
+                    lo_idx = (c_cpu - lag + qlen - 1) // block_size
+                    hi_idx = (c_cpu + qlen - 1) // block_size
+                    pre_ok = c_cpu > lag and lo_idx == hi_idx
+                    if not (pre_ok and confirmed[req_idx] == lo_idx):
+                        can_skip_pre = False
+                    post_lo = c_cpu - lag - qlen
+                    if not (
+                        post_lo >= 1
+                        and (post_lo - 1) // block_size
+                        == (c_cpu + qlen) // block_size
+                    ):
+                        can_skip_post = False
+                    next_confirmed.append((req_idx, lo_idx if pre_ok else -1))
+                if can_skip_post:
+                    self._postprocess_skip_align_idx = input_batch.idx_mapping
+                    self._postprocess_skip_align_n = num_reqs
+                if can_skip_pre:
+                    return
+                for req_idx, blk_idx in next_confirmed:
+                    confirmed[req_idx] = blk_idx
+
         # This decision kernel fast-exits per request when no block boundary is
         # crossed. Avoiding the launch would require a CPU sync under async
         # scheduling.
@@ -491,19 +585,28 @@ class MambaHybridModelState(DefaultModelState):
         idx_mapping: torch.Tensor,
         num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
+        *,
+        num_accepted_already_scattered: bool = False,
     ) -> None:
+        skip_align_idx = self._postprocess_skip_align_idx
+        skip_align_n = self._postprocess_skip_align_n
+        self._postprocess_skip_align_idx = None
+        self._postprocess_skip_align_n = 0
+
         # Chunked prefill does not sample a token, so num_sampled can be 0.
         # Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
         num_reqs = idx_mapping.shape[0]
         if num_reqs:
             if not isinstance(num_sampled, int):
-                # idx_mapping may contain -1 sentinels (filtered rows) under PP; the
-                # kernel skips them rather than scattering with a host-side gather.
-                _scatter_num_accepted_kernel[(num_reqs,)](
-                    idx_mapping,
-                    num_sampled,
-                    self.num_accepted_tokens_gpu,
-                )
+                if not num_accepted_already_scattered:
+                    # idx_mapping may contain -1 sentinels (filtered rows) under PP;
+                    # the kernel skips them rather than scattering with a host-side
+                    # gather.
+                    _scatter_num_accepted_kernel[(num_reqs,)](
+                        idx_mapping,
+                        num_sampled,
+                        self.num_accepted_tokens_gpu,
+                    )
             else:
                 # Fill with single value.
                 _fill_num_accepted_kernel[(num_reqs,)](
@@ -528,10 +631,16 @@ class MambaHybridModelState(DefaultModelState):
         # Save the running state at a crossed block boundary when spec-decode
         # acceptance leaves the sequence non-block-aligned. num_computed_tokens
         # already holds the post-step advanced count.
+        skip_postprocess_align = (
+            self._mamba_align_fast_skip
+            and skip_align_idx is idx_mapping
+            and skip_align_n == num_reqs
+        )
         if (
             self.prefix_caching
             and num_computed_tokens is not None
             and self._mamba_ctx is not None
+            and not skip_postprocess_align
         ):
             self._mamba_ctx.run_fused_postprocess_align(
                 num_reqs,

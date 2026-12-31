@@ -292,6 +292,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         # Decode metadata only needs the per-token request map refreshed; the
         # block table and slot mapping are views of persistent runner buffers.
         self.supports_draft_decode_metadata_update = self.dcp_size == 1
+        self.supports_decode_md_reuse = self.dcp_size == 1
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,

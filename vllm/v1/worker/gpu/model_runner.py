@@ -2046,7 +2046,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.is_last_pp_rank:
             assert self.sampler is not None
             output_bin_counts = self.sampler.penalties_state.output_bin_counts
-        if not self.model_state.post_update_done(sampled_tokens):
+        post_update_already_done = self.model_state.post_update_done(sampled_tokens)
+        num_accepted_out = (
+            getattr(self.model_state, "num_accepted_tokens_gpu", None)
+            if getattr(self.model_state, "supports_fused_num_accepted_scatter", False)
+            else None
+        )
+        fused_num_accepted = (
+            not post_update_already_done
+            and num_accepted_out is not None
+            and isinstance(num_sampled, torch.Tensor)
+        )
+        if not post_update_already_done:
             post_update(
                 idx_mapping,
                 self.req_states.num_computed_tokens.gpu,
@@ -2060,11 +2071,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.req_states.total_len.gpu,
                 draft_tokens,
                 self.req_states.draft_tokens,
+                num_accepted_tokens_out=(
+                    num_accepted_out if fused_num_accepted else None
+                ),
             )
 
-        self.model_state.postprocess_state(
-            idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
-        )
+        if fused_num_accepted:
+            self.model_state.postprocess_state(
+                idx_mapping,
+                num_sampled,
+                self.req_states.num_computed_tokens.gpu,
+                num_accepted_already_scattered=True,
+            )
+        else:
+            self.model_state.postprocess_state(
+                idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
+            )
 
     def _merge_ec_connector_no_forward(
         self, scheduler_output: SchedulerOutput, output: ModelRunnerOutput
