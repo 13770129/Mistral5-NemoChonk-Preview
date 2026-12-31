@@ -431,6 +431,13 @@ class HummingExpertCache:
         self._vault_prefill_enabled = os.getenv(
             "VLLM_HUMMING_VAULT_PREFILL", "1"
         ).strip().lower() not in ("0", "false", "no")
+        try:
+            hybrid_chunk_raw = os.getenv(
+                "VLLM_HUMMING_HYBRID_CHUNK_MAX_M", "32"
+            ).strip()
+            self._hybrid_chunk_max_m = max(0, int(hybrid_chunk_raw))
+        except ValueError:
+            self._hybrid_chunk_max_m = 32
         self._prefill_prefetch_enabled = os.getenv(
             "VLLM_HUMMING_PREFILL_PREFETCH", "0"
         ).strip().lower() not in ("0", "false", "no")
@@ -824,6 +831,46 @@ class HummingExpertCache:
             and 0 < num_tokens <= self._cpu_moe.MAX_M
             and hidden_dim == self._cpu_moe.k1
         )
+
+    @property
+    def hybrid_max_m(self) -> int:
+        return self._cpu_moe.MAX_M if self._cpu_moe is not None else 0
+
+    def can_chunked_hybrid_decode(
+        self, num_tokens: int, hidden_dim: int
+    ) -> bool:
+        """True when 9 <= M <= VLLM_HUMMING_HYBRID_CHUNK_MAX_M (default 32)
+        with an active Remote Vault so multi-stream decode (e.g. conc=3/4,
+        M=12/16) stays inside CUDA-graphed dual-vault hybrid slices instead of
+        falling into PCIe prepare_layer fetches/evictions."""
+        if (
+            self._cpu_moe is None
+            or self._remote_vault is None
+            or self._remote_vault.vault_n_slots <= 0
+        ):
+            return False
+        chunk_max = getattr(self, "_hybrid_chunk_max_m", 32)
+        return (
+            self._cpu_moe.MAX_M > 0
+            and chunk_max > self._cpu_moe.MAX_M
+            and self._cpu_moe.MAX_M < num_tokens <= chunk_max
+            and hidden_dim == self._cpu_moe.k1
+        )
+
+    def sync_layer_deferred_promo(self, layer_idx: int) -> None:
+        """Wait on any deferred promo for `layer_idx` before reusing its
+        per-layer fetch buffer across chunked hybrid slices (capture-safe)."""
+        if (
+            getattr(self, "_defer_promo_join", False)
+            and getattr(self, "_async_promo_enabled", False)
+            and self._cpu_moe is not None
+            and self._cpu_moe.max_promote > 0
+            and layer_idx in getattr(self, "_deferred_promo_layers", ())
+        ):
+            torch.cuda.current_stream(self.device).wait_event(
+                self._promo_ev_done_layers[layer_idx]
+            )
+            self._deferred_promo_layers.discard(layer_idx)
 
     def prepare_layer_hybrid(
         self,

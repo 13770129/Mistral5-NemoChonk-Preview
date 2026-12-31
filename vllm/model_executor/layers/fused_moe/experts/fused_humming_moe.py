@@ -1045,6 +1045,83 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
         num_tokens, top_k = topk_ids.shape
         M = num_tokens
 
+        # W10-44: Chunked multi-stream hybrid CUDA-graph decode (9 <= M <= 32).
+        # Splits M into balanced <=MAX_M slices (e.g. 12->6+6, 16->8+8) so
+        # M=12/16 decode graphs stay on GPU0+Vault hybrid kernels (zero PCIe
+        # expert fetches/evictions, 100% Vault 0 prequeue M-match).
+        if (
+            lora_context is None
+            and self._expert_cache is not None
+            and expert_map is None
+            and expert_tokens_meta is None
+            and not self._uses_post_gemm2_hook(M)
+            and self._expert_cache.can_chunked_hybrid_decode(
+                M, hidden_states.size(-1)
+            )
+        ):
+            max_m = self._expert_cache.hybrid_max_m
+            n_chunks = (M + max_m - 1) // max_m
+            base_m, rem_m = divmod(M, n_chunks)
+            out_2d = output.view(M, -1)
+            # Guard against modular_kernel's output-aliases-workspace contract:
+            # if out_2d overlaps workspace13 (or workspace2), chunk ci>0 would
+            # clobber earlier chunks' outputs at offset 0.
+            out_ptr = out_2d.data_ptr()
+            out_end = out_ptr + out_2d.numel() * out_2d.element_size()
+            ws13 = workspace13
+            ws13_nbytes = ws13.numel() * ws13.element_size()
+            if (
+                out_end > out_ptr
+                and ws13_nbytes > 0
+                and out_2d.device == ws13.device
+                and out_ptr < ws13.data_ptr() + ws13_nbytes
+                and ws13.data_ptr() < out_end
+            ):
+                ws13 = torch.empty_like(ws13)
+            ws2 = workspace2
+            ws2_nbytes = ws2.numel() * ws2.element_size()
+            if (
+                out_end > out_ptr
+                and ws2_nbytes > 0
+                and out_2d.device == ws2.device
+                and out_ptr < ws2.data_ptr() + ws2_nbytes
+                and ws2.data_ptr() < out_end
+            ):
+                ws2 = torch.empty_like(ws2)
+            slice_a1q = (
+                a1q_scale is not None
+                and a1q_scale.ndim >= 1
+                and a1q_scale.shape[0] == M
+            )
+            self._pre_dispatched_hit_topk_ids = None
+            s = 0
+            for ci in range(n_chunks):
+                cm = base_m + (1 if ci < rem_m else 0)
+                e = s + cm
+                if ci > 0:
+                    self._expert_cache.sync_layer_deferred_promo(
+                        self._cache_layer_idx
+                    )
+                self.apply(
+                    output=out_2d[s:e],
+                    hidden_states=hidden_states[s:e],
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights[s:e],
+                    topk_ids=topk_ids[s:e],
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    expert_map=None,
+                    a1q_scale=a1q_scale[s:e] if slice_a1q else a1q_scale,
+                    a2_scale=a2_scale,
+                    workspace13=ws13,
+                    workspace2=ws2,
+                    expert_tokens_meta=None,
+                    apply_router_weight_on_input=False,
+                )
+                s = e
+            return
+
         use_hybrid_cpu = (
             lora_context is None
             and self._expert_cache is not None
