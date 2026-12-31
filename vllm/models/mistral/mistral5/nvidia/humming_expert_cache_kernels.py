@@ -1,5 +1,183 @@
 from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import subprocess
+from pathlib import Path
+
+import torch
+
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
+
+_FAST_EVICT_LIB: ctypes.CDLL | None = None
+_FAST_EVICT_FAILED = False
+
+
+def _fast_evict_enabled() -> bool:
+    return os.getenv("VLLM_HUMMING_FAST_EVICT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _load_or_build_classify_evict_lib() -> ctypes.CDLL | None:
+    """Compile and cache humming_classify_evict.cu into ~/.cache/vllm/."""
+    global _FAST_EVICT_LIB, _FAST_EVICT_FAILED
+    if _FAST_EVICT_LIB is not None:
+        return _FAST_EVICT_LIB
+    if _FAST_EVICT_FAILED or not torch.cuda.is_available():
+        return None
+    try:
+        from vllm.models.mistral.mistral5.nvidia.sm86_df12 import _find_nvcc
+
+        nvcc = _find_nvcc()
+        if not nvcc:
+            _FAST_EVICT_FAILED = True
+            return None
+        src = Path(__file__).with_name("humming_classify_evict.cu")
+        if not src.exists():
+            _FAST_EVICT_FAILED = True
+            return None
+        digest = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+        major, minor = torch.cuda.get_device_capability()
+        arch = f"sm_{major}{minor}"
+        cache_dir = Path.home() / ".cache" / "vllm" / "humming_classify_evict"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        so_path = cache_dir / f"humming_classify_evict_{arch}_{digest}.so"
+        if not so_path.exists():
+            tmp_path = cache_dir / f"{so_path.name}.tmp.{os.getpid()}"
+            cmd = [
+                nvcc,
+                "-O3",
+                f"-arch={arch}",
+                "--shared",
+                "-Xcompiler",
+                "-fPIC",
+                str(src),
+                "-o",
+                str(tmp_path),
+            ]
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            os.replace(tmp_path, so_path)
+        lib = ctypes.CDLL(str(so_path))
+        fn = lib.humming_classify_and_evict_cuda
+        fn.argtypes = (
+            [ctypes.c_void_p] * 12
+            + [ctypes.c_int32] * 9
+            + [ctypes.c_void_p]
+        )
+        fn.restype = ctypes.c_int
+        _FAST_EVICT_LIB = lib
+        return lib
+    except Exception as exc:
+        logger.warning(
+            "Failed to build humming_classify_evict CUDA kernel, "
+            "falling back to Triton: %s",
+            exc,
+        )
+        _FAST_EVICT_FAILED = True
+        return None
+
+
+def classify_and_evict(
+    active_buf: torch.Tensor,
+    slot_of: torch.Tensor,
+    owner: torch.Tensor,
+    usage: torch.Tensor,
+    last_step: torch.Tensor,
+    step: torch.Tensor,
+    fetch_slots: torch.Tensor,
+    fetch_experts: torch.Tensor,
+    fetch_count: torch.Tensor,
+    stats: torch.Tensor,
+    layer_idx: int,
+    active_n_slots_dev: torch.Tensor,
+    route_counts: torch.Tensor | None,
+    *,
+    num_experts: int,
+    demote: bool,
+    hit_bonus: int,
+    max_bonus: int,
+    pin_prev_step: bool = False,
+    min_tokens: int = 0,
+    count_routes: bool = False,
+    route_weight: int = 1,
+) -> None:
+    """Dispatch fast single-pass CUDA classify+evict (fallback to Triton)."""
+    if owner.numel() > 65536:
+        raise ValueError(
+            f"classify_and_evict supports at most 65536 slots, got {owner.numel()}"
+        )
+    if _fast_evict_enabled() and 0 < num_experts <= 512:
+        lib = _load_or_build_classify_evict_lib()
+        if lib is not None:
+            stream = torch.cuda.current_stream(active_buf.device).cuda_stream
+            rc_ptr = (
+                route_counts.data_ptr()
+                if (count_routes and route_counts is not None)
+                else 0
+            )
+            rc = lib.humming_classify_and_evict_cuda(
+                ctypes.c_void_p(active_buf.data_ptr()),
+                ctypes.c_void_p(slot_of.data_ptr()),
+                ctypes.c_void_p(owner.data_ptr()),
+                ctypes.c_void_p(usage.data_ptr()),
+                ctypes.c_void_p(last_step.data_ptr()),
+                ctypes.c_void_p(step.data_ptr()),
+                ctypes.c_void_p(fetch_slots.data_ptr()),
+                ctypes.c_void_p(fetch_experts.data_ptr()),
+                ctypes.c_void_p(fetch_count.data_ptr()),
+                ctypes.c_void_p(stats.data_ptr()),
+                ctypes.c_void_p(active_n_slots_dev.data_ptr()),
+                ctypes.c_void_p(rc_ptr),
+                int(layer_idx),
+                int(num_experts),
+                1 if demote else 0,
+                int(hit_bonus),
+                int(max_bonus),
+                1 if pin_prev_step else 0,
+                int(min_tokens),
+                1 if count_routes else 0,
+                int(route_weight),
+                ctypes.c_void_p(stream),
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"humming_classify_and_evict_cuda failed (rc={rc})"
+                )
+            return
+
+    _classify_and_evict_kernel[(1,)](
+        active_buf,
+        slot_of,
+        owner,
+        usage,
+        last_step,
+        step,
+        fetch_slots,
+        fetch_experts,
+        fetch_count,
+        stats,
+        layer_idx,
+        active_n_slots_dev,
+        route_counts if route_counts is not None else stats,
+        NUM_EXPERTS=num_experts,
+        BLOCK_S=512,
+        DEMOTE=demote,
+        HIT_BONUS=hit_bonus,
+        MAX_BONUS=max_bonus,
+        PIN_PREV_STEP=pin_prev_step,
+        MIN_TOKENS=min_tokens,
+        COUNT_ROUTES=count_routes,
+        ROUTE_WEIGHT=route_weight,
+        num_warps=4,
+    )
 
 
 @triton.jit

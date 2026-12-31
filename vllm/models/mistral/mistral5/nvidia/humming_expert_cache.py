@@ -19,10 +19,12 @@ from vllm.models.mistral.mistral5.nvidia.humming_df_scale import (
     pack_df4_w2_scale,
 )
 from vllm.models.mistral.mistral5.nvidia.humming_expert_cache_kernels import (
-    _classify_and_evict_kernel,
+    _fast_evict_enabled,
     _fetch_experts_kernel,
     _invalidate_tail_slots_kernel,
+    _load_or_build_classify_evict_lib,
     _mark_active_kernel,
+    classify_and_evict,
 )
 from vllm.models.mistral.mistral5.nvidia.humming_vmm_pool import (
     HummingVmmPool,
@@ -209,6 +211,10 @@ class HummingExpertCache:
         self.fetch_experts = torch.empty((self.num_experts,), dtype=torch.int32, device=device)
         self.fetch_count = torch.zeros((1,), dtype=torch.int32, device=device)
         self.stats = torch.zeros((3,), dtype=torch.int64, device=device)
+        # Pre-compile fast classify+evict CUDA kernel at init (never during
+        # CUDA-graph capture or live request).
+        if _fast_evict_enabled() and self.num_experts <= 512:
+            _load_or_build_classify_evict_lib()
         self.fetch_grid = min(64, torch.cuda.get_device_properties(device).multi_processor_count)
         try:
             async_grid = int(os.getenv("VLLM_HUMMING_ASYNC_FETCH_GRID", "16"))
@@ -509,17 +515,25 @@ class HummingExpertCache:
         with torch.cuda.stream(self._prefetch_stream):
             self._prefetch_stream.wait_event(self._prefetch_ev_start)
             self._prefetch_active_buf.copy_(self._non_vault_masks[next_l])
-            _classify_and_evict_kernel[(1,)](
-                self._prefetch_active_buf, self.slot_of, self.owner,
-                self.usage, self.last_step, self.step,
-                self._prefetch_slots, self._prefetch_experts,
-                self._prefetch_count, self.stats,
-                next_l, self.active_n_slots_dev,
-                self.route_counts if self.route_counts is not None
-                else self.stats,
-                NUM_EXPERTS=self.num_experts, BLOCK_S=512, DEMOTE=True,
-                HIT_BONUS=self._hit_bonus, MAX_BONUS=self._max_bonus,
-                PIN_PREV_STEP=True, num_warps=4,
+            classify_and_evict(
+                self._prefetch_active_buf,
+                self.slot_of,
+                self.owner,
+                self.usage,
+                self.last_step,
+                self.step,
+                self._prefetch_slots,
+                self._prefetch_experts,
+                self._prefetch_count,
+                self.stats,
+                next_l,
+                self.active_n_slots_dev,
+                self.route_counts,
+                num_experts=self.num_experts,
+                demote=True,
+                hit_bonus=self._hit_bonus,
+                max_bonus=self._max_bonus,
+                pin_prev_step=True,
             )
             _fetch_experts_kernel[(self.async_fetch_grid,)](
                 self.host_w13_i32[next_l], self.pool_w13_i32,
@@ -548,18 +562,27 @@ class HummingExpertCache:
         _mark_active_kernel[(triton.cdiv(num_routes, 256),)](
             flat_ids, self.active_buf, num_routes, NUM_EXPERTS=self.num_experts, BLOCK_R=256, num_warps=4,
         )
-        _classify_and_evict_kernel[(1,)](
-            self.active_buf, self.slot_of, self.owner, self.usage,
-            self.last_step, self.step,
-            self.fetch_slots, self.fetch_experts, self.fetch_count,
-            self.stats, layer_idx, self.active_n_slots_dev,
-            self.route_counts if self.route_counts is not None
-            else self.stats,
-            NUM_EXPERTS=self.num_experts, BLOCK_S=512, DEMOTE=demote,
-            HIT_BONUS=self._hit_bonus, MAX_BONUS=self._max_bonus,
-            MIN_TOKENS=retain_min,
-            COUNT_ROUTES=(self.route_counts is not None),
-            ROUTE_WEIGHT=(1 if demote else 8), num_warps=4,
+        classify_and_evict(
+            self.active_buf,
+            self.slot_of,
+            self.owner,
+            self.usage,
+            self.last_step,
+            self.step,
+            self.fetch_slots,
+            self.fetch_experts,
+            self.fetch_count,
+            self.stats,
+            layer_idx,
+            self.active_n_slots_dev,
+            self.route_counts,
+            num_experts=self.num_experts,
+            demote=demote,
+            hit_bonus=self._hit_bonus,
+            max_bonus=self._max_bonus,
+            min_tokens=retain_min,
+            count_routes=(self.route_counts is not None),
+            route_weight=(1 if demote else 8),
         )
         _fetch_experts_kernel[(self.fetch_grid,)](
             self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,

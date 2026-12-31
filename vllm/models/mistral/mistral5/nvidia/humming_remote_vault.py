@@ -388,9 +388,29 @@ class HummingRemoteVault:
 
         self._capture_graphs(template_fe)
         self._prefill_stream = torch.cuda.Stream(device=self.vault_device)
+        self._prefill_h2d_stream = torch.cuda.Stream(device=self.vault_device)
+        self._prefill_d2h_stream = torch.cuda.Stream(device=self.vault_device)
+        self._prefill_d0_d2h_stream = torch.cuda.Stream(device=self.device0)
+        self._prefill_d0_h2d_stream = torch.cuda.Stream(device=self.device0)
         self._ev_start = torch.cuda.Event()
         self._ev_done = torch.cuda.Event()
+        self._ev_d0_in_ready = torch.cuda.Event()
+        self._ev_d0_out_ready = torch.cuda.Event()
+        self._ev_d0_out_consumed = torch.cuda.Event()
+        self._ev_v_h2d_all_done = torch.cuda.Event()
+        self._ev_in_free = (torch.cuda.Event(), torch.cuda.Event())
+        self._ev_out_free = (torch.cuda.Event(), torch.cuda.Event())
+        self._ev_d2h_chunks: list[torch.cuda.Event] = []
+        self._ev_h2d_chunks: list[torch.cuda.Event] = []
+        self._ev_comp_chunks: list[torch.cuda.Event] = []
+        self._ev_vd2h_chunks: list[torch.cuda.Event] = []
+        self._prefill_pipe_used = False
+        self._prefill_pipe_active = False
+        self._prefill_pipe_enabled = os.getenv(
+            "VLLM_HUMMING_VAULT_PREFILL_PIPE", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
         self._prefill_bufs = None
+        self._prefill_pipe_bufs = None
         self._prefill_host_bufs = None
         self._prefill_out_dev0 = None
         self.lib.cuda_vault_watcher_start(
@@ -814,127 +834,479 @@ class HummingRemoteVault:
                else topk_weights.to(torch.float32).contiguous())
     
         M = int(topk_ids.size(0))
+        if M == 0:
+            self._prefill_pipe_active = False
+            return local_topk_ids
+
+        cur0 = torch.cuda.current_stream(self.device0)
         out = self._prefill_out_dev0
-        if (out is None or out.device != self.device0 or out.dtype != self._c_dtype
-                or out.shape[0] < M or out.shape[1] != self._K):
+        if (
+            out is None
+            or out.device != self.device0
+            or out.dtype != self._c_dtype
+            or out.shape[0] < M
+            or out.shape[1] != self._K
+        ):
+            if out is not None and self._prefill_pipe_used:
+                out.record_stream(self._prefill_d0_h2d_stream)
+                out.record_stream(cur0)
             out = self._prefill_out_dev0 = torch.empty(
-                (M, self._K), dtype=self._c_dtype, device=self.device0)
-    
-        if (self._prefill_host_bufs is None
-                or self._prefill_host_bufs[0].shape[0] < M):
+                (M, self._K), dtype=self._c_dtype, device=self.device0
+            )
+
+        if (
+            self._prefill_host_bufs is None
+            or self._prefill_host_bufs[0].shape[0] < M
+        ):
+            if self._prefill_host_bufs is not None and self._prefill_pipe_used:
+                # Drain any in-flight copies touching the old pinned buffers
+                # before dropping references.
+                self._ev_v_h2d_all_done.synchronize()
+                self._ev_d0_out_ready.synchronize()
             self._prefill_host_bufs = (
-                torch.empty((M, self._K), dtype=torch.bfloat16,
-                            pin_memory=True),
-                torch.empty((M, self._topk), dtype=torch.int32,
-                            pin_memory=True),
-                torch.empty((M, self._topk), dtype=torch.float32,
-                            pin_memory=True),
-                torch.empty((M, self._K), dtype=self._c_dtype,
-                            pin_memory=True),
+                torch.empty(
+                    (M, self._K), dtype=torch.bfloat16, pin_memory=True
+                ),
+                torch.empty(
+                    (M, self._topk), dtype=torch.int32, pin_memory=True
+                ),
+                torch.empty(
+                    (M, self._topk), dtype=torch.float32, pin_memory=True
+                ),
+                torch.empty(
+                    (M, self._K), dtype=self._c_dtype, pin_memory=True
+                ),
             )
         h_x, h_vt, h_tw, h_out = self._prefill_host_bufs
 
-        h_x[:M].copy_(x0, non_blocking=True)
-        h_vt[:M].copy_(vt0, non_blocking=True)
-        h_tw[:M].copy_(tw0, non_blocking=True)
+        if not self._prefill_pipe_enabled:
+            self._prefill_pipe_active = False
+            h_x[:M].copy_(x0, non_blocking=True)
+            h_vt[:M].copy_(vt0, non_blocking=True)
+            h_tw[:M].copy_(tw0, non_blocking=True)
 
-        self._ev_start.record(torch.cuda.current_stream(self.device0))
-    
-        with torch.cuda.device(self.vault_device), torch.cuda.stream(self._prefill_stream):
-            self._prefill_stream.wait_event(self._ev_start)
-            CHUNK = 1024
-            if self._prefill_bufs is None:
+            self._ev_start.record(cur0)
+
+            with (
+                torch.cuda.device(self.vault_device),
+                torch.cuda.stream(self._prefill_stream),
+            ):
+                self._prefill_stream.wait_event(self._ev_start)
+                CHUNK = 1024
+                if self._prefill_bufs is None:
+                    v_gate_up = torch.empty(
+                        (CHUNK * self._topk, self._N_gate),
+                        dtype=self._c_dtype,
+                        device=self.vault_device,
+                    )
+                    v_down_in = torch.empty(
+                        (CHUNK * self._topk, self._down_w),
+                        dtype=self._down_dtype,
+                        device=self.vault_device,
+                    )
+                    v_down_out = torch.empty(
+                        (CHUNK * self._topk, self._K),
+                        dtype=self._c_dtype,
+                        device=self.vault_device,
+                    )
+                    v_out = torch.empty(
+                        (CHUNK, self._K),
+                        dtype=self._c_dtype,
+                        device=self.vault_device,
+                    )
+                    self._prefill_bufs = (
+                        v_gate_up,
+                        v_down_in,
+                        v_down_out,
+                        v_out,
+                    )
+                v_gate_up, v_down_in, v_down_out, v_out = self._prefill_bufs
+
+                x_v = h_x[:M].to(self.vault_device, non_blocking=True)
+                tids_v = h_vt[:M].to(self.vault_device, non_blocking=True)
+                tw_v = h_tw[:M].to(self.vault_device, non_blocking=True)
+
+                lv1 = self.vault_slot_of_dev1[base : base + self.num_experts]
+
+                def _remap(eids):
+                    ve = (eids >= 0) & (eids < self.num_experts)
+                    se = eids.clamp(0, self.num_experts - 1).long()
+                    return torch.where(ve, lv1[se].clamp_min(0), eids)
+
+                for s in range(0, M, CHUNK):
+                    e = min(M, s + CHUNK)
+                    cm = e - s
+                    valid_m = cm * self._topk
+
+                    v_out_c = v_out[:cm]
+                    v_out_c.zero_()
+
+                    bs1 = _pick_bs(self._w13_tc, valid_m)
+                    bs2 = _pick_bs(self._w2_tc, valid_m)
+
+                    sids, eids, npad = moe_align_block_size(
+                        topk_ids=tids_v[s:e],
+                        block_size=bs1,
+                        num_experts=self.num_experts,
+                        ignore_invalid_experts=True,
+                    )[:3]
+                    eids = _remap(eids)
+
+                    _hm.humming_forward(
+                        self._w13_cfg,
+                        inputs=x_v[s:e],
+                        weight=self.pool_w13,
+                        weight_scale=self.pool_s13,
+                        outputs=v_gate_up[:valid_m],
+                        sorted_ids=sids,
+                        expert_ids=eids,
+                        num_tokens_padded=npad,
+                        top_k=self._topk,
+                        compute_config=self._compute_cfg_str,
+                        tuning_config=self._w13_tc_str,
+                        valid_shape_m=valid_m,
+                        locks=self._v_locks,
+                    )
+
+                    w2_in, w2_s, w2_s2 = _hm.may_process_input(
+                        self._w2_cfg,
+                        inputs=v_gate_up[:valid_m],
+                        outputs=v_down_in[:valid_m],
+                        **self._act_kwargs,
+                    )
+
+                    if bs2 != bs1:
+                        sids2, eids2, npad2 = moe_align_block_size(
+                            topk_ids=tids_v[s:e],
+                            block_size=bs2,
+                            num_experts=self.num_experts,
+                            ignore_invalid_experts=True,
+                        )[:3]
+                        eids2 = _remap(eids2)
+                    else:
+                        sids2, eids2, npad2 = sids, eids, npad
+
+                    _hm.humming_forward(
+                        self._w2_cfg,
+                        inputs=w2_in,
+                        weight=self.pool_w2,
+                        weight_scale=self.pool_s2,
+                        input_scale=w2_s,
+                        input_scale_2=w2_s2,
+                        outputs=v_down_out[:valid_m],
+                        sorted_ids=sids2,
+                        expert_ids=eids2,
+                        num_tokens_padded=npad2,
+                        top_k=1,
+                        compute_config=self._compute_cfg_str,
+                        tuning_config=self._w2_tc_str,
+                        valid_shape_m=valid_m,
+                        locks=self._v_locks,
+                    )
+
+                    moe_fused_mul_sum(
+                        inputs=v_down_out[:valid_m].view(
+                            cm, self._topk, self._K
+                        ),
+                        topk_weights=tw_v[s:e],
+                        topk_ids=tids_v[s:e],
+                        expert_map=None,
+                        outputs=v_out_c,
+                    )
+
+                    h_out[s:e].copy_(v_out_c, non_blocking=True)
+
+                self._ev_done.record(self._prefill_stream)
+            torch.cuda.set_stream(cur0)
+            return local_topk_ids
+
+        # W10-30: Full-duplex chunked double-buffered prefill pipeline.
+        # Moves GPU0 D2H + H2D off cur0 (so GPU0 local prepare_layer + MoE
+        # starts immediately without waiting ~3.5ms for a 24 MiB D2H) and
+        # overlaps chunk c's GPU1 compute with chunk c+1's H2D and chunk c-1's
+        # D2H->GPU0 H2D using fixed 2x1024 GPU1 staging (saves 6-30 MiB peak
+        # GPU1 VRAM vs dynamic M-token x_v allocation).
+        CHUNK = 1024
+        n_chunks = (M + CHUNK - 1) // CHUNK
+        while len(self._ev_d2h_chunks) < n_chunks:
+            self._ev_d2h_chunks.append(torch.cuda.Event())
+            self._ev_h2d_chunks.append(torch.cuda.Event())
+            self._ev_comp_chunks.append(torch.cuda.Event())
+            self._ev_vd2h_chunks.append(torch.cuda.Event())
+
+        self._ev_d0_in_ready.record(cur0)
+        x0.record_stream(self._prefill_d0_d2h_stream)
+        vt0.record_stream(self._prefill_d0_d2h_stream)
+        tw0.record_stream(self._prefill_d0_d2h_stream)
+        out.record_stream(self._prefill_d0_h2d_stream)
+        out.record_stream(cur0)
+
+        prev_used = self._prefill_pipe_used
+        # Queue chunked GPU0 -> pinned host D2H on dedicated GPU0 copy stream.
+        with torch.cuda.stream(self._prefill_d0_d2h_stream):
+            self._prefill_d0_d2h_stream.wait_event(self._ev_d0_in_ready)
+            if prev_used:
+                self._prefill_d0_d2h_stream.wait_event(self._ev_v_h2d_all_done)
+            for c in range(n_chunks):
+                s = c * CHUNK
+                e = min(M, s + CHUNK)
+                h_x[s:e].copy_(x0[s:e], non_blocking=True)
+                h_vt[s:e].copy_(vt0[s:e], non_blocking=True)
+                h_tw[s:e].copy_(tw0[s:e], non_blocking=True)
+                self._ev_d2h_chunks[c].record(self._prefill_d0_d2h_stream)
+
+        # Allocate double-buffered 2xCHUNK GPU1 staging once (saves peak VRAM
+        # vs per-call full-M x_v allocation).
+        with torch.cuda.device(self.vault_device):
+            if self._prefill_pipe_bufs is None:
                 v_gate_up = torch.empty(
-                    (CHUNK * self._topk, self._N_gate), dtype=self._c_dtype,
-                    device=self.vault_device)
+                    (CHUNK * self._topk, self._N_gate),
+                    dtype=self._c_dtype,
+                    device=self.vault_device,
+                )
                 v_down_in = torch.empty(
-                    (CHUNK * self._topk, self._down_w), dtype=self._down_dtype,
-                    device=self.vault_device)
+                    (CHUNK * self._topk, self._down_w),
+                    dtype=self._down_dtype,
+                    device=self.vault_device,
+                )
                 v_down_out = torch.empty(
-                    (CHUNK * self._topk, self._K), dtype=self._c_dtype,
-                    device=self.vault_device)
-                v_out = torch.empty(
-                    (CHUNK, self._K), dtype=self._c_dtype,
-                    device=self.vault_device)
-                self._prefill_bufs = (v_gate_up, v_down_in, v_down_out, v_out)
-            v_gate_up, v_down_in, v_down_out, v_out = self._prefill_bufs
-    
-            x_v = h_x[:M].to(self.vault_device, non_blocking=True)
-            tids_v = h_vt[:M].to(self.vault_device, non_blocking=True)
-            tw_v = h_tw[:M].to(self.vault_device, non_blocking=True)
-    
-            lv1 = self.vault_slot_of_dev1[base:base + self.num_experts]
-    
-            def _remap(eids):
+                    (CHUNK * self._topk, self._K),
+                    dtype=self._c_dtype,
+                    device=self.vault_device,
+                )
+                v_x_db = (
+                    torch.empty(
+                        (CHUNK, self._K),
+                        dtype=torch.bfloat16,
+                        device=self.vault_device,
+                    ),
+                    torch.empty(
+                        (CHUNK, self._K),
+                        dtype=torch.bfloat16,
+                        device=self.vault_device,
+                    ),
+                )
+                v_tids_db = (
+                    torch.empty(
+                        (CHUNK, self._topk),
+                        dtype=torch.int32,
+                        device=self.vault_device,
+                    ),
+                    torch.empty(
+                        (CHUNK, self._topk),
+                        dtype=torch.int32,
+                        device=self.vault_device,
+                    ),
+                )
+                v_tw_db = (
+                    torch.empty(
+                        (CHUNK, self._topk),
+                        dtype=torch.float32,
+                        device=self.vault_device,
+                    ),
+                    torch.empty(
+                        (CHUNK, self._topk),
+                        dtype=torch.float32,
+                        device=self.vault_device,
+                    ),
+                )
+                v_out_db = (
+                    torch.empty(
+                        (CHUNK, self._K),
+                        dtype=self._c_dtype,
+                        device=self.vault_device,
+                    ),
+                    torch.empty(
+                        (CHUNK, self._K),
+                        dtype=self._c_dtype,
+                        device=self.vault_device,
+                    ),
+                )
+                self._prefill_pipe_bufs = (
+                    v_gate_up,
+                    v_down_in,
+                    v_down_out,
+                    v_x_db,
+                    v_tids_db,
+                    v_tw_db,
+                    v_out_db,
+                )
+            (
+                v_gate_up,
+                v_down_in,
+                v_down_out,
+                v_x_db,
+                v_tids_db,
+                v_tw_db,
+                v_out_db,
+            ) = self._prefill_pipe_bufs
+
+            lv1 = self.vault_slot_of_dev1[base : base + self.num_experts]
+
+            def _remap_pipe(eids):
                 ve = (eids >= 0) & (eids < self.num_experts)
                 se = eids.clamp(0, self.num_experts - 1).long()
                 return torch.where(ve, lv1[se].clamp_min(0), eids)
-    
-            for s in range(0, M, CHUNK):
+
+            if prev_used:
+                self._prefill_d2h_stream.wait_event(self._ev_d0_out_ready)
+
+            for c in range(n_chunks):
+                s = c * CHUNK
                 e = min(M, s + CHUNK)
                 cm = e - s
+                slot = c & 1
                 valid_m = cm * self._topk
-    
-                v_out_c = v_out[:cm]
-                v_out_c.zero_()
-    
-                bs1 = _pick_bs(self._w13_tc, valid_m)
-                bs2 = _pick_bs(self._w2_tc, valid_m)
-    
-                sids, eids, npad = moe_align_block_size(
-                    topk_ids=tids_v[s:e], block_size=bs1,
-                    num_experts=self.num_experts,
-                    ignore_invalid_experts=True)[:3]
-                eids = _remap(eids)
-    
-                _hm.humming_forward(
-                    self._w13_cfg, inputs=x_v[s:e], weight=self.pool_w13,
-                    weight_scale=self.pool_s13, outputs=v_gate_up[:valid_m],
-                    sorted_ids=sids, expert_ids=eids,
-                    num_tokens_padded=npad, top_k=self._topk,
-                    compute_config=self._compute_cfg_str,
-                    tuning_config=self._w13_tc_str, valid_shape_m=valid_m,
-                    locks=self._v_locks)
-    
-                w2_in, w2_s, w2_s2 = _hm.may_process_input(
-                    self._w2_cfg, inputs=v_gate_up[:valid_m],
-                    outputs=v_down_in[:valid_m], **self._act_kwargs)
-    
-                if bs2 != bs1:
-                    sids2, eids2, npad2 = moe_align_block_size(
-                        topk_ids=tids_v[s:e], block_size=bs2,
+
+                # Stage 1 (GPU1 H2D): pinned host -> v_*_db[slot]
+                with torch.cuda.stream(self._prefill_h2d_stream):
+                    self._prefill_h2d_stream.wait_event(self._ev_d2h_chunks[c])
+                    if c >= 2 or prev_used:
+                        self._prefill_h2d_stream.wait_event(
+                            self._ev_in_free[slot]
+                        )
+                    v_x_db[slot][:cm].copy_(h_x[s:e], non_blocking=True)
+                    v_tids_db[slot][:cm].copy_(h_vt[s:e], non_blocking=True)
+                    v_tw_db[slot][:cm].copy_(h_tw[s:e], non_blocking=True)
+                    self._ev_h2d_chunks[c].record(self._prefill_h2d_stream)
+                    if c == n_chunks - 1:
+                        self._ev_v_h2d_all_done.record(
+                            self._prefill_h2d_stream
+                        )
+
+                # Stage 2 (GPU1 Compute): MoE on slot -> v_out_db[slot]
+                with torch.cuda.stream(self._prefill_stream):
+                    self._prefill_stream.wait_event(self._ev_h2d_chunks[c])
+                    if c >= 2 or prev_used:
+                        self._prefill_stream.wait_event(
+                            self._ev_out_free[slot]
+                        )
+                    v_x_c = v_x_db[slot][:cm]
+                    v_tids_c = v_tids_db[slot][:cm]
+                    v_tw_c = v_tw_db[slot][:cm]
+                    v_out_c = v_out_db[slot][:cm]
+                    v_out_c.zero_()
+
+                    bs1 = _pick_bs(self._w13_tc, valid_m)
+                    bs2 = _pick_bs(self._w2_tc, valid_m)
+
+                    sids, eids, npad = moe_align_block_size(
+                        topk_ids=v_tids_c,
+                        block_size=bs1,
                         num_experts=self.num_experts,
-                        ignore_invalid_experts=True)[:3]
-                    eids2 = _remap(eids2)
-                else:
-                    sids2, eids2, npad2 = sids, eids, npad
-    
-                _hm.humming_forward(
-                    self._w2_cfg, inputs=w2_in, weight=self.pool_w2,
-                    weight_scale=self.pool_s2, input_scale=w2_s,
-                    input_scale_2=w2_s2, outputs=v_down_out[:valid_m],
-                    sorted_ids=sids2, expert_ids=eids2,
-                    num_tokens_padded=npad2, top_k=1,
-                    compute_config=self._compute_cfg_str,
-                    tuning_config=self._w2_tc_str, valid_shape_m=valid_m,
-                    locks=self._v_locks)
-    
-                moe_fused_mul_sum(
-                    inputs=v_down_out[:valid_m].view(cm, self._topk, self._K),
-                    topk_weights=tw_v[s:e], topk_ids=tids_v[s:e],
-                    expert_map=None, outputs=v_out_c)
-    
-                h_out[s:e].copy_(v_out_c, non_blocking=True)
-    
-            self._ev_done.record(self._prefill_stream)
-    
+                        ignore_invalid_experts=True,
+                    )[:3]
+                    eids = _remap_pipe(eids)
+
+                    _hm.humming_forward(
+                        self._w13_cfg,
+                        inputs=v_x_c,
+                        weight=self.pool_w13,
+                        weight_scale=self.pool_s13,
+                        outputs=v_gate_up[:valid_m],
+                        sorted_ids=sids,
+                        expert_ids=eids,
+                        num_tokens_padded=npad,
+                        top_k=self._topk,
+                        compute_config=self._compute_cfg_str,
+                        tuning_config=self._w13_tc_str,
+                        valid_shape_m=valid_m,
+                        locks=self._v_locks,
+                    )
+
+                    w2_in, w2_s, w2_s2 = _hm.may_process_input(
+                        self._w2_cfg,
+                        inputs=v_gate_up[:valid_m],
+                        outputs=v_down_in[:valid_m],
+                        **self._act_kwargs,
+                    )
+
+                    if bs2 != bs1:
+                        sids2, eids2, npad2 = moe_align_block_size(
+                            topk_ids=v_tids_c,
+                            block_size=bs2,
+                            num_experts=self.num_experts,
+                            ignore_invalid_experts=True,
+                        )[:3]
+                        eids2 = _remap_pipe(eids2)
+                    else:
+                        sids2, eids2, npad2 = sids, eids, npad
+
+                    _hm.humming_forward(
+                        self._w2_cfg,
+                        inputs=w2_in,
+                        weight=self.pool_w2,
+                        weight_scale=self.pool_s2,
+                        input_scale=w2_s,
+                        input_scale_2=w2_s2,
+                        outputs=v_down_out[:valid_m],
+                        sorted_ids=sids2,
+                        expert_ids=eids2,
+                        num_tokens_padded=npad2,
+                        top_k=1,
+                        compute_config=self._compute_cfg_str,
+                        tuning_config=self._w2_tc_str,
+                        valid_shape_m=valid_m,
+                        locks=self._v_locks,
+                    )
+
+                    moe_fused_mul_sum(
+                        inputs=v_down_out[:valid_m].view(
+                            cm, self._topk, self._K
+                        ),
+                        topk_weights=v_tw_c,
+                        topk_ids=v_tids_c,
+                        expert_map=None,
+                        outputs=v_out_c,
+                    )
+
+                    self._ev_in_free[slot].record(self._prefill_stream)
+                    self._ev_comp_chunks[c].record(self._prefill_stream)
+
+                # Stage 3 (GPU1 D2H): v_out_db[slot] -> pinned host h_out[s:e]
+                with torch.cuda.stream(self._prefill_d2h_stream):
+                    self._prefill_d2h_stream.wait_event(
+                        self._ev_comp_chunks[c]
+                    )
+                    h_out[s:e].copy_(v_out_db[slot][:cm], non_blocking=True)
+                    self._ev_out_free[slot].record(self._prefill_d2h_stream)
+                    self._ev_vd2h_chunks[c].record(self._prefill_d2h_stream)
+
+        # Stage 4 (GPU0 H2D): pinned host h_out[s:e] -> _prefill_out_dev0[s:e]
+        with torch.cuda.stream(self._prefill_d0_h2d_stream):
+            if prev_used:
+                self._prefill_d0_h2d_stream.wait_event(
+                    self._ev_d0_out_consumed
+                )
+            for c in range(n_chunks):
+                s = c * CHUNK
+                e = min(M, s + CHUNK)
+                self._prefill_d0_h2d_stream.wait_event(
+                    self._ev_vd2h_chunks[c]
+                )
+                out[s:e].copy_(h_out[s:e], non_blocking=True)
+            self._ev_d0_out_ready.record(self._prefill_d0_h2d_stream)
+
+        torch.cuda.set_stream(cur0)
+        self._prefill_pipe_used = True
+        self._prefill_pipe_active = True
         return local_topk_ids
-    
+
     def finish_prefill_async(self, output: torch.Tensor, num_tokens: int) -> None:
-        torch.cuda.current_stream(self.device0).wait_event(self._ev_done)
-        self._prefill_out_dev0[:num_tokens].copy_(
-            self._prefill_host_bufs[3][:num_tokens], non_blocking=True)
-        output.add_(self._prefill_out_dev0[:num_tokens])
+        if num_tokens <= 0:
+            return
+        cur0 = torch.cuda.current_stream(self.device0)
+        if self._prefill_pipe_active:
+            cur0.wait_event(self._ev_d0_out_ready)
+            output.add_(self._prefill_out_dev0[:num_tokens])
+            self._ev_d0_out_consumed.record(cur0)
+            self._prefill_pipe_active = False
+        else:
+            cur0.wait_event(self._ev_done)
+            self._prefill_out_dev0[:num_tokens].copy_(
+                self._prefill_host_bufs[3][:num_tokens], non_blocking=True
+            )
+            output.add_(self._prefill_out_dev0[:num_tokens])
     def close(self) -> None:
         if self._closed:
             return
@@ -960,10 +1332,19 @@ class HummingRemoteVault:
         self._swap_registered = False
         self._swap_host_refs = None
         self._swap_escape_keepalive = None
-        for attr in ("pool_w13", "pool_w2", "pool_s13", "pool_s2",
-                     "vault_slot_of_dev0", "vault_slot_of_dev1",
-                     "vault_dev_seq", "_prefill_bufs",
-                     "_prefill_host_bufs", "_prefill_out_dev0"):
+        for attr in (
+            "pool_w13",
+            "pool_w2",
+            "pool_s13",
+            "pool_s2",
+            "vault_slot_of_dev0",
+            "vault_slot_of_dev1",
+            "vault_dev_seq",
+            "_prefill_bufs",
+            "_prefill_pipe_bufs",
+            "_prefill_host_bufs",
+            "_prefill_out_dev0",
+        ):
             try:
                 setattr(self, attr, None)
             except Exception:
