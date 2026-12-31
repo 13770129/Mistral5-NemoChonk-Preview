@@ -98,6 +98,21 @@ static bool use_df12_v3_gemv() {
   return !(env[0] == '0' && env[1] == '\0');
 }
 
+static bool use_df12_masked_2r() {
+  const char* env = std::getenv("VLLM_SM86_DF12_MASKED_2R");
+  if (!env || env[0] == '\0') {
+    return true;
+  }
+  const char c = env[0];
+  if (c == '0' || c == 'f' || c == 'F' || c == 'n' || c == 'N') {
+    return false;
+  }
+  if ((c == 'o' || c == 'O') && (env[1] == 'f' || env[1] == 'F')) {
+    return false;
+  }
+  return true;
+}
+
 // True iff any of the eight 4-bit nibbles in w equals 15 (0xF).
 __device__ __forceinline__ bool has_nibble_15(uint32_t w) {
   uint32_t t = w & (w >> 1);
@@ -1751,7 +1766,10 @@ __global__ void __launch_bounds__(128)
 // V3 2-rows/warp fused DF12 GEMV + ordered-int32 row_max (0 smem, 0 barriers,
 // halves x_row loads + atomicMax traffic and doubles weight MLP for M=3..8).
 // Uses decode16_contig_f32_v3 (0 spills, 72 regs @ BM=4 / 80 regs @ BM=8).
-template <int BM>
+// When HAS_MASK=true (W10-40), uses a 3-way warp-uniform branch over
+// (active0, active1): 0-active returns with 0 weight loads, 1-active loads only
+// the active row, and 2-active runs the full 2-row loop.
+template <int BM, bool HAS_MASK = false>
 __global__ void __launch_bounds__(128)
     sm86_df12_gemv_kernel_contig_v3_2r_rowmax(
         const __nv_bfloat16* __restrict__ x_bf16,
@@ -1760,23 +1778,133 @@ __global__ void __launch_bounds__(128)
         const uint16_t* __restrict__ esc_col_idx,
         const uint8_t* __restrict__ esc_exp_u8,
         __nv_bfloat16* __restrict__ out_bf16, int32_t* __restrict__ row_max_i32,
-        int M, int N, int K, int base_exp) {
+        int M, int N, int K, int base_exp,
+        const int32_t* __restrict__ mask_words = nullptr, int mask_stride = 0) {
   const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
   if (row0 >= N) {
     return;
   }
   const int row1 = row0 + 1;
   const bool has1 = (row1 < N);
+  uint32_t active0 = 0xFFFFFFFFu;
+  uint32_t active1 = has1 ? 0xFFFFFFFFu : 0u;
+  if constexpr (HAS_MASK) {
+    active0 = 0u;
+    active1 = 0u;
+    const int w_idx = row0 >> 5;
+    if (w_idx < mask_stride) {
+      // row0 is even -> row0 & 31 is in {0, 2, ..., 30}, so row0 and row1
+      // always live in the exact same 32-bit mask word.
+      const uint32_t bit0 = 1u << (row0 & 31);
+      const uint32_t bit1 = has1 ? (bit0 << 1) : 0u;
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+          const uint32_t w = static_cast<uint32_t>(
+              __ldg(&mask_words[(int64_t)m * mask_stride + w_idx]));
+          if (w & bit0) {
+            active0 |= (1u << m);
+          }
+          if (w & bit1) {
+            active1 |= (1u << m);
+          }
+        }
+      }
+    }
+    if ((active0 | active1) == 0u) {
+      return;
+    }
+  }
   const int lane = threadIdx.x & 31;
   const uint32_t base_pair =
       (static_cast<uint32_t>(base_exp) << 7) |
       (static_cast<uint32_t>(base_exp) << 23);
+
+  if constexpr (HAS_MASK) {
+    if (active0 == 0u || active1 == 0u) {
+      const int srow = (active0 != 0u) ? row0 : row1;
+      const uint32_t smask = (active0 != 0u) ? active0 : active1;
+      float acc[BM] = {0.0f};
+      const uint8_t* sm_s = sm_u8 + (int64_t)srow * K;
+      const uint8_t* ex_s = exp_nib + (int64_t)srow * (K >> 1);
+      for (int c = lane * 16; c < K; c += 512) {
+        const uint4 sm4 = ldcs_u4(sm_s + c);
+        const uint2 nib2 = ldcs_u2(ex_s + (c >> 1));
+        float2 wf[8];
+        decode16_contig_f32_v3(sm4, nib2, base_pair, wf);
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          if (m < M && ((smask >> m) & 1u)) {
+            const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
+            const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+            const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+            const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
+                                    ay.x, ay.y, ay.z, ay.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const float2 f0 = __bfloat1622float2(
+                  *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
+              const float2 f1 = __bfloat1622float2(
+                  *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
+              acc[m] += wf[i].x * f0.x;
+              acc[m] += wf[4 + i].x * f1.x;
+              acc[m] += wf[i].y * f0.y;
+              acc[m] += wf[4 + i].y * f1.y;
+            }
+          }
+        }
+      }
+      const int esc_lo = esc_row_ptr[srow];
+      const int esc_hi = esc_row_ptr[srow + 1];
+      for (int e = esc_lo + lane; e < esc_hi; e += 32) {
+        const int col = esc_col_idx[e];
+        const float w = df12_to_f32(__ldg(sm_s + col), esc_exp_u8[e]);
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          if (m < M && ((smask >> m) & 1u)) {
+            const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+            acc[m] += w * __uint_as_float(
+                              (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                              << 16);
+          }
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if ((smask >> m) & 1u) {
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
+          }
+        }
+      }
+      if (lane == 0) {
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          if (m < M && ((smask >> m) & 1u)) {
+            const __nv_bfloat16 bf = __float2bfloat16(acc[m]);
+            out_bf16[(int64_t)m * N + srow] = bf;
+            const float vf = __bfloat162float(bf);
+            if (vf == vf) {
+              const int32_t ord = float_to_ordered_int(vf);
+              if (ord > __ldcg(&row_max_i32[m])) {
+                atomicMax(&row_max_i32[m], ord);
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+  }
+
   float acc0[BM] = {0.0f};
   float acc1[BM] = {0.0f};
   const uint8_t* sm0 = sm_u8 + (int64_t)row0 * K;
   const uint8_t* ex0 = exp_nib + (int64_t)row0 * (K >> 1);
   const uint8_t* sm1 = has1 ? (sm_u8 + (int64_t)row1 * K) : sm0;
   const uint8_t* ex1 = has1 ? (exp_nib + (int64_t)row1 * (K >> 1)) : ex0;
+  const uint32_t active_any = active0 | active1;
 
   for (int c = lane * 16; c < K; c += 512) {
     const uint4 s0 = ldcs_u4(sm0 + c);
@@ -1789,26 +1917,32 @@ __global__ void __launch_bounds__(128)
     decode16_contig_f32_v3(s1, n1, base_pair, wf1);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active_any >> m) & 1u))) {
         const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
         const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
         const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
         const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
                                 ay.x, ay.y, ay.z, ay.w};
+        const bool m0 = !HAS_MASK || ((active0 >> m) & 1u);
+        const bool m1 = !HAS_MASK || ((active1 >> m) & 1u);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const float2 f0 = __bfloat1622float2(
               *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
           const float2 f1 = __bfloat1622float2(
               *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
-          acc0[m] += wf0[i].x * f0.x;
-          acc0[m] += wf0[4 + i].x * f1.x;
-          acc0[m] += wf0[i].y * f0.y;
-          acc0[m] += wf0[4 + i].y * f1.y;
-          acc1[m] += wf1[i].x * f0.x;
-          acc1[m] += wf1[4 + i].x * f1.x;
-          acc1[m] += wf1[i].y * f0.y;
-          acc1[m] += wf1[4 + i].y * f1.y;
+          if (m0) {
+            acc0[m] += wf0[i].x * f0.x;
+            acc0[m] += wf0[4 + i].x * f1.x;
+            acc0[m] += wf0[i].y * f0.y;
+            acc0[m] += wf0[4 + i].y * f1.y;
+          }
+          if (m1) {
+            acc1[m] += wf1[i].x * f0.x;
+            acc1[m] += wf1[4 + i].x * f1.x;
+            acc1[m] += wf1[i].y * f0.y;
+            acc1[m] += wf1[4 + i].y * f1.y;
+          }
         }
       }
     }
@@ -1821,7 +1955,7 @@ __global__ void __launch_bounds__(128)
     const float w = df12_to_f32(__ldg(sm0 + col), esc_exp_u8[e]);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active0 >> m) & 1u))) {
         const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
         acc0[m] += w * __uint_as_float(
                            (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
@@ -1837,7 +1971,7 @@ __global__ void __launch_bounds__(128)
       const float w = df12_to_f32(__ldg(sm1 + col), esc_exp_u8[e]);
 #pragma unroll
       for (int m = 0; m < BM; ++m) {
-        if (m < M) {
+        if (m < M && (!HAS_MASK || ((active1 >> m) & 1u))) {
           const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
           acc1[m] += w * __uint_as_float(
                              (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
@@ -1849,27 +1983,31 @@ __global__ void __launch_bounds__(128)
 
 #pragma unroll
   for (int m = 0; m < BM; ++m) {
+    if (!HAS_MASK || ((active_any >> m) & 1u)) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      acc0[m] += __shfl_down_sync(0xffffffff, acc0[m], off);
-      acc1[m] += __shfl_down_sync(0xffffffff, acc1[m], off);
+      for (int off = 16; off > 0; off >>= 1) {
+        acc0[m] += __shfl_down_sync(0xffffffff, acc0[m], off);
+        acc1[m] += __shfl_down_sync(0xffffffff, acc1[m], off);
+      }
     }
   }
 
   if (lane == 0) {
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active_any >> m) & 1u))) {
         bool has_ord = false;
         int32_t best_ord = kOrderedNegInf;
-        const __nv_bfloat16 bf0 = __float2bfloat16(acc0[m]);
-        out_bf16[(int64_t)m * N + row0] = bf0;
-        const float vf0 = __bfloat162float(bf0);
-        if (vf0 == vf0) {
-          best_ord = float_to_ordered_int(vf0);
-          has_ord = true;
+        if (!HAS_MASK || ((active0 >> m) & 1u)) {
+          const __nv_bfloat16 bf0 = __float2bfloat16(acc0[m]);
+          out_bf16[(int64_t)m * N + row0] = bf0;
+          const float vf0 = __bfloat162float(bf0);
+          if (vf0 == vf0) {
+            best_ord = float_to_ordered_int(vf0);
+            has_ord = true;
+          }
         }
-        if (has1) {
+        if (has1 && (!HAS_MASK || ((active1 >> m) & 1u))) {
           const __nv_bfloat16 bf1 = __float2bfloat16(acc1[m]);
           out_bf16[(int64_t)m * N + row1] = bf1;
           const float vf1 = __bfloat162float(bf1);
@@ -1892,8 +2030,9 @@ __global__ void __launch_bounds__(128)
 // V3 2-rows/warp fused DF12 GEMV + exact-ZE Murmur3 Gumbel argmax (0 smem,
 // 0 barriers, ZERO logits HBM write; scores row0 on lanes 0..BM-1 and row1 on
 // lanes 8..8+BM-1 in parallel, reducing via __shfl_xor_sync(..., 8) before a
-// single dirty-read atomicMax).
-template <int BM>
+// single dirty-read atomicMax). When HAS_MASK=true (W10-40), uses a 3-way
+// warp-uniform branch over (active0, active1).
+template <int BM, bool HAS_MASK = false>
 __global__ void __launch_bounds__(128)
     sm86_df12_gemv_kernel_contig_v3_2r_ze_argmax(
         const __nv_bfloat16* __restrict__ x_bf16,
@@ -1906,7 +2045,9 @@ __global__ void __launch_bounds__(128)
         const int64_t* __restrict__ seeds_ptr,
         const int32_t* __restrict__ pos_ptr,
         uint64_t* __restrict__ best_key_u64, int M, int N, int K, int base_exp,
-        uint32_t vocab_offset) {
+        uint32_t vocab_offset,
+        const int32_t* __restrict__ mask_words = nullptr,
+        int mask_stride = 0) {
   static_assert(BM <= 8, "v3_2r_ze_argmax lane mapping assumes BM <= 8");
   const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
   if (row0 >= N) {
@@ -1914,16 +2055,139 @@ __global__ void __launch_bounds__(128)
   }
   const int row1 = row0 + 1;
   const bool has1 = (row1 < N);
+  uint32_t active0 = 0xFFFFFFFFu;
+  uint32_t active1 = has1 ? 0xFFFFFFFFu : 0u;
+  if constexpr (HAS_MASK) {
+    active0 = 0u;
+    active1 = 0u;
+    const int w_idx = row0 >> 5;
+    if (w_idx < mask_stride) {
+      const uint32_t bit0 = 1u << (row0 & 31);
+      const uint32_t bit1 = has1 ? (bit0 << 1) : 0u;
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+          const uint32_t w = static_cast<uint32_t>(
+              __ldg(&mask_words[(int64_t)m * mask_stride + w_idx]));
+          if (w & bit0) {
+            active0 |= (1u << m);
+          }
+          if (w & bit1) {
+            active1 |= (1u << m);
+          }
+        }
+      }
+    }
+    if ((active0 | active1) == 0u) {
+      return;
+    }
+  }
   const int lane = threadIdx.x & 31;
   const uint32_t base_pair =
       (static_cast<uint32_t>(base_exp) << 7) |
       (static_cast<uint32_t>(base_exp) << 23);
+
+  if constexpr (HAS_MASK) {
+    if (active0 == 0u || active1 == 0u) {
+      const int srow = (active0 != 0u) ? row0 : row1;
+      const uint32_t smask = (active0 != 0u) ? active0 : active1;
+      float acc[BM] = {0.0f};
+      const uint8_t* sm_s = sm_u8 + (int64_t)srow * K;
+      const uint8_t* ex_s = exp_nib + (int64_t)srow * (K >> 1);
+      for (int c = lane * 16; c < K; c += 512) {
+        const uint4 sm4 = ldcs_u4(sm_s + c);
+        const uint2 nib2 = ldcs_u2(ex_s + (c >> 1));
+        float2 wf[8];
+        decode16_contig_f32_v3(sm4, nib2, base_pair, wf);
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          if (m < M && ((smask >> m) & 1u)) {
+            const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
+            const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+            const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+            const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
+                                    ay.x, ay.y, ay.z, ay.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const float2 f0 = __bfloat1622float2(
+                  *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
+              const float2 f1 = __bfloat1622float2(
+                  *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
+              acc[m] += wf[i].x * f0.x;
+              acc[m] += wf[4 + i].x * f1.x;
+              acc[m] += wf[i].y * f0.y;
+              acc[m] += wf[4 + i].y * f1.y;
+            }
+          }
+        }
+      }
+      const int esc_lo = esc_row_ptr[srow];
+      const int esc_hi = esc_row_ptr[srow + 1];
+      for (int e = esc_lo + lane; e < esc_hi; e += 32) {
+        const int col = esc_col_idx[e];
+        const float w = df12_to_f32(__ldg(sm_s + col), esc_exp_u8[e]);
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          if (m < M && ((smask >> m) & 1u)) {
+            const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+            acc[m] += w * __uint_as_float(
+                              (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                              << 16);
+          }
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if ((smask >> m) & 1u) {
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
+          }
+        }
+      }
+      float my_acc = 0.0f;
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if ((smask >> m) & 1u) {
+          const float v = __shfl_sync(0xffffffff, acc[m], 0);
+          if (lane == m) {
+            my_acc = v;
+          }
+        }
+      }
+      if (lane < M && ((smask >> lane) & 1u)) {
+        const uint32_t global_tok =
+            vocab_offset + static_cast<uint32_t>(srow);
+        float logit = __bfloat162float(__float2bfloat16(my_acc));
+        const int32_t req_idx = exp_idx[lane];
+        const bool valid = (req_idx >= 0);
+        const float temp = valid ? temp_ptr[req_idx] : 0.0f;
+        float score = logit;
+        if (temp != 0.0f) {
+          if (temp != 1.0f) {
+            score = __fdividef(score, temp);
+          }
+          const int64_t seed = valid ? seeds_ptr[req_idx] : 0LL;
+          const int64_t pos = static_cast<int64_t>(pos_ptr[lane]);
+          score += murmur3_gumbel32(seed, pos, global_tok);
+        }
+        const uint64_t key = pack_score_tok_key(score, global_tok);
+        if (key > __ldcg(&best_key_u64[lane])) {
+          atomicMax(reinterpret_cast<unsigned long long*>(&best_key_u64[lane]),
+                    static_cast<unsigned long long>(key));
+        }
+      }
+      return;
+    }
+  }
+
   float acc0[BM] = {0.0f};
   float acc1[BM] = {0.0f};
   const uint8_t* sm0 = sm_u8 + (int64_t)row0 * K;
   const uint8_t* ex0 = exp_nib + (int64_t)row0 * (K >> 1);
   const uint8_t* sm1 = has1 ? (sm_u8 + (int64_t)row1 * K) : sm0;
   const uint8_t* ex1 = has1 ? (exp_nib + (int64_t)row1 * (K >> 1)) : ex0;
+  const uint32_t active_any = active0 | active1;
 
   for (int c = lane * 16; c < K; c += 512) {
     const uint4 s0 = ldcs_u4(sm0 + c);
@@ -1936,26 +2200,32 @@ __global__ void __launch_bounds__(128)
     decode16_contig_f32_v3(s1, n1, base_pair, wf1);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active_any >> m) & 1u))) {
         const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
         const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
         const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
         const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
                                 ay.x, ay.y, ay.z, ay.w};
+        const bool m0 = !HAS_MASK || ((active0 >> m) & 1u);
+        const bool m1 = !HAS_MASK || ((active1 >> m) & 1u);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const float2 f0 = __bfloat1622float2(
               *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
           const float2 f1 = __bfloat1622float2(
               *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
-          acc0[m] += wf0[i].x * f0.x;
-          acc0[m] += wf0[4 + i].x * f1.x;
-          acc0[m] += wf0[i].y * f0.y;
-          acc0[m] += wf0[4 + i].y * f1.y;
-          acc1[m] += wf1[i].x * f0.x;
-          acc1[m] += wf1[4 + i].x * f1.x;
-          acc1[m] += wf1[i].y * f0.y;
-          acc1[m] += wf1[4 + i].y * f1.y;
+          if (m0) {
+            acc0[m] += wf0[i].x * f0.x;
+            acc0[m] += wf0[4 + i].x * f1.x;
+            acc0[m] += wf0[i].y * f0.y;
+            acc0[m] += wf0[4 + i].y * f1.y;
+          }
+          if (m1) {
+            acc1[m] += wf1[i].x * f0.x;
+            acc1[m] += wf1[4 + i].x * f1.x;
+            acc1[m] += wf1[i].y * f0.y;
+            acc1[m] += wf1[4 + i].y * f1.y;
+          }
         }
       }
     }
@@ -1968,7 +2238,7 @@ __global__ void __launch_bounds__(128)
     const float w = df12_to_f32(__ldg(sm0 + col), esc_exp_u8[e]);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active0 >> m) & 1u))) {
         const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
         acc0[m] += w * __uint_as_float(
                            (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
@@ -1984,7 +2254,7 @@ __global__ void __launch_bounds__(128)
       const float w = df12_to_f32(__ldg(sm1 + col), esc_exp_u8[e]);
 #pragma unroll
       for (int m = 0; m < BM; ++m) {
-        if (m < M) {
+        if (m < M && (!HAS_MASK || ((active1 >> m) & 1u))) {
           const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
           acc1[m] += w * __uint_as_float(
                              (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
@@ -1996,23 +2266,27 @@ __global__ void __launch_bounds__(128)
 
 #pragma unroll
   for (int m = 0; m < BM; ++m) {
+    if (!HAS_MASK || ((active_any >> m) & 1u)) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      acc0[m] += __shfl_down_sync(0xffffffff, acc0[m], off);
-      acc1[m] += __shfl_down_sync(0xffffffff, acc1[m], off);
+      for (int off = 16; off > 0; off >>= 1) {
+        acc0[m] += __shfl_down_sync(0xffffffff, acc0[m], off);
+        acc1[m] += __shfl_down_sync(0xffffffff, acc1[m], off);
+      }
     }
   }
 
   float my_acc = 0.0f;
 #pragma unroll
   for (int m = 0; m < BM; ++m) {
-    const float v0 = __shfl_sync(0xffffffff, acc0[m], 0);
-    if (lane == m) {
-      my_acc = v0;
-    }
-    const float v1 = __shfl_sync(0xffffffff, acc1[m], 0);
-    if (lane == 8 + m) {
-      my_acc = v1;
+    if (!HAS_MASK || ((active_any >> m) & 1u)) {
+      const float v0 = __shfl_sync(0xffffffff, acc0[m], 0);
+      if (lane == m) {
+        my_acc = v0;
+      }
+      const float v1 = __shfl_sync(0xffffffff, acc1[m], 0);
+      if (lane == 8 + m) {
+        my_acc = v1;
+      }
     }
   }
 
@@ -2020,7 +2294,10 @@ __global__ void __launch_bounds__(128)
   const int m_slot = lane & 7;
   const bool is_r1 = (lane >= 8 && lane < 16);
   const bool is_r0 = (lane < 8);
-  const bool lane_active = (m_slot < M) && (is_r0 || (is_r1 && has1));
+  const bool lane_active =
+      (m_slot < M) &&
+      ((is_r0 && (!HAS_MASK || ((active0 >> m_slot) & 1u))) ||
+       (is_r1 && has1 && (!HAS_MASK || ((active1 >> m_slot) & 1u))));
   if (lane_active) {
     const uint32_t global_tok =
         vocab_offset + static_cast<uint32_t>(is_r1 ? row1 : row0);
@@ -2040,8 +2317,11 @@ __global__ void __launch_bounds__(128)
     my_key = pack_score_tok_key(score, global_tok);
   }
   const uint64_t other_key = __shfl_xor_sync(0xffffffff, my_key, 8);
-  if (lane < M) {
-    const uint64_t win = (my_key >= other_key) ? my_key : other_key;
+  if (lane < M && (!HAS_MASK || ((active_any >> lane) & 1u))) {
+    const bool has_r0 = !HAS_MASK || ((active0 >> lane) & 1u);
+    const bool has_r1 = has1 && (!HAS_MASK || ((active1 >> lane) & 1u));
+    const uint64_t win =
+        (has_r0 && (!has_r1 || my_key >= other_key)) ? my_key : other_key;
     if (win > __ldcg(&best_key_u64[lane])) {
       atomicMax(reinterpret_cast<unsigned long long*>(&best_key_u64[lane]),
                 static_cast<unsigned long long>(win));
@@ -2355,6 +2635,7 @@ extern "C" int sm86_df12_gemv_rowmax_masked(
   const uint16_t* esc_col = static_cast<const uint16_t*>(esc_col_idx);
   const uint8_t* esc_exp = static_cast<const uint8_t*>(esc_exp_u8);
 
+  const bool masked_2r = use_df12_masked_2r();
   int base = 0;
   while (base < M) {
     const int rem = M - base;
@@ -2376,9 +2657,16 @@ extern "C" int sm86_df12_gemv_rowmax_masked(
           xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base,
           mt, mask_stride);
     } else {
-      sm86_df12_gemv_kernel_contig_v3_rowmax<8, true><<<grid, 128, 0, st>>>(
-          xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base,
-          mt, mask_stride);
+      if (masked_2r && N >= 1536) {
+        const int grid2 = (N + 7) / 8;
+        sm86_df12_gemv_kernel_contig_v3_2r_rowmax<8, true>
+            <<<grid2, 128, 0, st>>>(xt, sm, nib, esc_ptr, esc_col, esc_exp, ot,
+                                    rt, tile, N, K, exp_base, mt, mask_stride);
+      } else {
+        sm86_df12_gemv_kernel_contig_v3_rowmax<8, true><<<grid, 128, 0, st>>>(
+            xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K,
+            exp_base, mt, mask_stride);
+      }
     }
     if (cudaGetLastError() != cudaSuccess) {
       return -2;
@@ -2490,6 +2778,7 @@ extern "C" int sm86_df12_gemv_ze_argmax_masked(
   uint64_t* bkey = static_cast<uint64_t*>(best_key_u64);
   const int32_t* mw = static_cast<const int32_t*>(mask_words);
 
+  const bool masked_2r = use_df12_masked_2r();
   int base = 0;
   while (base < M) {
     const int rem = M - base;
@@ -2512,9 +2801,18 @@ extern "C" int sm86_df12_gemv_ze_argmax_masked(
           xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
           N, K, exp_base, vocab_offset, mt, mask_stride);
     } else {
-      sm86_df12_gemv_kernel_contig_v3_ze_argmax<8, true><<<grid, 128, 0, st>>>(
-          xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
-          N, K, exp_base, vocab_offset, mt, mask_stride);
+      if (masked_2r && N >= 1536) {
+        const int grid2 = (N + 7) / 8;
+        sm86_df12_gemv_kernel_contig_v3_2r_ze_argmax<8, true>
+            <<<grid2, 128, 0, st>>>(xt, sm, nib, esc_ptr, esc_col, esc_exp, et,
+                                    tptr, sptr, pt, bt, tile, N, K, exp_base,
+                                    vocab_offset, mt, mask_stride);
+      } else {
+        sm86_df12_gemv_kernel_contig_v3_ze_argmax<8, true>
+            <<<grid, 128, 0, st>>>(xt, sm, nib, esc_ptr, esc_col, esc_exp, et,
+                                   tptr, sptr, pt, bt, tile, N, K, exp_base,
+                                   vocab_offset, mt, mask_stride);
+      }
     }
     if (cudaGetLastError() != cudaSuccess) {
       return -2;

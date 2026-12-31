@@ -580,6 +580,25 @@ class SplitDF12LMHead:
         self._masked_df12_enabled = os.environ.get(
             "VLLM_SPLIT_LM_HEAD_MASKED_DF12", "1"
         ).strip().lower() not in ("0", "false", "no", "off")
+        self._masked_df12_2r_enabled = os.environ.get(
+            "VLLM_SM86_DF12_MASKED_2R", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
+        # Pre-allocated 4-slot CUDA event rings eliminate per-round
+        # cudaEventCreate/Destroy driver overhead on every decode step (W10-40).
+        self._v2_ev_ring = [
+            (
+                torch.cuda.Event(),
+                torch.cuda.Event(),
+                torch.cuda.Event(),
+                torch.cuda.Event(),
+            )
+            for _ in range(4)
+        ]
+        self._v2_ev_slot = 0
+        self._fwd_ev_ring = [
+            (torch.cuda.Event(), torch.cuda.Event()) for _ in range(4)
+        ]
+        self._fwd_ev_slot = 0
         self._forced_out_tok = torch.empty(
             (self.max_rows,), dtype=torch.int64, device=self.dev0
         )
@@ -1111,8 +1130,8 @@ class SplitDF12LMHead:
         if m == 0:
             return x2d.new_empty(*hidden_states.shape[:-1], 2 * self.half)
         cur0 = torch.cuda.current_stream(self.dev0)
-        ev_hidden = torch.cuda.Event()
-        ev_hi = torch.cuda.Event()
+        ev_hidden, ev_hi = self._fwd_ev_ring[self._fwd_ev_slot]
+        self._fwd_ev_slot = (self._fwd_ev_slot + 1) & 3
         ev_hidden.record(cur0)
         with torch.accelerator.device_index(self.dev1.index), torch.cuda.stream(
             self.stream1
@@ -1480,8 +1499,10 @@ class SplitDF12LMHead:
         st0 = cur0.cuda_stream
         st1 = self.stream1.cuda_stream
 
-        ev_input = torch.cuda.Event()
-        ev_output = torch.cuda.Event()
+        ev_input, ev_output, ev_rowmax0, ev_rowmax1 = self._v2_ev_ring[
+            self._v2_ev_slot
+        ]
+        self._v2_ev_slot = (self._v2_ev_slot + 1) & 3
 
         temp_c = (
             temperature
@@ -1568,26 +1589,33 @@ class SplitDF12LMHead:
             if self._masked_df12_enabled:
                 # For each masked half, compute batch-union words in L1 cache:
                 # - all-zero union -> skip the entire half + PCIe transfer.
-                # - for m >= 5 (BM=8), if >=65% of 32-token blocks are fully
-                #   open across the batch (e.g. JSON string literals with only
-                #   '"' and '\' masked), the 2-row/warp unfused DF12 GEMV beats
-                #   the 1-row/warp masked kernel; otherwise masked skip wins
-                #   1.1x-16.3x.
+                # - with W10-40 masked v3_2r enabled, always stay on the fused
+                #   masked kernel (zero logits HBM write); when rolled back via
+                #   VLLM_SM86_DF12_MASKED_2R=0, fall back to unfused 2r at
+                #   m >= 5 when >=65% of 32-token blocks are fully open.
                 if need_lo_mask:
                     lo_or = np.bitwise_or.reduce(lo_mask, axis=0)
                     lo_all_zero = not bool(lo_or.any())
                     if not lo_all_zero:
-                        use_masked_lo = m < 5 or (
-                            int(np.count_nonzero(~lo_or == 0)) * 100
-                            < lo_or.size * 65
+                        use_masked_lo = (
+                            self._masked_df12_2r_enabled
+                            or m < 5
+                            or (
+                                int(np.count_nonzero(~lo_or == 0)) * 100
+                                < lo_or.size * 65
+                            )
                         )
                 if need_hi_mask:
                     hi_or = np.bitwise_or.reduce(hi_mask, axis=0)
                     hi_all_zero = not bool(hi_or.any())
                     if not hi_all_zero:
-                        use_masked_hi = m < 5 or (
-                            int(np.count_nonzero(~hi_or == 0)) * 100
-                            < hi_or.size * 65
+                        use_masked_hi = (
+                            self._masked_df12_2r_enabled
+                            or m < 5
+                            or (
+                                int(np.count_nonzero(~hi_or == 0)) * 100
+                                < hi_or.size * 65
+                            )
                         )
             upload_lo = need_lo_mask and not lo_all_zero
             upload_hi = need_hi_mask and not hi_all_zero
@@ -1886,9 +1914,6 @@ class SplitDF12LMHead:
                 ev_output.record(self.stream1)
             torch.cuda.set_stream(cur0)
         else:
-            ev_rowmax0 = torch.cuda.Event()
-            ev_rowmax1 = torch.cuda.Event()
-
             # Phase 1 on GPU1 FIRST: H2D + hi GEMV (+ fused row_max) + D2H rm1.
             with torch.accelerator.device_index(
                 self.dev1.index
