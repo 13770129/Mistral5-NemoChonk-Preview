@@ -21,9 +21,10 @@ K cache is always MXFP4 (`indexer_uses_fp4`).
 import torch
 
 import vllm.envs as envs
+from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
-from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
@@ -34,6 +35,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.metadata import _indexer_decode_metadata_kernel
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from . import indexer_uses_fp4
 from .row_shard import (
@@ -55,6 +57,15 @@ _ROW_SHARD_MIN_WORK = 1 << 22
 class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     """The stock indexer metadata on the MXFP4 cache, with one decode row per
     token and no DeepGEMM schedule."""
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> AttentionCGSupport:
+        # AmpereIndexerMetadataBuilder always flattens decode tokens per row.
+        return AttentionCGSupport.ALWAYS
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

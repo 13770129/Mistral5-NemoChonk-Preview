@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -996,11 +997,33 @@ def _supports_deepseek_v4_flattened_device_query_lens(vllm_config: VllmConfig) -
     )
 
 
+def _use_sm86_native_decode() -> bool:
+    return os.environ.get(
+        "VLLM_SM86_INDEXER_NATIVE_DECODE", "1"
+    ).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _supports_sm86_native_decode(next_n: int) -> bool:
+    # On SM80/SM86/SM87 Ampere CUDA GPUs (family 80, < SM89), the indexer runs
+    # through the Triton packed FP8/BF16 decode kernels which natively score up
+    # to 16 Q rows per request in a single KV-cache pass (avoiding 4x-8x K-cache
+    # re-reads and 256-512 KiB/rd block-table flattening copies).
+    return (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(80)
+        and not current_platform.has_device_capability((8, 9))
+        and _use_sm86_native_decode()
+        and 1 <= next_n <= 16
+    )
+
+
 def _supports_native_decode(next_n: int) -> bool:
     """Whether decode can pass `next_n` Q rows per request to the kernel
     instead of flattening to one single-token row per query, which re-reads
     the KV tile once per row.
     """
+    if _supports_sm86_native_decode(next_n):
+        return True
     if not (current_platform.is_cuda() and has_deep_gemm()):
         if current_platform.is_xpu():
             return next_n == 1
@@ -1015,6 +1038,12 @@ def _supports_native_decode(next_n: int) -> bool:
 def _use_flattening(vllm_config: VllmConfig) -> bool:
     speculative_config = vllm_config.speculative_config
     next_n = 1 + vllm_config.num_speculative_tokens
+    if (
+        speculative_config is not None
+        and speculative_config.enable_adaptive_verification
+        and _supports_sm86_native_decode(next_n)
+    ):
+        return True
     return not _supports_native_decode(next_n) or (
         speculative_config is not None
         and speculative_config.enable_adaptive_verification
@@ -1999,8 +2028,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         # One query token per request, so the per-token decode block table is
         # the request block table (at the indexer kernel's page size). build()
-        # may copy it into a builder buffer, so re-derive it for this batch.
-        decode.block_table.copy_(metadata.block_table[: metadata.num_decode_tokens])
+        # may copy it into a builder buffer, so re-derive it for this batch
+        # unless decode.block_table is already a view of metadata.block_table.
+        src_block_table = metadata.block_table[: metadata.num_decode_tokens]
+        if (
+            decode.block_table.data_ptr() != src_block_table.data_ptr()
+            or decode.block_table.shape != src_block_table.shape
+            or decode.block_table.stride() != src_block_table.stride()
+        ):
+            decode.block_table.copy_(src_block_table)
         if decode.indices is not None:
             decode.indices.copy_(self.arange_buffer[: metadata.num_decode_tokens])
         if decode.per_req_decode_lens is not None:
