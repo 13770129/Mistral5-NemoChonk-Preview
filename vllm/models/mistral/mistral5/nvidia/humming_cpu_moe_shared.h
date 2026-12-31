@@ -70,10 +70,15 @@ struct alignas(64) RemoteVaultSwapState {
 
 struct alignas(64) RemoteVaultMailbox {
     volatile uint32_t doorbell;
-    uint32_t _pad0[15];
+    volatile uint32_t prequeue_active;       // 1 if launched graph spins on doorbell==prequeue_expected_seq
+    volatile uint32_t prequeue_expected_seq; // exact next 24-bit non-zero doorbell seq
+    volatile uint32_t prequeue_abort;        // host->GPU1 abort signal for prequeued graph
+    uint32_t _pad0[12];
     volatile uint32_t done;
     uint32_t vault_row_mask;  // same cache line as done; bit m iff tok_counts[m]>0
-    uint32_t _pad1[14];
+    int32_t  done_layer_idx;  // written by GPU1 BEFORE store_release_sys(&vmb->done)
+    volatile uint32_t prequeue_ack; // incremented by GPU1 when a prequeued graph aborts/skips cleanly
+    uint32_t _pad1[12];
     int32_t layer_idx;
     int32_t M;
     int32_t topk;

@@ -20,6 +20,10 @@ static_assert(offsetof(CpuMoeMailbox, miss_toks) % 16 == 0,
               "miss_toks must be 16B aligned");
 static_assert(offsetof(CpuMoeMailbox, miss_weights) % 16 == 0,
               "miss_weights must be 16B aligned");
+static_assert(offsetof(RemoteVaultMailbox, done) == 64,
+              "RemoteVaultMailbox::done must start on cache line 1");
+static_assert(offsetof(RemoteVaultMailbox, layer_idx) == 128,
+              "RemoteVaultMailbox::layer_idx must start on cache line 2");
 static_assert(offsetof(RemoteVaultMailbox, vault_topk_ids) % 16 == 0,
               "vault_topk_ids must be 16B aligned");
 static_assert(offsetof(RemoteVaultMailbox, vault_weights) % 16 == 0,
@@ -71,7 +75,7 @@ __device__ __forceinline__ uint32_t load_acquire_sys_u32(
 
 __device__ __forceinline__ float load_cv_f32(const float* ptr) {
     float val;
-    asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(val) : "l"(ptr));
+    asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(val) : "l"(ptr) : "memory");
     return val;
 }
 
@@ -88,7 +92,7 @@ __device__ __forceinline__ uint32_t load_cv_u32(
 __device__ __forceinline__ int32_t load_cv_i32(const int32_t* ptr) {
 #if __CUDA_ARCH__ >= 700
     int32_t val;
-    asm volatile("ld.global.cv.s32 %0, [%1];" : "=r"(val) : "l"(ptr));
+    asm volatile("ld.global.cv.s32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
     return val;
 #else
     return *ptr;
@@ -98,7 +102,7 @@ __device__ __forceinline__ int32_t load_cv_i32(const int32_t* ptr) {
 __device__ __forceinline__ uint16_t load_cv_u16(const uint16_t* ptr) {
 #if __CUDA_ARCH__ >= 700
     uint16_t val;
-    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(val) : "l"(ptr));
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(val) : "l"(ptr) : "memory");
     return val;
 #else
     return *ptr;
@@ -113,7 +117,8 @@ __device__ __forceinline__ uint4 load_cv_v4_u32(
     uint4 v;
     asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr));
+                 : "l"(ptr)
+                 : "memory");
     return v;
 }
 
@@ -122,7 +127,8 @@ __device__ __forceinline__ int4 load_cv_v4_s32(
     int4 v;
     asm volatile("ld.global.cv.v4.s32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr));
+                 : "l"(ptr)
+                 : "memory");
     return v;
 }
 
@@ -131,7 +137,8 @@ __device__ __forceinline__ float4 load_cv_v4_f32(
     float4 v;
     asm volatile("ld.global.cv.v4.f32 {%0,%1,%2,%3}, [%4];"
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(ptr));
+                 : "l"(ptr)
+                 : "memory");
     return v;
 }
 
@@ -1710,6 +1717,41 @@ hybrid_mul_sum_join_1cta_kernel(
     }
 }
 
+// Device-side pre-queued doorbell wait (W10-39).
+// Only invoked by tid == 0 when a GPU1 decode graph is pre-queued ahead of the
+// next layer's doorbell. Returns 0 on normal doorbell hit with matching M, or 1
+// on M mismatch / host abort / bounded watchdog timeout (graph becomes a clean
+// no-op and signals prequeue_ack without touching vmb->y_bf16 or vmb->done).
+__device__ __forceinline__ int wait_prequeue_doorbell(
+    const RemoteVaultMailbox* __restrict__ vmb,
+    int expected_M
+) {
+    if (load_acquire_sys_u32(&vmb->prequeue_active) == 0u) {
+        return 0;
+    }
+    const uint32_t expected = load_cv_u32(&vmb->prequeue_expected_seq);
+    const uint64_t t_start = clock64();
+    // ~25 ms safety watchdog on SM86 (~1.8 GHz) so GPU1 can never hang even
+    // if the host watcher dies unexpectedly.
+    constexpr uint64_t kMaxWaitCycles = 45000000ULL;
+    while (true) {
+        const uint32_t db = load_acquire_sys_u32(&vmb->doorbell);
+        if (db == expected) {
+            const int actual_m = load_cv_i32(&vmb->M);
+            return (actual_m == expected_M) ? 0 : 1;
+        }
+        if (load_acquire_sys_u32(&vmb->prequeue_abort) != 0u) {
+            return 1;
+        }
+        if (clock64() - t_start >= kMaxWaitCycles) {
+            return 1;
+        }
+#if __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
+    }
+}
+
 // Single-CTA (256 threads) CUDA-graph-capturable vault unpack kernel: loads
 // topk/weights FIRST to determine active rows, then reads ONLY active rows of
 // vmb->x_bf16 over PCIe x1 (zeroing inactive rows locally in GPU1 VRAM).
@@ -1720,11 +1762,28 @@ __global__ void vault_unpack_kernel(
     float* __restrict__ dst_weights,
     int32_t* __restrict__ dst_layer_idx,
     int32_t* __restrict__ dst_tok_counts,
+    int32_t* __restrict__ dst_skip_flag,
     int M, int topk, int K
 ) {
     __shared__ int s_tok_counts[CPU_MOE_MAX_M];
+    __shared__ int s_skip;
     const int tid = threadIdx.x;
     const int total_k = M * topk;
+    if (tid == 0) {
+        const int skip =
+            (dst_skip_flag != nullptr) ? wait_prequeue_doorbell(vmb, M) : 0;
+        s_skip = skip;
+        if (dst_skip_flag != nullptr) *dst_skip_flag = skip;
+    }
+    __syncthreads();
+    if (s_skip != 0) {
+        for (int i = tid; i < total_k; i += blockDim.x) {
+            dst_topk[i] = -1;
+        }
+        if (tid < M) dst_tok_counts[tid] = 0;
+        if (tid == 0) *dst_layer_idx = 0;
+        return;
+    }
     const bool k_aligned =
         (((reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
            reinterpret_cast<uintptr_t>(dst_topk)) & 15u) == 0 &&
@@ -1827,12 +1886,32 @@ __global__ void vault_unpack_and_align_kernel(
     int32_t* __restrict__ sorted_ids,
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ num_tokens_padded_out,
+    int32_t* __restrict__ dst_skip_flag,
     int M, int topk, int K, int num_experts, int block_size, int max_pad
 ) {
     __shared__ int s_layer_idx;
     __shared__ int s_tok_counts[CPU_MOE_MAX_M];
+    __shared__ int s_skip;
     const int tid = threadIdx.x;
     const int total_k = M * topk;
+    if (tid == 0) {
+        const int skip =
+            (dst_skip_flag != nullptr) ? wait_prequeue_doorbell(vmb, M) : 0;
+        s_skip = skip;
+        if (dst_skip_flag != nullptr) *dst_skip_flag = skip;
+    }
+    __syncthreads();
+    if (s_skip != 0) {
+        for (int i = tid; i < total_k; i += blockDim.x) {
+            dst_topk[i] = -1;
+        }
+        if (tid < M) dst_tok_counts[tid] = 0;
+        if (tid == 0) {
+            *num_tokens_padded_out = 0;
+            *dst_layer_idx = 0;
+        }
+        return;
+    }
     const bool k_aligned =
         (((reinterpret_cast<uintptr_t>(vmb->vault_topk_ids) |
            reinterpret_cast<uintptr_t>(dst_topk)) & 15u) == 0 &&
@@ -1974,10 +2053,20 @@ __global__ void vault_pack_and_signal_kernel(
     const uint16_t* __restrict__ src_y,
     const int32_t* __restrict__ tok_counts,
     RemoteVaultMailbox* __restrict__ vmb,
+    const int32_t* __restrict__ layer_idx_dev,
+    const int32_t* __restrict__ skip_flag,
     int M, int K
 ) {
     __shared__ uint32_t s_rmask;
     const int tid = threadIdx.x;
+    if (skip_flag != nullptr && *skip_flag != 0) {
+        if (tid == 0) {
+            __threadfence_system();
+            const uint32_t prev_ack = load_cv_u32(&vmb->prequeue_ack);
+            store_release_sys_u32(&vmb->prequeue_ack, prev_ack + 1u);
+        }
+        return;
+    }
     if (tid == 0) {
         uint32_t rmask = 0u;
         for (int m = 0; m < M; ++m) {
@@ -1991,6 +2080,7 @@ __global__ void vault_pack_and_signal_kernel(
     __syncthreads();
     if (tid == 0) {
         vmb->vault_row_mask = rmask;
+        vmb->done_layer_idx = (layer_idx_dev != nullptr) ? *layer_idx_dev : -1;
         __threadfence_system();
         const uint32_t cur = load_cv_u32(&vmb->doorbell);
         store_release_sys_u32(&vmb->done, cur);
@@ -2006,12 +2096,22 @@ __global__ void vault_mul_sum_pack_signal_kernel(
     const float* __restrict__ topk_weights,
     const int32_t* __restrict__ topk_ids,
     RemoteVaultMailbox* __restrict__ vmb,
+    const int32_t* __restrict__ layer_idx_dev,
+    const int32_t* __restrict__ skip_flag,
     int M, int topk, int K
 ) {
     __shared__ uint32_t s_k_mask[CPU_MOE_MAX_M];
     __shared__ float s_w[CPU_MOE_MAX_M][VAULT_MAX_TOPK];
     __shared__ uint32_t s_rmask;
     const int tid = threadIdx.x;
+    if (skip_flag != nullptr && *skip_flag != 0) {
+        if (tid == 0) {
+            __threadfence_system();
+            const uint32_t prev_ack = load_cv_u32(&vmb->prequeue_ack);
+            store_release_sys_u32(&vmb->prequeue_ack, prev_ack + 1u);
+        }
+        return;
+    }
     if (tid < M) {
         uint32_t km = 0u;
         const int base = tid * topk;
@@ -2097,6 +2197,7 @@ __global__ void vault_mul_sum_pack_signal_kernel(
     __syncthreads();
     if (tid == 0) {
         vmb->vault_row_mask = rmask;
+        vmb->done_layer_idx = (layer_idx_dev != nullptr) ? *layer_idx_dev : -1;
         __threadfence_system();
         const uint32_t cur = load_cv_u32(&vmb->doorbell);
         store_release_sys_u32(&vmb->done, cur);
@@ -2144,10 +2245,19 @@ __global__ void vault_publish_swaps_dev0_kernel(
 // thread, and a stop flag.
 static cudaGraphExec_t g_vault_exec[CPU_MOE_MAX_M + 1] = {};
 static bool g_vault_owned[CPU_MOE_MAX_M + 1] = {};
+static bool g_vault_prequeue_capable[CPU_MOE_MAX_M + 1] = {};
 static std::thread g_vault_thread;
 static std::atomic<bool> g_vault_stop{false};
 static std::atomic<int> g_vault_swap_registered{0};
 static std::atomic<int> g_vault_x_dedup_registered{0};
+static std::atomic<int> g_vault_prequeue_cancel_req{0};
+static std::atomic<int> g_vault_prequeue_in_flight{0};
+static std::atomic<uint64_t> g_vault_prequeue_abort_epoch{0};
+
+static inline uint32_t vault_next_seq24(uint32_t cur) {
+    uint32_t n = (cur + 1u) & SEQ24_MASK;
+    return (n == 0u) ? 1u : n;
+}
 
 extern "C" {
 
@@ -2429,16 +2539,43 @@ int cuda_vault_register_swap(
     return 0;
 }
 
+void cuda_vault_abort_prequeue(void* vmb_host) {
+    if (!vmb_host) return;
+    RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
+    g_vault_prequeue_abort_epoch.fetch_add(1, std::memory_order_seq_cst);
+    g_vault_prequeue_cancel_req.fetch_add(1, std::memory_order_seq_cst);
+    if (g_vault_prequeue_in_flight.load(std::memory_order_seq_cst) != 0) {
+        __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 1u, __ATOMIC_RELEASE);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        int spins = 0;
+        while (g_vault_thread.joinable() &&
+               !g_vault_stop.load(std::memory_order_relaxed) &&
+               g_vault_prequeue_in_flight.load(std::memory_order_acquire) != 0) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            if (++spins < 4096) {
+#if defined(__x86_64__)
+                _mm_pause();
+#endif
+            } else {
+                usleep(10);
+            }
+        }
+    }
+    g_vault_prequeue_cancel_req.fetch_sub(1, std::memory_order_seq_cst);
+}
+
 void cuda_vault_drain_swaps(void* vmb_host, void* vmb_dev0, void* dev0_stream,
                             int sync_dev0) {
     if (!vmb_host || !vmb_dev0) return;
+    if (sync_dev0 != 0) {
+        cudaStreamSynchronize((cudaStream_t)dev0_stream);
+    }
+    cuda_vault_abort_prequeue(vmb_host);
     RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
     if (__atomic_load_n((const uint32_t*)&vmb->swap.enabled,
                         __ATOMIC_ACQUIRE) == 0u) {
         return;
-    }
-    if (sync_dev0 != 0) {
-        cudaStreamSynchronize((cudaStream_t)dev0_stream);
     }
     const uint32_t target =
         __atomic_load_n((const uint32_t*)&vmb->swap.head, __ATOMIC_ACQUIRE);
@@ -2523,6 +2660,7 @@ int cuda_vault_end_capture(int vault_dev, void* stream, int m_slot) {
     }
     if (err == cudaSuccess && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
         g_vault_owned[m_slot] = true;
+        g_vault_prequeue_capable[m_slot] = false;
     }
     if (graph) cudaGraphDestroy(graph);
     cudaSetDevice(caller_device);
@@ -2533,6 +2671,13 @@ void cuda_vault_register_exec(int m_slot, void* graph_exec) {
     if (m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
         g_vault_exec[m_slot] = (cudaGraphExec_t)graph_exec;
         g_vault_owned[m_slot] = false;
+        g_vault_prequeue_capable[m_slot] = false;
+    }
+}
+
+void cuda_vault_register_prequeue_capable(int m_slot, int capable) {
+    if (m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        g_vault_prequeue_capable[m_slot] = (capable != 0);
     }
 }
 
@@ -2543,7 +2688,18 @@ void cuda_vault_launch_unpack(const void* vmb_dev1, void* dst_x,
     vault_unpack_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
         (const RemoteVaultMailbox*)vmb_dev1, (uint16_t*)dst_x,
         (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
-        (int32_t*)dst_tok_counts, M, topk, K);
+        (int32_t*)dst_tok_counts, nullptr, M, topk, K);
+}
+
+void cuda_vault_launch_unpack_v2(const void* vmb_dev1, void* dst_x,
+                                 void* dst_topk, void* dst_weights,
+                                 void* dst_layer_idx, void* dst_tok_counts,
+                                 void* dst_skip_flag, int M, int topk, int K,
+                                 void* stream) {
+    vault_unpack_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const RemoteVaultMailbox*)vmb_dev1, (uint16_t*)dst_x,
+        (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
+        (int32_t*)dst_tok_counts, (int32_t*)dst_skip_flag, M, topk, K);
 }
 
 void cuda_vault_launch_unpack_aligned(
@@ -2557,7 +2713,22 @@ void cuda_vault_launch_unpack_aligned(
         (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
         (int32_t*)dst_tok_counts, (const int32_t*)vault_slot_of,
         (int32_t*)sorted_ids, (int32_t*)expert_ids,
-        (int32_t*)num_tokens_padded_out,
+        (int32_t*)num_tokens_padded_out, nullptr,
+        M, topk, K, num_experts, block_size, max_pad);
+}
+
+void cuda_vault_launch_unpack_aligned_v2(
+    const void* vmb_dev1, void* dst_x, void* dst_topk, void* dst_weights,
+    void* dst_layer_idx, void* dst_tok_counts, const void* vault_slot_of,
+    void* sorted_ids, void* expert_ids, void* num_tokens_padded_out,
+    void* dst_skip_flag, int M, int topk, int K, int num_experts,
+    int block_size, int max_pad, void* stream) {
+    vault_unpack_and_align_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const RemoteVaultMailbox*)vmb_dev1, (uint16_t*)dst_x,
+        (int32_t*)dst_topk, (float*)dst_weights, (int32_t*)dst_layer_idx,
+        (int32_t*)dst_tok_counts, (const int32_t*)vault_slot_of,
+        (int32_t*)sorted_ids, (int32_t*)expert_ids,
+        (int32_t*)num_tokens_padded_out, (int32_t*)dst_skip_flag,
         M, topk, K, num_experts, block_size, max_pad);
 }
 
@@ -2588,7 +2759,19 @@ void cuda_vault_launch_pack_and_signal(const void* src_y,
                                        void* stream) {
     vault_pack_and_signal_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
         (const uint16_t*)src_y, (const int32_t*)tok_counts,
-        (RemoteVaultMailbox*)vmb_dev1, M, K);
+        (RemoteVaultMailbox*)vmb_dev1, nullptr, nullptr, M, K);
+}
+
+void cuda_vault_launch_pack_and_signal_v2(const void* src_y,
+                                          const void* tok_counts,
+                                          void* vmb_dev1,
+                                          const void* layer_idx_dev,
+                                          const void* skip_flag,
+                                          int M, int K, void* stream) {
+    vault_pack_and_signal_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const uint16_t*)src_y, (const int32_t*)tok_counts,
+        (RemoteVaultMailbox*)vmb_dev1, (const int32_t*)layer_idx_dev,
+        (const int32_t*)skip_flag, M, K);
 }
 
 void cuda_vault_launch_mul_sum_pack_and_signal(
@@ -2596,7 +2779,18 @@ void cuda_vault_launch_mul_sum_pack_and_signal(
     void* vmb_dev1, int M, int topk, int K, void* stream) {
     vault_mul_sum_pack_signal_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
         (const uint16_t*)down_output, (const float*)topk_weights,
-        (const int32_t*)topk_ids, (RemoteVaultMailbox*)vmb_dev1, M, topk, K);
+        (const int32_t*)topk_ids, (RemoteVaultMailbox*)vmb_dev1,
+        nullptr, nullptr, M, topk, K);
+}
+
+void cuda_vault_launch_mul_sum_pack_and_signal_v2(
+    const void* down_output, const void* topk_weights, const void* topk_ids,
+    void* vmb_dev1, const void* layer_idx_dev, const void* skip_flag,
+    int M, int topk, int K, void* stream) {
+    vault_mul_sum_pack_signal_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        (const uint16_t*)down_output, (const float*)topk_weights,
+        (const int32_t*)topk_ids, (RemoteVaultMailbox*)vmb_dev1,
+        (const int32_t*)layer_idx_dev, (const int32_t*)skip_flag, M, topk, K);
 }
 
 void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
@@ -2635,9 +2829,23 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
             knob_int_env("VLLM_HUMMING_VAULT_SWAP_QUIET_US", 1200);
         const int swap_cooldown_ms =
             knob_int_env("VLLM_HUMMING_VAULT_SWAP_COOLDOWN_MS", 20);
+        const bool prequeue_enabled =
+            knob_int_env("VLLM_HUMMING_VAULT_PREQUEUE", 1) > 0;
+        const int num_moe_layers =
+            knob_int_env("VLLM_HUMMING_NUM_LAYERS", 28);
+        const int prequeue_idle_abort_us =
+            knob_int_env("VLLM_HUMMING_VAULT_PREQUEUE_ABORT_US", 1000);
         uint32_t last = 0;
         uint32_t swap_launched = 0;
         uint32_t swap_completed = 0;
+        bool pq_active = false;
+        bool pq_abort_sent = false;
+        uint32_t pq_expected = 0;
+        uint32_t pq_ack_base = 0;
+        uint64_t pq_launch_epoch = 0;
+        int pq_m = 0;
+        int pq_wait_spins = 0;
+        auto pq_launch_tp = std::chrono::steady_clock::now();
         cudaStream_t swap_stream = nullptr;
         if (cudaStreamCreateWithFlags(&swap_stream, cudaStreamNonBlocking) !=
             cudaSuccess) {
@@ -2652,7 +2860,180 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
         auto last_swap_tp =
             last_doorbell_tp - std::chrono::milliseconds(swap_cooldown_ms);
         int spin = 0;
+        auto try_prequeue = [&](int m, int completed_layer,
+                                uint32_t completed_seq,
+                                uint64_t expected_epoch) {
+            if (!prequeue_enabled || m < 1 || m > CPU_MOE_MAX_M ||
+                g_vault_exec[m] == nullptr || !g_vault_prequeue_capable[m] ||
+                completed_layer < 0 ||
+                completed_layer >= num_moe_layers - 1 ||
+                g_vault_stop.load(std::memory_order_relaxed) ||
+                g_vault_prequeue_cancel_req.load(std::memory_order_seq_cst) >
+                    0 ||
+                g_vault_prequeue_abort_epoch.load(std::memory_order_seq_cst) !=
+                    expected_epoch ||
+                __atomic_load_n((const uint32_t*)&vmb->swap.drain_requested,
+                                __ATOMIC_ACQUIRE) != 0u) {
+                return;
+            }
+            const uint32_t next_s = vault_next_seq24(completed_seq);
+            pq_ack_base = __atomic_load_n(
+                (const uint32_t*)&vmb->prequeue_ack, __ATOMIC_ACQUIRE);
+            __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 0u,
+                             __ATOMIC_RELAXED);
+            __atomic_store_n((uint32_t*)&vmb->prequeue_expected_seq, next_s,
+                             __ATOMIC_RELAXED);
+            __atomic_store_n((uint32_t*)&vmb->prequeue_active, 1u,
+                             __ATOMIC_RELEASE);
+            g_vault_prequeue_in_flight.store(1, std::memory_order_seq_cst);
+            // Dekker re-check against concurrent cuda_vault_abort_prequeue().
+            if (g_vault_prequeue_cancel_req.load(std::memory_order_seq_cst) >
+                    0 ||
+                g_vault_prequeue_abort_epoch.load(std::memory_order_seq_cst) !=
+                    expected_epoch ||
+                g_vault_stop.load(std::memory_order_relaxed)) {
+                __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
+                                 __ATOMIC_RELEASE);
+                g_vault_prequeue_in_flight.store(0, std::memory_order_seq_cst);
+                return;
+            }
+            cudaError_t perr = cudaGraphLaunch(g_vault_exec[m], cuda_stream);
+            if (perr == cudaSuccess) {
+                pq_active = true;
+                pq_abort_sent = false;
+                pq_expected = next_s;
+                pq_launch_epoch = expected_epoch;
+                pq_m = m;
+                pq_wait_spins = 0;
+                pq_launch_tp = std::chrono::steady_clock::now();
+            } else {
+                __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
+                                 __ATOMIC_RELEASE);
+                g_vault_prequeue_in_flight.store(0, std::memory_order_seq_cst);
+                fprintf(stderr,
+                        "[HummingRemoteVault] prequeue launch M=%d failed: "
+                        "%s\n",
+                        m, cudaGetErrorString(perr));
+                fflush(stderr);
+            }
+        };
         while (!g_vault_stop.load(std::memory_order_relaxed)) {
+            if (pq_active) {
+                const uint32_t done_now = __atomic_load_n(
+                    (const uint32_t*)&vmb->done, __ATOMIC_ACQUIRE);
+                if (done_now == pq_expected) {
+                    const int done_layer = __atomic_load_n(
+                        (const int32_t*)&vmb->done_layer_idx, __ATOMIC_ACQUIRE);
+                    const bool suppress_requeue =
+                        pq_abort_sent ||
+                        g_vault_prequeue_abort_epoch.load(
+                            std::memory_order_seq_cst) != pq_launch_epoch;
+                    pq_active = false;
+                    pq_abort_sent = false;
+                    __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 0u,
+                                     __ATOMIC_RELAXED);
+                    __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
+                                     __ATOMIC_RELEASE);
+                    g_vault_prequeue_in_flight.store(
+                        0, std::memory_order_seq_cst);
+                    last = pq_expected;
+                    spin = 0;
+                    const auto now = std::chrono::steady_clock::now();
+                    last_doorbell_tp = now;
+                    if (spin_ms > 0) {
+                        last_active = now;
+                        spinning = true;
+                        spin_pauses = 0;
+                    }
+                    if (debug && dbg_cnt < 8) {
+                        fprintf(stderr,
+                                "[HummingRemoteVault] prequeue HIT seq=%u "
+                                "M=%d layer=%d\n",
+                                last, pq_m, done_layer);
+                        fflush(stderr);
+                        ++dbg_cnt;
+                    }
+                    while (swap_completed != swap_launched) {
+                        const int idx = static_cast<int>(
+                            swap_completed & VAULT_SWAP_RING_MASK);
+                        if (cudaEventQuery(swap_events[idx]) != cudaSuccess) {
+                            break;
+                        }
+                        ++swap_completed;
+                        __atomic_store_n((uint32_t*)&vmb->swap.completed,
+                                         swap_completed, __ATOMIC_RELEASE);
+                    }
+                    if (!suppress_requeue) {
+                        try_prequeue(pq_m, done_layer, last, pq_launch_epoch);
+                    }
+                    continue;
+                }
+                const uint32_t ack_now = __atomic_load_n(
+                    (const uint32_t*)&vmb->prequeue_ack, __ATOMIC_ACQUIRE);
+                if (ack_now != pq_ack_base) {
+                    pq_active = false;
+                    pq_abort_sent = false;
+                    __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 0u,
+                                     __ATOMIC_RELAXED);
+                    __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
+                                     __ATOMIC_RELEASE);
+                    g_vault_prequeue_in_flight.store(
+                        0, std::memory_order_seq_cst);
+                    continue;
+                }
+                if (!pq_abort_sent) {
+                    const bool need_abort =
+                        g_vault_prequeue_cancel_req.load(
+                            std::memory_order_acquire) > 0 ||
+                        g_vault_prequeue_abort_epoch.load(
+                            std::memory_order_acquire) != pq_launch_epoch ||
+                        __atomic_load_n(
+                            (const uint32_t*)&vmb->swap.drain_requested,
+                            __ATOMIC_ACQUIRE) != 0u ||
+                        ((pq_wait_spins >= 8192 || (pq_wait_spins & 63) == 63) &&
+                         std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - pq_launch_tp)
+                                 .count() >= prequeue_idle_abort_us);
+                    if (need_abort) {
+                        __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 1u,
+                                         __ATOMIC_RELEASE);
+                        pq_abort_sent = true;
+                    }
+                }
+                if (++pq_wait_spins < 8192) {
+#if defined(__x86_64__)
+                    _mm_pause();
+#endif
+                } else {
+                    if ((pq_wait_spins & 1023) == 0) {
+                        cudaError_t q = cudaStreamQuery(cuda_stream);
+                        if (q != cudaErrorNotReady) {
+                            // Stream finished or errored; re-check done/ack.
+                            if (__atomic_load_n((const uint32_t*)&vmb->done,
+                                                __ATOMIC_ACQUIRE) ==
+                                pq_expected) {
+                                continue;
+                            }
+                            if (__atomic_load_n(
+                                    (const uint32_t*)&vmb->prequeue_ack,
+                                    __ATOMIC_ACQUIRE) != pq_ack_base) {
+                                continue;
+                            }
+                            pq_active = false;
+                            pq_abort_sent = false;
+                            __atomic_store_n((uint32_t*)&vmb->prequeue_abort,
+                                             0u, __ATOMIC_RELAXED);
+                            __atomic_store_n((uint32_t*)&vmb->prequeue_active,
+                                             0u, __ATOMIC_RELEASE);
+                            g_vault_prequeue_in_flight.store(
+                                0, std::memory_order_seq_cst);
+                            continue;
+                        }
+                    }
+                    usleep(10);
+                }
+                continue;
+            }
             const uint32_t cur = __atomic_load_n(
                 (const uint32_t*)&vmb->doorbell, __ATOMIC_ACQUIRE);
             if (cur != last) {
@@ -2666,17 +3047,26 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                     spin_pauses = 0;
                 }
                 const int m = vmb->M;
+                const int req_layer = vmb->layer_idx;
+                const uint64_t launch_epoch =
+                    g_vault_prequeue_abort_epoch.load(
+                        std::memory_order_seq_cst);
                 if (debug && dbg_cnt < 8) {
                     fprintf(stderr,
                             "[HummingRemoteVault] doorbell=%u M=%d layer=%d "
                             "routes=%d\n",
-                            cur, vmb->M, vmb->layer_idx,
+                            cur, vmb->M, req_layer,
                             vmb->n_vault_routes);
                     fflush(stderr);
                     ++dbg_cnt;
                 }
+                bool launched_ok = false;
                 if (m >= 0 && m <= CPU_MOE_MAX_M &&
                     g_vault_exec[m] != nullptr) {
+                    __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 0u,
+                                     __ATOMIC_RELAXED);
+                    __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
+                                     __ATOMIC_RELEASE);
                     cudaError_t err = cudaGraphLaunch(
                         g_vault_exec[m], cuda_stream);
                     if (err == cudaSuccess) {
@@ -2691,6 +3081,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                             if (__atomic_load_n(
                                     (const uint32_t*)&vmb->done,
                                     __ATOMIC_ACQUIRE) == cur) {
+                                launched_ok = true;
                                 break;
                             }
                             if (++poll_spins < 8192) {
@@ -2728,7 +3119,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                         fprintf(stderr,
                                 "[HummingRemoteVault] M=%d layer=%d failed: "
                                 "%s\n",
-                                m, vmb->layer_idx,
+                                m, req_layer,
                                 cudaGetErrorString(err));
                         fflush(stderr);
                         __atomic_store_n((uint32_t*)&vmb->done, cur,
@@ -2750,6 +3141,11 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                     __atomic_store_n(
                         (uint32_t*)&vmb->swap.completed,
                         swap_completed, __ATOMIC_RELEASE);
+                }
+                if (launched_ok &&
+                    g_vault_prequeue_abort_epoch.load(
+                        std::memory_order_seq_cst) == launch_epoch) {
+                    try_prequeue(m, req_layer, cur, launch_epoch);
                 }
             } else {
                 // Non-blocking poll of any completed in-flight GPU1 swaps.
@@ -2904,6 +3300,12 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
 #endif
             }
         }
+        // If a prequeued graph is still spinning on GPU1 at stop time, signal
+        // abort before draining streams so teardown completes immediately.
+        if (pq_active) {
+            __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 1u,
+                             __ATOMIC_RELEASE);
+        }
         // Bounded non-blocking drain of in-flight GPU1 work before tearing
         // down events, swap_stream, g_vault_exec, and pinned vmb_host.
         const auto exit_deadline =
@@ -2917,6 +3319,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
             }
             usleep(100);
         }
+        g_vault_prequeue_in_flight.store(0, std::memory_order_seq_cst);
         for (int i = 0; i < VAULT_SWAP_RING_CAP; ++i) {
             if (swap_events[i] != nullptr) cudaEventDestroy(swap_events[i]);
         }
@@ -2930,12 +3333,14 @@ void cuda_vault_watcher_stop() {
     g_vault_swap_registered.store(0, std::memory_order_release);
     g_vault_stop.store(true, std::memory_order_relaxed);
     if (g_vault_thread.joinable()) g_vault_thread.join();
+    g_vault_prequeue_in_flight.store(0, std::memory_order_seq_cst);
     for (int i = 0; i <= CPU_MOE_MAX_M; ++i) {
         if (g_vault_exec[i] != nullptr) {
             if (g_vault_owned[i]) cudaGraphExecDestroy(g_vault_exec[i]);
             g_vault_exec[i] = nullptr;
             g_vault_owned[i] = false;
         }
+        g_vault_prequeue_capable[i] = false;
     }
 }
 

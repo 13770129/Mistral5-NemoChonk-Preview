@@ -79,6 +79,21 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.cuda_vault_launch_unpack.restype = None
 
+    lib.cuda_vault_launch_unpack_v2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_unpack_v2.restype = None
+
     lib.cuda_vault_launch_unpack_aligned.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -99,6 +114,28 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,
     ]
     lib.cuda_vault_launch_unpack_aligned.restype = None
+
+    lib.cuda_vault_launch_unpack_aligned_v2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_unpack_aligned_v2.restype = None
 
     lib.cuda_vault_launch_remap_eids.argtypes = [
         ctypes.c_void_p,
@@ -131,6 +168,18 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.cuda_vault_launch_pack_and_signal.restype = None
 
+    lib.cuda_vault_launch_pack_and_signal_v2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_pack_and_signal_v2.restype = None
+
     lib.cuda_vault_launch_mul_sum_pack_and_signal.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -142,6 +191,20 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,
     ]
     lib.cuda_vault_launch_mul_sum_pack_and_signal.restype = None
+
+    lib.cuda_vault_launch_mul_sum_pack_and_signal_v2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_mul_sum_pack_and_signal_v2.restype = None
 
     lib.cuda_vault_watcher_start.argtypes = [
         ctypes.c_void_p,
@@ -158,6 +221,15 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,
     ]
     lib.cuda_vault_register_exec.restype = None
+
+    lib.cuda_vault_register_prequeue_capable.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.cuda_vault_register_prequeue_capable.restype = None
+
+    lib.cuda_vault_abort_prequeue.argtypes = [ctypes.c_void_p]
+    lib.cuda_vault_abort_prequeue.restype = None
 
     lib.cuda_vault_register_swap.argtypes = [
         ctypes.c_void_p,
@@ -542,11 +614,13 @@ class HummingRemoteVault:
                 (max_valid_m,), dtype=torch.int32, device=self.vault_device)
             v_num_padded_shared = torch.zeros(
                 (1,), dtype=torch.int32, device=self.vault_device)
+            v_skip_flag_shared = torch.zeros(
+                (1,), dtype=torch.int32, device=self.vault_device)
             self._shared_graph_pool = (
                 v_x_max, v_topk_max, v_weights_max, v_layer_idx_shared,
                 v_tok_counts_max, v_gate_up_max, v_down_in_max,
                 v_down_out_max, v_out_max, v_sorted_ids_max,
-                v_expert_ids_max, v_num_padded_shared)
+                v_expert_ids_max, v_num_padded_shared, v_skip_flag_shared)
 
             for M in range(1, max_m + 1):
                 valid_m = M * topk
@@ -579,21 +653,23 @@ class HummingRemoteVault:
                     cur_stream = int(torch.cuda.current_stream(
                         self.vault_device).cuda_stream)
                     if use_fused_align:
-                        self.lib.cuda_vault_launch_unpack_aligned(
+                        self.lib.cuda_vault_launch_unpack_aligned_v2(
                             self.vmb_dev1, v_x.data_ptr(), v_topk.data_ptr(),
                             v_weights.data_ptr(), v_layer_idx.data_ptr(),
                             v_tok_counts.data_ptr(),
                             self.vault_slot_of_dev1.data_ptr(),
                             v_sorted_ids.data_ptr(), v_expert_ids.data_ptr(),
-                            v_num_padded.data_ptr(), M, topk, K,
+                            v_num_padded.data_ptr(),
+                            v_skip_flag_shared.data_ptr(), M, topk, K,
                             self.num_experts, bs1, max_pad, cur_stream)
                         sorted_ids, expert_ids, num_padded = (
                             v_sorted_ids, v_expert_ids, v_num_padded)
                     else:
-                        self.lib.cuda_vault_launch_unpack(
+                        self.lib.cuda_vault_launch_unpack_v2(
                             self.vmb_dev1, v_x.data_ptr(), v_topk.data_ptr(),
                             v_weights.data_ptr(), v_layer_idx.data_ptr(),
-                            v_tok_counts.data_ptr(), M, topk, K,
+                            v_tok_counts.data_ptr(),
+                            v_skip_flag_shared.data_ptr(), M, topk, K,
                             cur_stream)
                         (sorted_ids, expert_ids, num_padded) = (
                             moe_align_block_size(
@@ -679,11 +755,13 @@ class HummingRemoteVault:
                         and v_topk.dtype == torch.int32
                     )
                     if use_fused_epilogue:
-                        self.lib.cuda_vault_launch_mul_sum_pack_and_signal(
+                        self.lib.cuda_vault_launch_mul_sum_pack_and_signal_v2(
                             v_down_out.data_ptr(),
                             v_weights.data_ptr(),
                             v_topk.data_ptr(),
                             self.vmb_dev1,
+                            v_layer_idx.data_ptr(),
+                            v_skip_flag_shared.data_ptr(),
                             M,
                             topk,
                             K,
@@ -694,9 +772,10 @@ class HummingRemoteVault:
                             inputs=v_down_out.view(M, topk, K),
                             topk_weights=v_weights, topk_ids=v_topk,
                             expert_map=None, outputs=v_out)
-                        self.lib.cuda_vault_launch_pack_and_signal(
+                        self.lib.cuda_vault_launch_pack_and_signal_v2(
                             v_out.data_ptr(), v_tok_counts.data_ptr(),
-                            self.vmb_dev1, M, K, cur_stream)
+                            self.vmb_dev1, v_layer_idx.data_ptr(),
+                            v_skip_flag_shared.data_ptr(), M, K, cur_stream)
 
                 # Warm up on the external stream; the third execution is
                 # captured into the per-M graph.
@@ -710,6 +789,7 @@ class HummingRemoteVault:
                 self._graphs[M] = g
                 self.lib.cuda_vault_register_exec(
                     M, int(g.raw_cuda_graph_exec()))
+                self.lib.cuda_vault_register_prequeue_capable(M, 1)
 
     def register_swap_sources(
         self,
@@ -830,6 +910,13 @@ class HummingRemoteVault:
         from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
 
         self.drain_swaps(sync_dev0=(layer_idx == 0))
+        if (
+            layer_idx == 0
+            and not getattr(self, "_swap_registered", False)
+            and getattr(self, "vmb_host", None)
+        ):
+            torch.cuda.current_stream(self.device0).synchronize()
+            self.lib.cuda_vault_abort_prequeue(self.vmb_host)
         base = layer_idx * self.num_experts
         lv0 = self.vault_slot_of_dev0[base:base + self.num_experts]
         valid = (topk_ids >= 0) & (topk_ids < self.num_experts)
