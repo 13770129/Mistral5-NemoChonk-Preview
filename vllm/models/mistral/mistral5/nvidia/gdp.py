@@ -71,13 +71,32 @@ from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
 )
+from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
+    chunk_gated_delta_rule_fwd_h,
+)
+from vllm.third_party.flash_linear_attention.ops.chunk_o import (
+    chunk_fwd_o_householder,
+)
+from vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt import (
+    chunk_scaled_dot_kkt_fwd,
+)
+from vllm.third_party.flash_linear_attention.ops.cumsum import (
+    chunk_local_cumsum_householder_scalar,
+)
+from vllm.third_party.flash_linear_attention.ops.index import (
+    prepare_chunk_indices,
+    prepare_chunk_offsets,
+)
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
     _LAYER_NORM_FWD_KERNEL,
 )
+from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
 from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
 )
+from vllm.third_party.flash_linear_attention.ops.wy_fast import recompute_w_u_fwd
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -164,6 +183,248 @@ def _householder_step_offsets(
     return cu_seqlens * num_householder
 
 
+def _sm86_gdn_u3_fast_prefill_enabled() -> bool:
+    return os.getenv("VLLM_SM86_GDN_U3_FAST_PREFILL", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+
+
+@triton.jit(do_not_specialize=["T"])
+def _gdn_householder_l2norm_qk_kernel(
+    q_ptr,
+    k_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    T,
+    q_st,
+    q_sh,
+    k_st,
+    k_sh,
+    k_su,
+    eps,
+    Hg: tl.constexpr,
+    U: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    BT_TOK: tl.constexpr,
+):
+    """Single-pass strided read of `q` `[T, Hg, K]` and `k` `[T, Hg, U, K]`
+    with exact `rsqrt(sum(x^2) + eps)` L2-norm, writing contiguous unexpanded
+    `q_out` `[1, T, Hg, K]` and expanded `k_out` `[1, T*U, Hg, K]`."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
+    o_t = pid_t * BT_TOK + tl.arange(0, BT_TOK)
+    m_t = o_t < T
+    o_k = tl.arange(0, BK)
+    m_k = o_k < K
+    mask = m_t[:, None] & m_k[None, :]
+
+    pq = q_ptr + o_t[:, None] * q_st + i_h * q_sh + o_k[None, :]
+    xq = tl.load(pq, mask=mask, other=0.0).to(tl.float32)
+    sq = tl.sum(tl.where(m_t[:, None], xq * xq, 0.0), axis=1)[:, None]
+    rq = tl.rsqrt(sq + eps)
+    pq_out = q_out_ptr + (o_t[:, None] * Hg + i_h) * K + o_k[None, :]
+    tl.store(pq_out, xq * rq, mask=mask)
+
+    for u in tl.static_range(U):
+        pk = k_ptr + o_t[:, None] * k_st + i_h * k_sh + u * k_su + o_k[None, :]
+        xk = tl.load(pk, mask=mask, other=0.0).to(tl.float32)
+        sk = tl.sum(tl.where(m_t[:, None], xk * xk, 0.0), axis=1)[:, None]
+        rk = tl.rsqrt(sk + eps)
+        pk_out = k_out_ptr + ((o_t[:, None] * U + u) * Hg + i_h) * K + o_k[None, :]
+        tl.store(pk_out, xk * rk, mask=mask)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _gdn_householder_pack_v_beta_kernel(
+    v_ptr,
+    b_ptr,
+    v_out_ptr,
+    b_out_ptr,
+    T,
+    v_st,
+    v_sh,
+    v_su,
+    b_st,
+    b_sh,
+    b_su,
+    H: tl.constexpr,
+    U: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    BT_TOK: tl.constexpr,
+):
+    """Single-pass strided pack of `v` `[T, H, U, V]` and `beta` `[T, H, U]`
+    into contiguous `[1, T*U, H, V]` and `[1, T*U, H]`."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
+    o_t = pid_t * BT_TOK + tl.arange(0, BT_TOK)
+    m_t = o_t < T
+    o_v = tl.arange(0, BV)
+    m_v = o_v < V
+    mask_v = m_t[:, None] & m_v[None, :]
+
+    for u in tl.static_range(U):
+        pv = v_ptr + o_t[:, None] * v_st + i_h * v_sh + u * v_su + o_v[None, :]
+        xv = tl.load(pv, mask=mask_v, other=0.0)
+        pv_out = v_out_ptr + ((o_t[:, None] * U + u) * H + i_h) * V + o_v[None, :]
+        tl.store(pv_out, xv, mask=mask_v)
+
+        pb = b_ptr + o_t * b_st + i_h * b_sh + u * b_su
+        xb = tl.load(pb, mask=m_t, other=0.0)
+        pb_out = b_out_ptr + (o_t * U + u) * H + i_h
+        tl.store(pb_out, xb, mask=m_t)
+
+
+@torch.compiler.disable
+def _gated_delta_net_prefill_householder_fast(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Native Householder-aware FLA prefill (W10-19):
+    - Eliminates `expanded_q` and `expanded_g` (66.7% zeros at U=3)
+    - Fuses strided Q/K L2-norm + K transpose and V/beta transpose
+    - Computes only `s % U == U - 1` query rows in `chunk_fwd_o_householder`
+      (`BQ=32` vs `BT=64`) directly into unexpanded `out` `[T, H, V]`
+    - Preserves `BT=64` recurrence boundaries so `h`, `v_new`, `final_state`
+      are bit-identical to the legacy expanded path."""
+    with torch.accelerator.device_index(q.device.index):
+        num_tokens, Hg, K = q.shape
+        num_householder = k.shape[2]
+        H, V = v.shape[1], v.shape[3]
+        T_step = num_tokens * num_householder
+
+        q_norm = torch.empty((1, num_tokens, Hg, K), device=q.device, dtype=q.dtype)
+        k_norm = torch.empty((1, T_step, Hg, K), device=k.device, dtype=k.dtype)
+        BK = triton.next_power_of_2(K)
+        BT_TOK = 8
+        _gdn_householder_l2norm_qk_kernel[(triton.cdiv(num_tokens, BT_TOK), Hg)](
+            q,
+            k,
+            q_norm,
+            k_norm,
+            T=num_tokens,
+            q_st=q.stride(0),
+            q_sh=q.stride(1),
+            k_st=k.stride(0),
+            k_sh=k.stride(1),
+            k_su=k.stride(2),
+            eps=1e-6,
+            Hg=Hg,
+            U=num_householder,
+            K=K,
+            BK=BK,
+            BT_TOK=BT_TOK,
+            num_warps=4,
+        )
+
+        v_exp = torch.empty((1, T_step, H, V), device=v.device, dtype=v.dtype)
+        beta_exp = torch.empty((1, T_step, H), device=beta.device, dtype=beta.dtype)
+        BV = triton.next_power_of_2(V)
+        _gdn_householder_pack_v_beta_kernel[(triton.cdiv(num_tokens, BT_TOK), H)](
+            v,
+            beta,
+            v_exp,
+            beta_exp,
+            T=num_tokens,
+            v_st=v.stride(0),
+            v_sh=v.stride(1),
+            v_su=v.stride(2),
+            b_st=beta.stride(0),
+            b_sh=beta.stride(1),
+            b_su=beta.stride(2),
+            H=H,
+            U=num_householder,
+            V=V,
+            BV=BV,
+            BT_TOK=BT_TOK,
+            num_warps=4,
+        )
+
+        step_cu_seqlens = _householder_step_offsets(cu_seqlens, num_householder)
+        chunk_indices = prepare_chunk_indices(step_cu_seqlens, FLA_CHUNK_SIZE)
+        chunk_offsets = prepare_chunk_offsets(step_cu_seqlens, FLA_CHUNK_SIZE)
+
+        g_cumsum = chunk_local_cumsum_householder_scalar(
+            g,
+            num_householder=num_householder,
+            chunk_size=FLA_CHUNK_SIZE,
+            cu_seqlens=step_cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=torch.float32,
+        )
+        A = chunk_scaled_dot_kkt_fwd(
+            k=k_norm,
+            beta=beta_exp,
+            g=g_cumsum,
+            cu_seqlens=step_cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=torch.float32,
+        )
+        A = solve_tril(
+            A=A,
+            cu_seqlens=step_cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=k_norm.dtype,
+        )
+        w, u = recompute_w_u_fwd(
+            k=k_norm,
+            v=v_exp,
+            beta=beta_exp,
+            A=A,
+            g_cumsum=g_cumsum,
+            cu_seqlens=step_cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+            k=k_norm,
+            w=w,
+            u=u,
+            g=g_cumsum,
+            initial_state=initial_state.contiguous(),
+            output_final_state=True,
+            cu_seqlens=step_cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
+        )
+        assert final_state is not None, "GDN kernel did not return its final state"
+        core_out = (
+            out
+            if (
+                out is not None
+                and out.is_contiguous()
+                and out.dtype == q.dtype
+                and out.device == q.device
+                and out.shape == (num_tokens, H, V)
+            )
+            else None
+        )
+        o = chunk_fwd_o_householder(
+            q=q_norm,
+            k=k_norm,
+            v=v_new,
+            h=h,
+            num_householder=num_householder,
+            g=g_cumsum,
+            scale=K**-0.5,
+            cu_seqlens=step_cu_seqlens,
+            chunk_indices=chunk_indices,
+            core_attn_out=core_out,
+        )
+        if out is not None and core_out is None:
+            out.copy_(o[0])
+            return out, final_state
+        return o[0], final_state
+
+
 def gated_delta_net_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -172,6 +433,7 @@ def gated_delta_net_prefill(
     beta: torch.Tensor,
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gated DeltaNet over packed sequences: each token applies its decay, then
     its num_householder delta-rule updates, then reads the state with q.
@@ -187,6 +449,7 @@ def gated_delta_net_prefill(
         beta: [tokens, value_heads, num_householder] update strengths.
         initial_state: [sequences, value_heads, value_dim, key_dim].
         cu_seqlens: [sequences + 1] token offsets of the sequences.
+        out: optional contiguous `[tokens, value_heads, value_dim]` output buffer.
 
     Returns:
         The outputs, [tokens, value_heads, value_dim], and the final states,
@@ -194,6 +457,36 @@ def gated_delta_net_prefill(
 
     """
     num_householder = k.shape[2]
+    if (
+        _sm86_gdn_u3_fast_prefill_enabled()
+        and not torch.is_grad_enabled()
+        and num_householder >= 2
+        and q.shape[0] > 0
+        and q.is_cuda
+        and k.is_cuda
+        and v.is_cuda
+        and g.is_cuda
+        and beta.is_cuda
+        and initial_state.is_cuda
+        and cu_seqlens.is_cuda
+        and q.dtype == k.dtype == v.dtype
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.stride(-1) == 1
+        and k.stride(-1) == 1
+        and v.stride(-1) == 1
+        and q.shape[-1] <= 256
+        and triton.next_power_of_2(v.shape[-1]) <= 512
+    ):
+        return _gated_delta_net_prefill_householder_fast(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            out=out,
+        )
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
     output, final_state = chunk_gated_delta_rule(
         q=q,
@@ -207,7 +500,11 @@ def gated_delta_net_prefill(
         use_qk_l2norm_in_kernel=True,
     )
     assert final_state is not None, "GDN kernel did not return its final state"
-    return output[0].unflatten(0, (-1, num_householder))[:, -1], final_state
+    res = output[0].unflatten(0, (-1, num_householder))[:, -1]
+    if out is not None:
+        out.copy_(res)
+        return out, final_state
+    return res, final_state
 
 
 @tensor_cache
@@ -1676,6 +1973,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 for t0, t1, cu_seqlens, chunk_state_indices in _gdn_prefill_chunk_plan(
                     prefill_starts, prefill_starts_cpu, prefill_indices
                 ):
+                    piece_dst = output[num_decode_tokens + t0 : num_decode_tokens + t1]
                     piece_out, final_state = gated_delta_net_prefill(
                         q[num_decode_tokens + t0 : num_decode_tokens + t1],
                         k[num_decode_tokens + t0 : num_decode_tokens + t1],
@@ -1684,14 +1982,15 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                         beta[t0:t1],
                         ssm_state[chunk_state_indices],
                         cu_seqlens,
+                        out=piece_dst,
                     )
-                    output[num_decode_tokens + t0 : num_decode_tokens + t1].copy_(
-                        piece_out
-                    )
+                    if piece_out.data_ptr() != piece_dst.data_ptr():
+                        piece_dst.copy_(piece_out)
                     ssm_state[chunk_state_indices] = final_state.to(ssm_state.dtype)
             else:
                 initial_state = ssm_state[prefill_indices]
                 initial_state[~prefill_has_state] = 0
+                prefill_dst = output[num_decode_tokens:]
                 prefill_output, final_state = gated_delta_net_prefill(
                     q[num_decode_tokens:],
                     k[num_decode_tokens:],
@@ -1700,8 +1999,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                     beta,
                     initial_state,
                     prefill_starts,
+                    out=prefill_dst,
                 )
-                output[num_decode_tokens:] = prefill_output
+                if prefill_output.data_ptr() != prefill_dst.data_ptr():
+                    prefill_dst.copy_(prefill_output)
                 ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
 
     def forward(
