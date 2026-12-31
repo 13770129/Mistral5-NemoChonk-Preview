@@ -829,7 +829,25 @@ def _sparse_attn_indexer_bf16(
                 from vllm.models.mistral.mistral5.nvidia.bf16_indexer_triton import (
                     triton_fp8_paged_mqa_logits,
                 )
-                _max_mb = int(os.environ.get("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "64"))
+                _req_mb = int(os.environ.get("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "64"))
+
+                def _resolve_eff_logits_mb(req_mb: int = _req_mb) -> int:
+                    eff = max(16, req_mb)
+                    if (
+                        eff > 64
+                        and q.is_cuda
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        free_b, _ = torch.accelerator.get_memory_info(q.device)
+                        cached_b = max(
+                            0,
+                            torch.accelerator.memory_reserved(q.device)
+                            - torch.accelerator.memory_allocated(q.device),
+                        )
+                        avail_mb = max(0, (free_b + cached_b - (384 << 20)) >> 20)
+                        eff = max(64, min(eff, avail_mb))
+                    return eff
+
                 if num_seqs == 1:
                     # Single-sequence fast path: zero .item() / torch.nonzero host syncs.
                     slen = int(chunk.local_total_seq_lens)
@@ -847,6 +865,7 @@ def _sparse_attn_indexer_bf16(
                             out_slice[:, :k_eff] = torch.where(
                                 rng < row_lens_full, rng, -1)
                             continue
+                        _max_mb = _resolve_eff_logits_mb()
                         row_step = max(1 if slen > 262144 else 16,
                                        min(1024, (_max_mb * 1024 * 1024) // max(slen * 4, 1)))
                         all_row_lens = (cu_ke - cu_ks).to(torch.int32)
@@ -859,12 +878,18 @@ def _sparse_attn_indexer_bf16(
                             if use_topk_per_row
                             else None
                         )
+                        logits_buf = torch.empty(
+                            (min(row_step, n_rows), slen),
+                            dtype=torch.float32,
+                            device=q.device,
+                        )
                         for r0 in range(0, n_rows, row_step):
                             r1 = min(r0 + row_step, n_rows)
+                            nr = r1 - r0
                             q_sub = q_slice[r0:r1].unsqueeze(0)
                             w_sub = w_slice[r0:r1].unsqueeze(0)
                             row_lens = all_row_lens[r0:r1].unsqueeze(0)
-                            logits = triton_fp8_paged_mqa_logits(
+                            logits_sub = triton_fp8_paged_mqa_logits(
                                 q_sub,
                                 kv_3d,
                                 w_sub,
@@ -872,14 +897,17 @@ def _sparse_attn_indexer_bf16(
                                 row_lens,
                                 slen,
                                 skip_tail_store=use_topk_per_row,
+                                out=logits_buf[:nr],
                             )
                             _sm86_prefill_topk(
-                                logits,
+                                logits_sub,
                                 row_lens,
                                 k_eff,
                                 out_slice[r0:r1, :k_eff],
                                 rs_zeros=rs_zeros,
                             )
+                            del logits_sub
+                        del logits_buf
                 else:
                     local_cu_list = local_cu.tolist()
                     for i in range(num_seqs):
@@ -895,23 +923,32 @@ def _sparse_attn_indexer_bf16(
                             continue
                         bt_i = chunk.block_table[i : i + 1]
                         k_eff = min(topk_tokens, slen)
+                        if dense_bypass and slen <= topk_tokens:
+                            rng = torch.arange(
+                                k_eff, device=q.device,
+                                dtype=torch.int32).unsqueeze(0).expand(
+                                    n_rows, -1)
+                            row_lens_v = (
+                                cu_ke[row_idxs] - cu_ks[row_idxs]
+                            ).to(torch.int32).unsqueeze(1)
+                            out_slice[row_idxs, :k_eff] = torch.where(
+                                rng < row_lens_v, rng, -1)
+                            continue
+                        _max_mb = _resolve_eff_logits_mb()
                         row_step = max(1 if slen > 262144 else 16,
                                        min(1024, (_max_mb * 1024 * 1024) // max(slen * 4, 1)))
+                        logits_buf = torch.empty(
+                            (min(row_step, n_rows), slen),
+                            dtype=torch.float32,
+                            device=q.device,
+                        )
                         for r0 in range(0, n_rows, row_step):
                             sub_idx = row_idxs[r0 : r0 + row_step]
+                            nr = sub_idx.numel()
                             q_sub = q_slice[sub_idx].unsqueeze(0)
                             w_sub = w_slice[sub_idx].unsqueeze(0)
                             row_lens = (cu_ke[sub_idx] - cu_ks[sub_idx]).to(torch.int32).unsqueeze(0)
-                            if dense_bypass and slen <= topk_tokens:
-                                rng = torch.arange(
-                                    k_eff, device=q.device,
-                                    dtype=torch.int32).unsqueeze(0).expand(
-                                        sub_idx.numel(), -1)
-                                row_lens_v = row_lens.squeeze(0).unsqueeze(1)
-                                out_slice[sub_idx, :k_eff] = torch.where(
-                                    rng < row_lens_v, rng, -1)
-                                continue
-                            logits = triton_fp8_paged_mqa_logits(
+                            logits_sub = triton_fp8_paged_mqa_logits(
                                 q_sub,
                                 kv_3d,
                                 w_sub,
@@ -919,10 +956,13 @@ def _sparse_attn_indexer_bf16(
                                 row_lens,
                                 slen,
                                 skip_tail_store=use_topk_per_row,
+                                out=logits_buf[:nr],
                             )
                             out_slice[sub_idx, :k_eff] = _sm86_prefill_topk(
-                                logits, row_lens, k_eff,
+                                logits_sub, row_lens, k_eff,
                             )
+                            del logits_sub
+                        del logits_buf
             else:
                 k_chunk = kv_flat.new_empty((chunk.local_total_seq_lens, head_dim))
                 for i in range(num_seqs):

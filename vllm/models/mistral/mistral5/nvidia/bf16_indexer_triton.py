@@ -691,11 +691,23 @@ def triton_fp8_paged_mqa_logits(
     seq_lens: torch.Tensor,
     max_active: int,
     skip_tail_store: bool = False,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Paged FP8 DSA indexer logits against `[num_blocks, block_size, 132]` uint8 cache."""
+    """Paged FP8 DSA indexer logits against `[num_blocks, block_size, 132]` u8 cache."""
     batch_size, next_n, num_heads, head_dim = q_dec.shape
     num_rows = batch_size * next_n
-    logits = torch.empty((num_rows, max_active), dtype=torch.float32, device=q_dec.device)
+    if out is not None:
+        assert (
+            out.shape == (num_rows, max_active)
+            and out.dtype == torch.float32
+            and out.device == q_dec.device
+            and out.is_contiguous()
+        )
+        logits = out
+    else:
+        logits = torch.empty(
+            (num_rows, max_active), dtype=torch.float32, device=q_dec.device
+        )
     if num_rows == 0 or max_active == 0:
         return logits
     assert kv_3d.dtype == torch.uint8 and kv_3d.stride(-1) == 1
