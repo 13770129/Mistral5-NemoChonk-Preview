@@ -160,7 +160,7 @@ if scenario == "rollback_off":
     os.environ["VLLM_HUMMING_VAULT_PREQUEUE"] = "0"
 else:
     os.environ["VLLM_HUMMING_VAULT_PREQUEUE"] = "1"
-    abort_us = "1000" if scenario == "idle_abort" else "5000"
+    abort_us = "1000" if scenario == "idle_abort" else "50000"
     os.environ["VLLM_HUMMING_VAULT_PREQUEUE_ABORT_US"] = abort_us
 os.environ["VLLM_HUMMING_NUM_LAYERS"] = "28"
 
