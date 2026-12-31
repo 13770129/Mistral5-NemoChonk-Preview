@@ -577,6 +577,9 @@ class SplitDF12LMHead:
         self._forced_skip_enabled = os.environ.get(
             "VLLM_SPLIT_LM_HEAD_FORCED_SKIP", "1"
         ).strip().lower() not in ("0", "false", "no")
+        self._masked_df12_enabled = os.environ.get(
+            "VLLM_SPLIT_LM_HEAD_MASKED_DF12", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
         self._forced_out_tok = torch.empty(
             (self.max_rows,), dtype=torch.int64, device=self.dev0
         )
@@ -699,6 +702,8 @@ class SplitDF12LMHead:
                     ctypes.c_void_p(self._best_key0_u64.data_ptr()),
                     ctypes.c_void_p(st0),
                 )
+                if self._mask_ok:
+                    self._mask0[: min(5, self.max_rows)].fill_(-1)
                 for wm in (1, 2, 3, 5):
                     if wm > self.max_rows:
                         continue
@@ -721,6 +726,27 @@ class SplitDF12LMHead:
                         self._best_key0_u64,
                         0,
                     )
+                    if self._mask_ok and self._masked_df12_enabled:
+                        self._gemv_rowmax_out(
+                            hidden0[:wm],
+                            self.lo,
+                            self._logits0[:wm],
+                            self._row_max0_i32,
+                            mask_words=self._mask0[:wm],
+                            mask_stride=self._mask_words_lo,
+                        )
+                        self._gemv_ze_argmax_out(
+                            hidden0[:wm],
+                            self.lo,
+                            exp0,
+                            temp0,
+                            seeds0,
+                            pos0,
+                            self._best_key0_u64,
+                            0,
+                            mask_words=self._mask0[:wm],
+                            mask_stride=self._mask_words_lo,
+                        )
                 if self._mask_ok:
                     lib.sm86_apply_mask_rowmax_i32(
                         ctypes.c_void_p(self._logits0[:1].data_ptr()),
@@ -824,6 +850,8 @@ class SplitDF12LMHead:
                 _, _, _, _, _, hidden1 = self._input_views(self._in_gpu1)
                 rm1_i32, key1_u64 = self._v2_dev1_views(self._in_gpu1)
                 self._row_max0_dev1_i32[:1].fill_(-2139095041)
+                if self._mask_ok:
+                    self._mask1[: min(5, self.max_rows)].fill_(-1)
                 for wm in (1, 2, 3, 5):
                     if wm > self.max_rows:
                         continue
@@ -843,6 +871,27 @@ class SplitDF12LMHead:
                         key1_u64,
                         self.half,
                     )
+                    if self._mask_ok and self._masked_df12_enabled:
+                        self._gemv_rowmax_out(
+                            hidden1[:wm],
+                            self.hi,
+                            self._logits1[:wm],
+                            rm1_i32,
+                            mask_words=self._mask1[:wm],
+                            mask_stride=self._mask_words_hi,
+                        )
+                        self._gemv_ze_argmax_out(
+                            hidden1[:wm],
+                            self.hi,
+                            exp1,
+                            temp1,
+                            seeds1,
+                            pos1,
+                            key1_u64,
+                            self.half,
+                            mask_words=self._mask1[:wm],
+                            mask_stride=self._mask_words_hi,
+                        )
                 if self._mask_ok:
                     lib.sm86_apply_mask_rowmax_i32(
                         ctypes.c_void_p(self._logits1[:1].data_ptr()),
@@ -932,11 +981,37 @@ class SplitDF12LMHead:
         df12: DF12Weight,
         out: torch.Tensor,
         row_max_i32: torch.Tensor,
+        mask_words: torch.Tensor | None = None,
+        mask_stride: int = 0,
     ) -> None:
         lib = _load_or_build_lib()
         m, n = x2d.shape[0], out.shape[1]
         assert df12.K % 16 == 0
         stream = torch.cuda.current_stream(x2d.device).cuda_stream
+        if mask_words is not None:
+            assert mask_words.is_contiguous() and mask_stride > 0
+            rc = lib.sm86_df12_gemv_rowmax_masked(
+                ctypes.c_void_p(x2d.data_ptr()),
+                ctypes.c_void_p(df12.sm_u8.data_ptr()),
+                ctypes.c_void_p(df12.exp_nib.data_ptr()),
+                ctypes.c_void_p(df12.esc_row_ptr.data_ptr()),
+                ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
+                ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
+                ctypes.c_void_p(out.data_ptr()),
+                ctypes.c_void_p(row_max_i32.data_ptr()),
+                ctypes.c_void_p(mask_words.data_ptr()),
+                ctypes.c_int(mask_stride),
+                ctypes.c_int(m),
+                ctypes.c_int(n),
+                ctypes.c_int(df12.K),
+                ctypes.c_int(df12.exp_base),
+                ctypes.c_void_p(stream),
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"sm86_df12_gemv_rowmax_masked failed (rc={rc})"
+                )
+            return
         rc = lib.sm86_df12_gemv_rowmax(
             ctypes.c_void_p(x2d.data_ptr()),
             ctypes.c_void_p(df12.sm_u8.data_ptr()),
@@ -965,11 +1040,41 @@ class SplitDF12LMHead:
         pos: torch.Tensor,
         best_key_u64: torch.Tensor,
         vocab_offset: int,
+        mask_words: torch.Tensor | None = None,
+        mask_stride: int = 0,
     ) -> None:
         lib = _load_or_build_lib()
         m = x2d.shape[0]
         assert df12.K % 16 == 0
         stream = torch.cuda.current_stream(x2d.device).cuda_stream
+        if mask_words is not None:
+            assert mask_words.is_contiguous() and mask_stride > 0
+            rc = lib.sm86_df12_gemv_ze_argmax_masked(
+                ctypes.c_void_p(x2d.data_ptr()),
+                ctypes.c_void_p(df12.sm_u8.data_ptr()),
+                ctypes.c_void_p(df12.exp_nib.data_ptr()),
+                ctypes.c_void_p(df12.esc_row_ptr.data_ptr()),
+                ctypes.c_void_p(df12.esc_col_idx.data_ptr()),
+                ctypes.c_void_p(df12.esc_exp_u8.data_ptr()),
+                ctypes.c_void_p(exp_idx.data_ptr()),
+                ctypes.c_void_p(temp.data_ptr()),
+                ctypes.c_void_p(seeds.data_ptr()),
+                ctypes.c_void_p(pos.data_ptr()),
+                ctypes.c_void_p(best_key_u64.data_ptr()),
+                ctypes.c_void_p(mask_words.data_ptr()),
+                ctypes.c_int(mask_stride),
+                ctypes.c_int(m),
+                ctypes.c_int(df12.N),
+                ctypes.c_int(df12.K),
+                ctypes.c_int(df12.exp_base),
+                ctypes.c_uint32(vocab_offset),
+                ctypes.c_void_p(stream),
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"sm86_df12_gemv_ze_argmax_masked failed (rc={rc})"
+                )
+            return
         rc = lib.sm86_df12_gemv_ze_argmax(
             ctypes.c_void_p(x2d.data_ptr()),
             ctypes.c_void_p(df12.sm_u8.data_ptr()),
@@ -1444,14 +1549,12 @@ class SplitDF12LMHead:
         if rc != 0:
             raise RuntimeError(f"sm86_split_pack_inputs failed (rc={rc})")
 
-        tot_in = self._off_hidden + m * self.K * 2
-        self._in_host[:tot_in].copy_(
-            self._in_gpu0[:tot_in], non_blocking=True
-        )
-        ev_input.record(cur0)
-
         need_lo_mask = False
         need_hi_mask = False
+        lo_all_zero = False
+        hi_all_zero = False
+        use_masked_lo = False
+        use_masked_hi = False
         mask_slot = -1
         if grammar_mask is not None:
             lo_mask = grammar_mask[:, : self._mask_words_lo]
@@ -1462,15 +1565,41 @@ class SplitDF12LMHead:
             else:
                 need_lo_mask = True
                 need_hi_mask = True
-            if need_lo_mask or need_hi_mask:
+            if self._masked_df12_enabled:
+                # For each masked half, compute batch-union words in L1 cache:
+                # - all-zero union -> skip the entire half + PCIe transfer.
+                # - for m >= 5 (BM=8), if >=65% of 32-token blocks are fully
+                #   open across the batch (e.g. JSON string literals with only
+                #   '"' and '\' masked), the 2-row/warp unfused DF12 GEMV beats
+                #   the 1-row/warp masked kernel; otherwise masked skip wins
+                #   1.1x-16.3x.
+                if need_lo_mask:
+                    lo_or = np.bitwise_or.reduce(lo_mask, axis=0)
+                    lo_all_zero = not bool(lo_or.any())
+                    if not lo_all_zero:
+                        use_masked_lo = m < 5 or (
+                            int(np.count_nonzero(~lo_or == 0)) * 100
+                            < lo_or.size * 65
+                        )
+                if need_hi_mask:
+                    hi_or = np.bitwise_or.reduce(hi_mask, axis=0)
+                    hi_all_zero = not bool(hi_or.any())
+                    if not hi_all_zero:
+                        use_masked_hi = m < 5 or (
+                            int(np.count_nonzero(~hi_or == 0)) * 100
+                            < hi_or.size * 65
+                        )
+            upload_lo = need_lo_mask and not lo_all_zero
+            upload_hi = need_hi_mask and not hi_all_zero
+            if upload_lo or upload_hi:
                 mask_slot = self._mask_slot
                 self._mask_slot = (mask_slot + 1) % 4
-                if need_hi_mask:
+                if upload_hi:
                     if self._mask_slot_used1[mask_slot]:
                         self._mask_ev1[mask_slot].synchronize()
                     self._mask_slot_used1[mask_slot] = True
                     self._mask_host1[mask_slot][:m].numpy()[:] = hi_mask
-                if need_lo_mask:
+                if upload_lo:
                     if self._mask_slot_used0[mask_slot]:
                         self._mask_ev0[mask_slot].synchronize()
                     self._mask_slot_used0[mask_slot] = True
@@ -1480,6 +1609,13 @@ class SplitDF12LMHead:
                     )
                     self._mask_ev0[mask_slot].record(cur0)
 
+        tot_in = self._off_hidden + m * self.K * 2
+        if not hi_all_zero:
+            self._in_host[:tot_in].copy_(
+                self._in_gpu0[:tot_in], non_blocking=True
+            )
+            ev_input.record(cur0)
+
         temp0, seeds0, minp0, exp0, pos0, _ = self._input_views(self._in_gpu0)
         temp1, seeds1, minp1, exp1, pos1, hidden1 = self._input_views(
             self._in_gpu1
@@ -1488,6 +1624,191 @@ class SplitDF12LMHead:
 
         if not has_min_p:
             # Dispatch GPU1 FIRST so PCIe x1 H2D + hi GEMV starts immediately.
+            if not hi_all_zero:
+                with torch.accelerator.device_index(
+                    self.dev1.index
+                ), torch.cuda.stream(self.stream1):
+                    self.stream1.wait_event(ev_input)
+                    self._in_gpu1[:tot_in].copy_(
+                        self._in_host[:tot_in], non_blocking=True
+                    )
+                    if not need_hi_mask:
+                        self._gemv_ze_argmax_out(
+                            hidden1[:m],
+                            self.hi,
+                            exp1,
+                            temp1,
+                            seeds1,
+                            pos1,
+                            key1_u64,
+                            self.half,
+                        )
+                    elif use_masked_hi:
+                        self._mask1[:m].copy_(
+                            self._mask_host1[mask_slot][:m], non_blocking=True
+                        )
+                        self._mask_ev1[mask_slot].record(self.stream1)
+                        self._gemv_ze_argmax_out(
+                            hidden1[:m],
+                            self.hi,
+                            exp1,
+                            temp1,
+                            seeds1,
+                            pos1,
+                            key1_u64,
+                            self.half,
+                            mask_words=self._mask1[:m],
+                            mask_stride=self._mask_words_hi,
+                        )
+                    else:
+                        self._mask1[:m].copy_(
+                            self._mask_host1[mask_slot][:m], non_blocking=True
+                        )
+                        self._mask_ev1[mask_slot].record(self.stream1)
+                        self._gemv_out(hidden1[:m], self.hi, self._logits1[:m])
+                        rc = lib.sm86_ze_argmax_from_logits(
+                            ctypes.c_void_p(self._logits1[:m].data_ptr()),
+                            self._logits1.stride(0),
+                            ctypes.c_void_p(exp1.data_ptr()),
+                            ctypes.c_void_p(temp1.data_ptr()),
+                            ctypes.c_void_p(seeds1.data_ptr()),
+                            ctypes.c_void_p(pos1.data_ptr()),
+                            ctypes.c_void_p(0),
+                            ctypes.c_void_p(0),
+                            ctypes.c_void_p(0),
+                            ctypes.c_void_p(self._mask1[:m].data_ptr()),
+                            self._mask_words_hi,
+                            ctypes.c_void_p(key1_u64.data_ptr()),
+                            m,
+                            self.half,
+                            self.half,
+                            0,
+                            ctypes.c_void_p(st1),
+                        )
+                        if rc != 0:
+                            raise RuntimeError(
+                                "sm86_ze_argmax_from_logits(hi) failed "
+                                f"(rc={rc})"
+                            )
+                    self._out_key_host_u64[:m].copy_(
+                        key1_u64[:m], non_blocking=True
+                    )
+                    ev_output.record(self.stream1)
+                torch.cuda.set_stream(cur0)
+
+            if not lo_all_zero:
+                if not need_lo_mask:
+                    self._gemv_ze_argmax_out(
+                        x2d,
+                        self.lo,
+                        exp0,
+                        temp0,
+                        seeds0,
+                        pos0,
+                        self._best_key0_u64,
+                        0,
+                    )
+                elif use_masked_lo:
+                    self._gemv_ze_argmax_out(
+                        x2d,
+                        self.lo,
+                        exp0,
+                        temp0,
+                        seeds0,
+                        pos0,
+                        self._best_key0_u64,
+                        0,
+                        mask_words=self._mask0[:m],
+                        mask_stride=self._mask_words_lo,
+                    )
+                else:
+                    self._gemv_out(x2d, self.lo, self._logits0[:m])
+                    rc = lib.sm86_ze_argmax_from_logits(
+                        ctypes.c_void_p(self._logits0[:m].data_ptr()),
+                        self._logits0.stride(0),
+                        ctypes.c_void_p(exp0.data_ptr()),
+                        ctypes.c_void_p(temp0.data_ptr()),
+                        ctypes.c_void_p(seeds0.data_ptr()),
+                        ctypes.c_void_p(pos0.data_ptr()),
+                        ctypes.c_void_p(0),
+                        ctypes.c_void_p(0),
+                        ctypes.c_void_p(0),
+                        ctypes.c_void_p(self._mask0[:m].data_ptr()),
+                        self._mask_words_lo,
+                        ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                        m,
+                        self.half,
+                        0,
+                        0,
+                        ctypes.c_void_p(st0),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"sm86_ze_argmax_from_logits(lo) failed (rc={rc})"
+                        )
+        elif hi_all_zero and lo_all_zero:
+            # All tokens masked across both halves: _best_key0_u64 is 0ULL.
+            pass
+        elif hi_all_zero:
+            # GPU1 half is completely masked out -> run Phase 1 + Phase 2
+            # purely on GPU0 with zero cross-GPU round-trip.
+            if not need_lo_mask:
+                self._gemv_rowmax_out(
+                    x2d, self.lo, self._logits0[:m], self._row_max0_i32
+                )
+            elif use_masked_lo:
+                self._gemv_rowmax_out(
+                    x2d,
+                    self.lo,
+                    self._logits0[:m],
+                    self._row_max0_i32,
+                    mask_words=self._mask0[:m],
+                    mask_stride=self._mask_words_lo,
+                )
+            else:
+                self._gemv_out(x2d, self.lo, self._logits0[:m])
+                rc = lib.sm86_apply_mask_rowmax_i32(
+                    ctypes.c_void_p(self._logits0[:m].data_ptr()),
+                    self._logits0.stride(0),
+                    ctypes.c_void_p(self._mask0[:m].data_ptr()),
+                    self._mask_words_lo,
+                    ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+                    m,
+                    self.half,
+                    ctypes.c_void_p(st0),
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        f"sm86_apply_mask_rowmax_i32(lo,hi0) failed (rc={rc})"
+                    )
+            lo_mw_ptr = self._mask0[:m].data_ptr() if need_lo_mask else 0
+            lo_mw_stride = self._mask_words_lo if need_lo_mask else 0
+            rc = lib.sm86_ze_argmax_from_logits(
+                ctypes.c_void_p(self._logits0[:m].data_ptr()),
+                self._logits0.stride(0),
+                ctypes.c_void_p(exp0.data_ptr()),
+                ctypes.c_void_p(temp0.data_ptr()),
+                ctypes.c_void_p(seeds0.data_ptr()),
+                ctypes.c_void_p(pos0.data_ptr()),
+                ctypes.c_void_p(minp0.data_ptr()),
+                ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+                ctypes.c_void_p(self._row_max0_i32.data_ptr()),
+                ctypes.c_void_p(lo_mw_ptr),
+                lo_mw_stride,
+                ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                m,
+                self.half,
+                0,
+                1,
+                ctypes.c_void_p(st0),
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"sm86_ze_argmax_from_logits(lo,minp,hi0) failed (rc={rc})"
+                )
+        elif lo_all_zero:
+            # GPU0 half is completely masked out -> run Phase 1 + Phase 2
+            # back-to-back on GPU1 with zero cross-GPU row_max round-trip.
             with torch.accelerator.device_index(
                 self.dev1.index
             ), torch.cuda.stream(self.stream1):
@@ -1496,15 +1817,21 @@ class SplitDF12LMHead:
                     self._in_host[:tot_in], non_blocking=True
                 )
                 if not need_hi_mask:
-                    self._gemv_ze_argmax_out(
+                    self._gemv_rowmax_out(
+                        hidden1[:m], self.hi, self._logits1[:m], rm1_i32
+                    )
+                elif use_masked_hi:
+                    self._mask1[:m].copy_(
+                        self._mask_host1[mask_slot][:m], non_blocking=True
+                    )
+                    self._mask_ev1[mask_slot].record(self.stream1)
+                    self._gemv_rowmax_out(
                         hidden1[:m],
                         self.hi,
-                        exp1,
-                        temp1,
-                        seeds1,
-                        pos1,
-                        key1_u64,
-                        self.half,
+                        self._logits1[:m],
+                        rm1_i32,
+                        mask_words=self._mask1[:m],
+                        mask_stride=self._mask_words_hi,
                     )
                 else:
                     self._mask1[:m].copy_(
@@ -1512,71 +1839,52 @@ class SplitDF12LMHead:
                     )
                     self._mask_ev1[mask_slot].record(self.stream1)
                     self._gemv_out(hidden1[:m], self.hi, self._logits1[:m])
-                    rc = lib.sm86_ze_argmax_from_logits(
+                    rc = lib.sm86_apply_mask_rowmax_i32(
                         ctypes.c_void_p(self._logits1[:m].data_ptr()),
                         self._logits1.stride(0),
-                        ctypes.c_void_p(exp1.data_ptr()),
-                        ctypes.c_void_p(temp1.data_ptr()),
-                        ctypes.c_void_p(seeds1.data_ptr()),
-                        ctypes.c_void_p(pos1.data_ptr()),
-                        ctypes.c_void_p(0),
-                        ctypes.c_void_p(0),
-                        ctypes.c_void_p(0),
                         ctypes.c_void_p(self._mask1[:m].data_ptr()),
                         self._mask_words_hi,
-                        ctypes.c_void_p(key1_u64.data_ptr()),
+                        ctypes.c_void_p(rm1_i32.data_ptr()),
                         m,
                         self.half,
-                        self.half,
-                        0,
                         ctypes.c_void_p(st1),
                     )
                     if rc != 0:
                         raise RuntimeError(
-                            f"sm86_ze_argmax_from_logits(hi) failed (rc={rc})"
+                            "sm86_apply_mask_rowmax_i32(hi,lo0) failed "
+                            f"(rc={rc})"
                         )
+                hi_mw_ptr = self._mask1[:m].data_ptr() if need_hi_mask else 0
+                hi_mw_stride = self._mask_words_hi if need_hi_mask else 0
+                rc = lib.sm86_ze_argmax_from_logits(
+                    ctypes.c_void_p(self._logits1[:m].data_ptr()),
+                    self._logits1.stride(0),
+                    ctypes.c_void_p(exp1.data_ptr()),
+                    ctypes.c_void_p(temp1.data_ptr()),
+                    ctypes.c_void_p(seeds1.data_ptr()),
+                    ctypes.c_void_p(pos1.data_ptr()),
+                    ctypes.c_void_p(minp1.data_ptr()),
+                    ctypes.c_void_p(rm1_i32.data_ptr()),
+                    ctypes.c_void_p(rm1_i32.data_ptr()),
+                    ctypes.c_void_p(hi_mw_ptr),
+                    hi_mw_stride,
+                    ctypes.c_void_p(key1_u64.data_ptr()),
+                    m,
+                    self.half,
+                    self.half,
+                    1,
+                    ctypes.c_void_p(st1),
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        "sm86_ze_argmax_from_logits(hi,minp,lo0) failed "
+                        f"(rc={rc})"
+                    )
                 self._out_key_host_u64[:m].copy_(
                     key1_u64[:m], non_blocking=True
                 )
                 ev_output.record(self.stream1)
             torch.cuda.set_stream(cur0)
-
-            if not need_lo_mask:
-                self._gemv_ze_argmax_out(
-                    x2d,
-                    self.lo,
-                    exp0,
-                    temp0,
-                    seeds0,
-                    pos0,
-                    self._best_key0_u64,
-                    0,
-                )
-            else:
-                self._gemv_out(x2d, self.lo, self._logits0[:m])
-                rc = lib.sm86_ze_argmax_from_logits(
-                    ctypes.c_void_p(self._logits0[:m].data_ptr()),
-                    self._logits0.stride(0),
-                    ctypes.c_void_p(exp0.data_ptr()),
-                    ctypes.c_void_p(temp0.data_ptr()),
-                    ctypes.c_void_p(seeds0.data_ptr()),
-                    ctypes.c_void_p(pos0.data_ptr()),
-                    ctypes.c_void_p(0),
-                    ctypes.c_void_p(0),
-                    ctypes.c_void_p(0),
-                    ctypes.c_void_p(self._mask0[:m].data_ptr()),
-                    self._mask_words_lo,
-                    ctypes.c_void_p(self._best_key0_u64.data_ptr()),
-                    m,
-                    self.half,
-                    0,
-                    0,
-                    ctypes.c_void_p(st0),
-                )
-                if rc != 0:
-                    raise RuntimeError(
-                        f"sm86_ze_argmax_from_logits(lo) failed (rc={rc})"
-                    )
         else:
             ev_rowmax0 = torch.cuda.Event()
             ev_rowmax1 = torch.cuda.Event()
@@ -1592,6 +1900,19 @@ class SplitDF12LMHead:
                 if not need_hi_mask:
                     self._gemv_rowmax_out(
                         hidden1[:m], self.hi, self._logits1[:m], rm1_i32
+                    )
+                elif use_masked_hi:
+                    self._mask1[:m].copy_(
+                        self._mask_host1[mask_slot][:m], non_blocking=True
+                    )
+                    self._mask_ev1[mask_slot].record(self.stream1)
+                    self._gemv_rowmax_out(
+                        hidden1[:m],
+                        self.hi,
+                        self._logits1[:m],
+                        rm1_i32,
+                        mask_words=self._mask1[:m],
+                        mask_stride=self._mask_words_hi,
                     )
                 else:
                     self._mask1[:m].copy_(
@@ -1622,6 +1943,15 @@ class SplitDF12LMHead:
                 self._gemv_rowmax_out(
                     x2d, self.lo, self._logits0[:m], self._row_max0_i32
                 )
+            elif use_masked_lo:
+                self._gemv_rowmax_out(
+                    x2d,
+                    self.lo,
+                    self._logits0[:m],
+                    self._row_max0_i32,
+                    mask_words=self._mask0[:m],
+                    mask_stride=self._mask_words_lo,
+                )
             else:
                 self._gemv_out(x2d, self.lo, self._logits0[:m])
                 rc = lib.sm86_apply_mask_rowmax_i32(
@@ -1644,6 +1974,8 @@ class SplitDF12LMHead:
             ev_rowmax0.record(cur0)
 
             # Phase 2 on GPU1 FIRST: H2D rm0 + fused min_p argmax + D2H key1.
+            hi_mw_ptr = self._mask1[:m].data_ptr() if need_hi_mask else 0
+            hi_mw_stride = self._mask_words_hi if need_hi_mask else 0
             with torch.accelerator.device_index(
                 self.dev1.index
             ), torch.cuda.stream(self.stream1):
@@ -1661,8 +1993,8 @@ class SplitDF12LMHead:
                     ctypes.c_void_p(minp1.data_ptr()),
                     ctypes.c_void_p(rm1_i32.data_ptr()),
                     ctypes.c_void_p(self._row_max0_dev1_i32.data_ptr()),
-                    ctypes.c_void_p(0),
-                    0,
+                    ctypes.c_void_p(hi_mw_ptr),
+                    hi_mw_stride,
                     ctypes.c_void_p(key1_u64.data_ptr()),
                     m,
                     self.half,
@@ -1681,6 +2013,8 @@ class SplitDF12LMHead:
             torch.cuda.set_stream(cur0)
 
             # Phase 2 on GPU0: H2D rm1 + fused min_p argmax.
+            lo_mw_ptr = self._mask0[:m].data_ptr() if need_lo_mask else 0
+            lo_mw_stride = self._mask_words_lo if need_lo_mask else 0
             cur0.wait_event(ev_rowmax1)
             self._row_max1_dev0_i32[:m].copy_(
                 self._rm1_host_i32[:m], non_blocking=True
@@ -1695,8 +2029,8 @@ class SplitDF12LMHead:
                 ctypes.c_void_p(minp0.data_ptr()),
                 ctypes.c_void_p(self._row_max0_i32.data_ptr()),
                 ctypes.c_void_p(self._row_max1_dev0_i32.data_ptr()),
-                ctypes.c_void_p(0),
-                0,
+                ctypes.c_void_p(lo_mw_ptr),
+                lo_mw_stride,
                 ctypes.c_void_p(self._best_key0_u64.data_ptr()),
                 m,
                 self.half,
@@ -1709,18 +2043,28 @@ class SplitDF12LMHead:
                     f"sm86_ze_argmax_from_logits(lo,minp) failed (rc={rc})"
                 )
 
-        cur0.wait_event(ev_output)
-        self._best_key1_dev0_u64[:m].copy_(
-            self._out_key_host_u64[:m], non_blocking=True
-        )
-        rc = lib.sm86_combine_split_keys(
-            ctypes.c_void_p(self._best_key0_u64.data_ptr()),
-            ctypes.c_void_p(self._best_key1_dev0_u64.data_ptr()),
-            ctypes.c_void_p(self._best_tok0.data_ptr()),
-            ctypes.c_void_p(self._best_val0.data_ptr()),
-            m,
-            ctypes.c_void_p(st0),
-        )
+        if hi_all_zero:
+            rc = lib.sm86_combine_split_keys(
+                ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                ctypes.c_void_p(self._best_tok0.data_ptr()),
+                ctypes.c_void_p(self._best_val0.data_ptr()),
+                m,
+                ctypes.c_void_p(st0),
+            )
+        else:
+            cur0.wait_event(ev_output)
+            self._best_key1_dev0_u64[:m].copy_(
+                self._out_key_host_u64[:m], non_blocking=True
+            )
+            rc = lib.sm86_combine_split_keys(
+                ctypes.c_void_p(self._best_key0_u64.data_ptr()),
+                ctypes.c_void_p(self._best_key1_dev0_u64.data_ptr()),
+                ctypes.c_void_p(self._best_tok0.data_ptr()),
+                ctypes.c_void_p(self._best_val0.data_ptr()),
+                m,
+                ctypes.c_void_p(st0),
+            )
         if rc != 0:
             raise RuntimeError(f"sm86_combine_split_keys failed (rc={rc})")
         return self._best_tok0[:m], self._best_val0[:m]

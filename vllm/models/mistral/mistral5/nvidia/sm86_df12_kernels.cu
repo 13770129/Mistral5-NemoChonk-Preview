@@ -1354,17 +1354,42 @@ __global__ void __launch_bounds__(256) sm86_split_pack_inputs_kernel(
 
 // Fused DF12 V3 GEMV + ordered-int32 row_max (0 smem, 0 barriers; writes BF16
 // logits AND updates row_max_i32 bit-exactly to _row_max_partial/_reduce).
-template <int BM>
+// When HAS_MASK=true, warps whose vocab row is masked out across all M active
+// rows exit before loading any DF12 weights, and inner loops/epilogue skip
+// masked m slots.
+template <int BM, bool HAS_MASK = false>
 __global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_v3_rowmax(
     const __nv_bfloat16* __restrict__ x_bf16, const uint8_t* __restrict__ sm_u8,
     const uint8_t* __restrict__ exp_nib, const int32_t* __restrict__ esc_row_ptr,
     const uint16_t* __restrict__ esc_col_idx,
     const uint8_t* __restrict__ esc_exp_u8,
     __nv_bfloat16* __restrict__ out_bf16, int32_t* __restrict__ row_max_i32,
-    int M, int N, int K, int base_exp) {
+    int M, int N, int K, int base_exp,
+    const int32_t* __restrict__ mask_words = nullptr, int mask_stride = 0) {
   const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
   if (row >= N) {
     return;
+  }
+  uint32_t active_mask = 0xFFFFFFFFu;
+  if constexpr (HAS_MASK) {
+    active_mask = 0u;
+    const int w_idx = row >> 5;
+    if (w_idx < mask_stride) {
+      const uint32_t bit = 1u << (row & 31);
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+          const uint32_t w = static_cast<uint32_t>(
+              __ldg(&mask_words[(int64_t)m * mask_stride + w_idx]));
+          if (w & bit) {
+            active_mask |= (1u << m);
+          }
+        }
+      }
+    }
+    if (active_mask == 0u) {
+      return;
+    }
   }
   const int lane = threadIdx.x & 31;
   const uint32_t base_pair =
@@ -1383,7 +1408,7 @@ __global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_v3_rowmax(
 
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active_mask >> m) & 1u))) {
         const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
         const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
         const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
@@ -1411,7 +1436,7 @@ __global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_v3_rowmax(
     const float w = df12_to_f32(__ldg(sm_row + col), esc_exp_u8[e]);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active_mask >> m) & 1u))) {
         const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
         acc[m] += w * __uint_as_float(
                           (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
@@ -1422,16 +1447,18 @@ __global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_v3_rowmax(
 
 #pragma unroll
   for (int m = 0; m < BM; ++m) {
+    if (!HAS_MASK || ((active_mask >> m) & 1u)) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
+      for (int off = 16; off > 0; off >>= 1) {
+        acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
+      }
     }
   }
 
   if (lane == 0) {
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active_mask >> m) & 1u))) {
         const __nv_bfloat16 bf = __float2bfloat16(acc[m]);
         out_bf16[(int64_t)m * N + row] = bf;
         const float vf = __bfloat162float(bf);
@@ -1449,8 +1476,9 @@ __global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_v3_rowmax(
 // Fused DF12 V3 GEMV + exact-ZE Murmur3 Gumbel argmax (0 smem, 0 barriers,
 // ZERO logits HBM write, ZERO post-GEMV Triton launches). Bit-exact to
 // df12_gemv + _exact_ze_target_argmax_kernel + _reduce_half_best_kernel for
-// has_min_p=False, use_fp64=False, unconstrained vocab.
-template <int BM>
+// has_min_p=False, use_fp64=False (both unconstrained and grammar-masked when
+// HAS_MASK=true).
+template <int BM, bool HAS_MASK = false>
 __global__ void __launch_bounds__(128)
     sm86_df12_gemv_kernel_contig_v3_ze_argmax(
         const __nv_bfloat16* __restrict__ x_bf16,
@@ -1463,10 +1491,33 @@ __global__ void __launch_bounds__(128)
         const int64_t* __restrict__ seeds_ptr,
         const int32_t* __restrict__ pos_ptr,
         uint64_t* __restrict__ best_key_u64, int M, int N, int K, int base_exp,
-        uint32_t vocab_offset) {
+        uint32_t vocab_offset,
+        const int32_t* __restrict__ mask_words = nullptr,
+        int mask_stride = 0) {
   const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
   if (row >= N) {
     return;
+  }
+  uint32_t active_mask = 0xFFFFFFFFu;
+  if constexpr (HAS_MASK) {
+    active_mask = 0u;
+    const int w_idx = row >> 5;
+    if (w_idx < mask_stride) {
+      const uint32_t bit = 1u << (row & 31);
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+          const uint32_t w = static_cast<uint32_t>(
+              __ldg(&mask_words[(int64_t)m * mask_stride + w_idx]));
+          if (w & bit) {
+            active_mask |= (1u << m);
+          }
+        }
+      }
+    }
+    if (active_mask == 0u) {
+      return;
+    }
   }
   const int lane = threadIdx.x & 31;
   const uint32_t base_pair =
@@ -1485,7 +1536,7 @@ __global__ void __launch_bounds__(128)
 
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active_mask >> m) & 1u))) {
         const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
         const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
         const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
@@ -1513,7 +1564,7 @@ __global__ void __launch_bounds__(128)
     const float w = df12_to_f32(__ldg(sm_row + col), esc_exp_u8[e]);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
-      if (m < M) {
+      if (m < M && (!HAS_MASK || ((active_mask >> m) & 1u))) {
         const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
         acc[m] += w * __uint_as_float(
                           (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
@@ -1524,22 +1575,26 @@ __global__ void __launch_bounds__(128)
 
 #pragma unroll
   for (int m = 0; m < BM; ++m) {
+    if (!HAS_MASK || ((active_mask >> m) & 1u)) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
+      for (int off = 16; off > 0; off >>= 1) {
+        acc[m] += __shfl_down_sync(0xffffffff, acc[m], off);
+      }
     }
   }
 
   float my_acc = 0.0f;
 #pragma unroll
   for (int m = 0; m < BM; ++m) {
-    const float v = __shfl_sync(0xffffffff, acc[m], 0);
-    if (lane == m) {
-      my_acc = v;
+    if (!HAS_MASK || ((active_mask >> m) & 1u)) {
+      const float v = __shfl_sync(0xffffffff, acc[m], 0);
+      if (lane == m) {
+        my_acc = v;
+      }
     }
   }
 
-  if (lane < M) {
+  if (lane < M && (!HAS_MASK || ((active_mask >> lane) & 1u))) {
     const uint32_t global_tok = vocab_offset + static_cast<uint32_t>(row);
     float logit = __bfloat162float(__float2bfloat16(my_acc));
     const int32_t req_idx = exp_idx[lane];
@@ -1678,10 +1733,9 @@ __global__ void __launch_bounds__(256) sm86_ze_argmax_from_logits_kernel(
       const uint32_t w =
           (w_idx < mask_stride) ? static_cast<uint32_t>(mrow[w_idx]) : 0u;
       if (((w >> (idx & 31)) & 1u) == 0u) {
-        logit = -INFINITY;
-      } else {
-        logit = __bfloat162float(lrow[idx]);
+        continue;
       }
+      logit = __bfloat162float(lrow[idx]);
     } else {
       logit = __bfloat162float(lrow[idx]);
     }
@@ -1826,6 +1880,62 @@ extern "C" int sm86_df12_gemv_rowmax(
   return 0;
 }
 
+extern "C" int sm86_df12_gemv_rowmax_masked(
+    const void* x_bf16, const void* sm_u8, const void* exp_nib,
+    const void* esc_row_ptr, const void* esc_col_idx, const void* esc_exp_u8,
+    void* out_bf16, void* row_max_i32, const void* mask_words, int mask_stride,
+    int M, int N, int K, int exp_base, void* stream) {
+  if (!x_bf16 || !sm_u8 || !exp_nib || !esc_row_ptr || !esc_col_idx ||
+      !esc_exp_u8 || !out_bf16 || !row_max_i32 || !mask_words ||
+      mask_stride <= 0 || M <= 0 || N <= 0 || K <= 0 || (K & 15) != 0 ||
+      exp_base < 0 || exp_base > 241) {
+    return -1;
+  }
+  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  const int grid = (N + 3) / 4;
+  const __nv_bfloat16* x = static_cast<const __nv_bfloat16*>(x_bf16);
+  __nv_bfloat16* out = static_cast<__nv_bfloat16*>(out_bf16);
+  int32_t* rmax = static_cast<int32_t*>(row_max_i32);
+  const int32_t* mw = static_cast<const int32_t*>(mask_words);
+  const uint8_t* sm = static_cast<const uint8_t*>(sm_u8);
+  const uint8_t* nib = static_cast<const uint8_t*>(exp_nib);
+  const int32_t* esc_ptr = static_cast<const int32_t*>(esc_row_ptr);
+  const uint16_t* esc_col = static_cast<const uint16_t*>(esc_col_idx);
+  const uint8_t* esc_exp = static_cast<const uint8_t*>(esc_exp_u8);
+
+  int base = 0;
+  while (base < M) {
+    const int rem = M - base;
+    const int tile = (rem < 8) ? rem : 8;
+    const __nv_bfloat16* xt = x + (int64_t)base * K;
+    __nv_bfloat16* ot = out + (int64_t)base * N;
+    int32_t* rt = rmax + base;
+    const int32_t* mt = mw + (int64_t)base * mask_stride;
+    if (rem == 1) {
+      sm86_df12_gemv_kernel_contig_v3_rowmax<1, true><<<grid, 128, 0, st>>>(
+          xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base,
+          mt, mask_stride);
+    } else if (rem == 2) {
+      sm86_df12_gemv_kernel_contig_v3_rowmax<2, true><<<grid, 128, 0, st>>>(
+          xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base,
+          mt, mask_stride);
+    } else if (rem <= 4) {
+      sm86_df12_gemv_kernel_contig_v3_rowmax<4, true><<<grid, 128, 0, st>>>(
+          xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base,
+          mt, mask_stride);
+    } else {
+      sm86_df12_gemv_kernel_contig_v3_rowmax<8, true><<<grid, 128, 0, st>>>(
+          xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base,
+          mt, mask_stride);
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+      return -2;
+    }
+    base += tile;
+  }
+  return 0;
+}
+
 extern "C" int sm86_df12_gemv_ze_argmax(
     const void* x_bf16, const void* sm_u8, const void* exp_nib,
     const void* esc_row_ptr, const void* esc_col_idx, const void* esc_exp_u8,
@@ -1876,6 +1986,68 @@ extern "C" int sm86_df12_gemv_ze_argmax(
       sm86_df12_gemv_kernel_contig_v3_ze_argmax<8><<<grid, 128, 0, st>>>(
           xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
           N, K, exp_base, vocab_offset);
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+      return -2;
+    }
+    base += tile;
+  }
+  return 0;
+}
+
+extern "C" int sm86_df12_gemv_ze_argmax_masked(
+    const void* x_bf16, const void* sm_u8, const void* exp_nib,
+    const void* esc_row_ptr, const void* esc_col_idx, const void* esc_exp_u8,
+    const void* exp_idx, const void* temp_ptr, const void* seeds_ptr,
+    const void* pos_ptr, void* best_key_u64, const void* mask_words,
+    int mask_stride, int M, int N, int K, int exp_base, uint32_t vocab_offset,
+    void* stream) {
+  if (!x_bf16 || !sm_u8 || !exp_nib || !esc_row_ptr || !esc_col_idx ||
+      !esc_exp_u8 || !exp_idx || !temp_ptr || !seeds_ptr || !pos_ptr ||
+      !best_key_u64 || !mask_words || mask_stride <= 0 || M <= 0 || N <= 0 ||
+      K <= 0 || (K & 15) != 0 || exp_base < 0 || exp_base > 241) {
+    return -1;
+  }
+  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  const int grid = (N + 3) / 4;
+  const __nv_bfloat16* x = static_cast<const __nv_bfloat16*>(x_bf16);
+  const uint8_t* sm = static_cast<const uint8_t*>(sm_u8);
+  const uint8_t* nib = static_cast<const uint8_t*>(exp_nib);
+  const int32_t* esc_ptr = static_cast<const int32_t*>(esc_row_ptr);
+  const uint16_t* esc_col = static_cast<const uint16_t*>(esc_col_idx);
+  const uint8_t* esc_exp = static_cast<const uint8_t*>(esc_exp_u8);
+  const int32_t* eidx = static_cast<const int32_t*>(exp_idx);
+  const float* tptr = static_cast<const float*>(temp_ptr);
+  const int64_t* sptr = static_cast<const int64_t*>(seeds_ptr);
+  const int32_t* pptr = static_cast<const int32_t*>(pos_ptr);
+  uint64_t* bkey = static_cast<uint64_t*>(best_key_u64);
+  const int32_t* mw = static_cast<const int32_t*>(mask_words);
+
+  int base = 0;
+  while (base < M) {
+    const int rem = M - base;
+    const int tile = (rem < 8) ? rem : 8;
+    const __nv_bfloat16* xt = x + (int64_t)base * K;
+    const int32_t* et = eidx + base;
+    const int32_t* pt = pptr + base;
+    uint64_t* bt = bkey + base;
+    const int32_t* mt = mw + (int64_t)base * mask_stride;
+    if (rem == 1) {
+      sm86_df12_gemv_kernel_contig_v3_ze_argmax<1, true><<<grid, 128, 0, st>>>(
+          xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
+          N, K, exp_base, vocab_offset, mt, mask_stride);
+    } else if (rem == 2) {
+      sm86_df12_gemv_kernel_contig_v3_ze_argmax<2, true><<<grid, 128, 0, st>>>(
+          xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
+          N, K, exp_base, vocab_offset, mt, mask_stride);
+    } else if (rem <= 4) {
+      sm86_df12_gemv_kernel_contig_v3_ze_argmax<4, true><<<grid, 128, 0, st>>>(
+          xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
+          N, K, exp_base, vocab_offset, mt, mask_stride);
+    } else {
+      sm86_df12_gemv_kernel_contig_v3_ze_argmax<8, true><<<grid, 128, 0, st>>>(
+          xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
+          N, K, exp_base, vocab_offset, mt, mask_stride);
     }
     if (cudaGetLastError() != cudaSuccess) {
       return -2;

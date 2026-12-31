@@ -220,6 +220,25 @@ def _load_or_build_lib() -> ctypes.CDLL:
     ]
     lib.sm86_df12_gemv_rowmax.restype = ctypes.c_int
 
+    lib.sm86_df12_gemv_rowmax_masked.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.sm86_df12_gemv_rowmax_masked.restype = ctypes.c_int
+
     lib.sm86_df12_gemv_ze_argmax.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -240,6 +259,29 @@ def _load_or_build_lib() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.sm86_df12_gemv_ze_argmax.restype = ctypes.c_int
+
+    lib.sm86_df12_gemv_ze_argmax_masked.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    lib.sm86_df12_gemv_ze_argmax_masked.restype = ctypes.c_int
 
     lib.sm86_apply_mask_rowmax_i32.argtypes = [
         ctypes.c_void_p,
