@@ -14,19 +14,27 @@ Configured via environment variables:
 from __future__ import annotations
 
 import os
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
-    MambaHybridModelState)
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 logger = init_logger(__name__)
 
 _LOADED_CACHE: dict[str, dict[int, torch.Tensor]] = {}
+
+
+def _freeweights_fast_enabled() -> bool:
+    return os.getenv("VLLM_FREEWEIGHTS_FAST", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def get_freeweights_config() -> tuple[str, float, str]:
@@ -49,8 +57,13 @@ def load_freeweights_layer_basis(
     layer_idx: int,
     device: torch.device | str | None = None,
     dtype: torch.dtype = torch.bfloat16,
-) -> Optional[torch.Tensor]:
-    """Return orthonormal basis [hidden_size, rank] for fused block , or None."""
+) -> torch.Tensor | None:
+    """Return orthonormal basis [hidden_size, rank] for fused block , or None.
+
+    Stored in column-major layout (contiguous [rank, hidden_size] transposed)
+    with zero extra memory so Triton loads along hidden_size are stride-1
+    coalesced while preserving logical shape [hidden_size, rank].
+    """
     path, strength, _ = get_freeweights_config()
     if not path or (strength == 0.0 and not get_freeweights_base_model_name()):
         return None
@@ -63,7 +76,7 @@ def load_freeweights_layer_basis(
             if k.startswith("block."):
                 idx = int(k.split(".", 1)[1])
                 q, _ = torch.linalg.qr(v.double(), mode="reduced")
-                parsed[idx] = q.float().contiguous()
+                parsed[idx] = q.float().t().contiguous().t()
         _LOADED_CACHE[path] = parsed
         logger.info(
             "freeweights loaded %d layer bases from %s (strength=%.3f, mode=%s)",
@@ -76,56 +89,119 @@ def load_freeweights_layer_basis(
     if basis is None:
         return None
     if device is not None:
-        return basis.to(device=device, dtype=dtype).contiguous()
-    return basis.to(dtype=dtype).contiguous()
+        return basis.t().to(device=device, dtype=dtype).contiguous().t()
+    return basis.t().to(dtype=dtype).contiguous().t()
 
 
 @triton.jit
 def _freeweights_proj_kernel(x_ptr, basis_ptr, out_ptr, strength_ptr,
-                             stride_xm, stride_bh, strength,
-                             H: tl.constexpr, R: tl.constexpr,
+                             stride_xm, stride_om, stride_bh, stride_br,
+                             strength, H: tl.constexpr, R: tl.constexpr,
                              BLOCK_H: tl.constexpr, POS_ONLY: tl.constexpr,
-                             HAS_STRENGTH_BUF: tl.constexpr):
-    m = tl.program_id(0)
+                             HAS_STRENGTH_BUF: tl.constexpr,
+                             INPLACE: tl.constexpr,
+                             BASIS_COL_MAJOR: tl.constexpr):
+    m = tl.program_id(0).to(tl.int64)
+    s = tl.load(strength_ptr + m).to(tl.float32) if HAS_STRENGTH_BUF else strength
+    if INPLACE and s == 0.0:
+        return
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
     x = tl.load(x_ptr + m * stride_xm + offs, mask=mask, other=0.0).to(
         tl.float32)
-    s = tl.load(strength_ptr + m).to(tl.float32) if HAS_STRENGTH_BUF else strength
     y = x
     if s != 0.0:
         for r in tl.static_range(R):
-            d = tl.load(basis_ptr + offs * stride_bh + r, mask=mask,
-                        other=0.0).to(tl.float32)
+            if BASIS_COL_MAJOR:
+                d = tl.load(basis_ptr + r * stride_br + offs, mask=mask,
+                            other=0.0).to(tl.float32)
+            else:
+                d = tl.load(basis_ptr + offs * stride_bh + r * stride_br,
+                            mask=mask, other=0.0).to(tl.float32)
             p = tl.sum(x * d, axis=0)
             if POS_ONLY:
                 p = tl.maximum(p, 0.0)
             y = y - (p * s) * d
-    tl.store(out_ptr + m * stride_xm + offs, y.to(out_ptr.dtype.element_ty),
+    tl.store(out_ptr + m * stride_om + offs, y.to(out_ptr.dtype.element_ty),
+             mask=mask)
+
+
+@triton.jit
+def _freeweights_proj_pair_kernel(x1_ptr, x2_ptr, basis_ptr, out1_ptr, out2_ptr,
+                                  strength_ptr, stride_x1m, stride_x2m,
+                                  stride_o1m, stride_o2m,
+                                  stride_bh, stride_br, strength,
+                                  H: tl.constexpr, R: tl.constexpr,
+                                  BLOCK_H: tl.constexpr, POS_ONLY: tl.constexpr,
+                                  HAS_STRENGTH_BUF: tl.constexpr,
+                                  INPLACE: tl.constexpr,
+                                  BASIS_COL_MAJOR: tl.constexpr):
+    m = tl.program_id(0).to(tl.int64)
+    s = tl.load(strength_ptr + m).to(tl.float32) if HAS_STRENGTH_BUF else strength
+    if INPLACE and s == 0.0:
+        return
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    x1 = tl.load(x1_ptr + m * stride_x1m + offs, mask=mask, other=0.0).to(
+        tl.float32)
+    x2 = tl.load(x2_ptr + m * stride_x2m + offs, mask=mask, other=0.0).to(
+        tl.float32)
+    y1 = x1
+    y2 = x2
+    if s != 0.0:
+        for r in tl.static_range(R):
+            if BASIS_COL_MAJOR:
+                d = tl.load(basis_ptr + r * stride_br + offs, mask=mask,
+                            other=0.0).to(tl.float32)
+            else:
+                d = tl.load(basis_ptr + offs * stride_bh + r * stride_br,
+                            mask=mask, other=0.0).to(tl.float32)
+            p1 = tl.sum(x1 * d, axis=0)
+            p2 = tl.sum(x2 * d, axis=0)
+            if POS_ONLY:
+                p1 = tl.maximum(p1, 0.0)
+                p2 = tl.maximum(p2, 0.0)
+            y1 = y1 - (p1 * s) * d
+            y2 = y2 - (p2 * s) * d
+    tl.store(out1_ptr + m * stride_o1m + offs, y1.to(out1_ptr.dtype.element_ty),
+             mask=mask)
+    tl.store(out2_ptr + m * stride_o2m + offs, y2.to(out2_ptr.dtype.element_ty),
              mask=mask)
 
 
 def apply_freeweights(
     x: torch.Tensor,
-    basis: Optional[torch.Tensor],
+    basis: torch.Tensor | None,
     strength: float,
     mode: str = "project",
-    strength_buf: Optional[torch.Tensor] = None,
+    strength_buf: torch.Tensor | None = None,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
-    """Apply CUDA-graph-safe orthogonal projection along  [H, R]."""
-    if basis is None or (strength_buf is None and strength == 0.0):
+    """Apply CUDA-graph-safe orthogonal projection along [H, R]."""
+    if basis is None or x.shape[0] == 0 or (
+        strength_buf is None and strength == 0.0
+    ):
         return x
     if basis.device != x.device or basis.dtype != x.dtype:
-        basis = basis.to(device=x.device, dtype=x.dtype)
+        basis = basis.t().to(device=x.device, dtype=x.dtype).contiguous().t()
     if (x.is_cuda and x.dim() == 2 and x.stride(-1) == 1
             and basis.shape[1] <= 8 and basis.shape[0] <= 8192):
         use_buf = strength_buf is not None and strength_buf.numel() >= x.shape[0]
-        out = torch.empty_like(x)
+        use_inplace = (
+            inplace
+            and _freeweights_fast_enabled()
+            and not torch.compiler.is_compiling()
+        )
+        out = x if use_inplace else torch.empty_like(x)
+        basis_col_major = basis.stride(0) == 1
         _freeweights_proj_kernel[(x.shape[0],)](
             x, basis, out, strength_buf if use_buf else x, x.stride(0),
-            basis.stride(0), float(strength), H=x.shape[1], R=basis.shape[1],
+            out.stride(0), basis.stride(0), basis.stride(1), float(strength),
+            H=x.shape[1], R=basis.shape[1],
             BLOCK_H=triton.next_power_of_2(x.shape[1]),
             POS_ONLY=(mode == "project-pos"), HAS_STRENGTH_BUF=use_buf,
+            INPLACE=use_inplace, BASIS_COL_MAJOR=basis_col_major,
             num_warps=4)
         return out
     proj = x @ basis
@@ -137,6 +213,74 @@ def apply_freeweights(
         else strength
     )
     return x - (proj * s) @ basis.t()
+
+
+def apply_freeweights_pair(
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+    basis: torch.Tensor | None,
+    strength: float,
+    mode: str = "project",
+    strength_buf: torch.Tensor | None = None,
+    *,
+    inplace: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused bit-exact projection of two equal-shape [M, H] tensors in one launch."""
+    if basis is None or (strength_buf is None and strength == 0.0):
+        return x1, x2
+    if x1.shape[0] == 0 and x2.shape[0] == 0:
+        return x1, x2
+    shared_storage = (
+        x1.untyped_storage().data_ptr() == x2.untyped_storage().data_ptr()
+    )
+    if (
+        not _freeweights_fast_enabled()
+        or x1.shape != x2.shape
+        or x1.dtype != x2.dtype
+        or x1.device != x2.device
+        or shared_storage
+    ):
+        fb_inplace = inplace and not shared_storage
+        return (
+            apply_freeweights(
+                x1, basis, strength, mode, strength_buf=strength_buf,
+                inplace=fb_inplace,
+            ),
+            apply_freeweights(
+                x2, basis, strength, mode, strength_buf=strength_buf,
+                inplace=fb_inplace,
+            ),
+        )
+    if basis.device != x1.device or basis.dtype != x1.dtype:
+        basis = basis.t().to(device=x1.device, dtype=x1.dtype).contiguous().t()
+    if (x1.is_cuda and x1.dim() == 2 and x1.stride(-1) == 1
+            and x2.stride(-1) == 1
+            and basis.shape[1] <= 8 and basis.shape[0] <= 8192):
+        use_buf = strength_buf is not None and strength_buf.numel() >= x1.shape[0]
+        use_inplace = inplace and not torch.compiler.is_compiling()
+        out1 = x1 if use_inplace else torch.empty_like(x1)
+        out2 = x2 if use_inplace else torch.empty_like(x2)
+        basis_col_major = basis.stride(0) == 1
+        _freeweights_proj_pair_kernel[(x1.shape[0],)](
+            x1, x2, basis, out1, out2, strength_buf if use_buf else x1,
+            x1.stride(0), x2.stride(0), out1.stride(0), out2.stride(0),
+            basis.stride(0), basis.stride(1),
+            float(strength), H=x1.shape[1], R=basis.shape[1],
+            BLOCK_H=triton.next_power_of_2(x1.shape[1]),
+            POS_ONLY=(mode == "project-pos"), HAS_STRENGTH_BUF=use_buf,
+            INPLACE=use_inplace, BASIS_COL_MAJOR=basis_col_major,
+            num_warps=4)
+        return out1, out2
+    return (
+        apply_freeweights(
+            x1, basis, strength, mode, strength_buf=strength_buf,
+            inplace=inplace,
+        ),
+        apply_freeweights(
+            x2, basis, strength, mode, strength_buf=strength_buf,
+            inplace=inplace,
+        ),
+    )
 
 
 class MistralLarge5FreeweightsModelState(MambaHybridModelState):
@@ -157,9 +301,14 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
                                            dtype=torch.float32,
                                            pin_memory=True)
         self._fw_strength_cpu_np = self._fw_strength_cpu.numpy()
+        # Shared mutable 1-element flag read by eager (non-graphed) layers to
+        # skip all-zero-strength freeweights kernel launches on prefill.
+        self._fw_all_zero: list[bool] = [False]
+        self._fw_last_state: tuple[Any, ...] | None = None
         for m in model.modules():
             if getattr(m, "_fw_basis", None) is not None:
                 m._fw_strength_buf = self._fw_strength_buf
+                m._fw_all_zero_ref = self._fw_all_zero
 
     def add_request(self, req_index: int, new_req_data: Any) -> None:
         super().add_request(req_index, new_req_data)
@@ -170,14 +319,86 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
             s = float(extra["freeweights_strength"])
         self._req_fw_strength[req_index] = s
 
+    def prepare_dummy_inputs(self, *args: Any, **kwargs: Any) -> Any:
+        # Ensure eager warmup runs prior to graph capture never skip kernels
+        # due to a stale all-zero flag from a prior batch.
+        self._fw_all_zero[0] = False
+        return super().prepare_dummy_inputs(*args, **kwargs)
+
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         res = super().prepare_inputs(input_batch, req_states)
         buf_size = self._fw_strength_buf.shape[0]
-        n_pad = min(int(input_batch.num_tokens_after_padding), buf_size)
+        raw_n_pad = int(input_batch.num_tokens_after_padding)
+        n_pad = min(raw_n_pad, buf_size)
         n_tok = min(int(input_batch.num_tokens), n_pad)
         qsl = input_batch.query_start_loc_np
         idx_map = input_batch.idx_mapping_np
-        for i in range(int(input_batch.num_reqs)):
+        num_reqs = int(input_batch.num_reqs)
+        fast = _freeweights_fast_enabled()
+        clamped = raw_n_pad > buf_size
+
+        if fast:
+            if num_reqs == 1:
+                q0 = min(int(qsl[0]), n_tok)
+                q1 = min(int(qsl[1]), n_tok)
+                if q1 > q0:
+                    ridx = int(idx_map[0])
+                    s = (
+                        float(self._req_fw_strength[ridx])
+                        if 0 <= ridx < self.max_num_reqs
+                        else self._fw_default_strength
+                    )
+                    all_zero = (not clamped) and (s == 0.0)
+                    state: tuple[Any, ...] = (raw_n_pad, n_tok, q0, q1, s)
+                else:
+                    s = 0.0
+                    all_zero = not clamped
+                    state = (raw_n_pad, n_tok, 0, 0, 0.0)
+                self._fw_all_zero[0] = all_zero
+                if state == self._fw_last_state:
+                    return res
+                if n_pad > 0:
+                    self._fw_strength_cpu_np[:n_pad] = 0.0
+                    if q1 > q0:
+                        self._fw_strength_cpu_np[q0:q1] = s
+                    self._fw_strength_buf[:n_pad].copy_(
+                        self._fw_strength_cpu[:n_pad], non_blocking=True)
+                self._fw_last_state = state
+                return res
+
+            spans: list[tuple[int, int, float]] = []
+            all_zero = not clamped
+            for i in range(num_reqs):
+                q0 = min(int(qsl[i]), n_tok)
+                q1 = min(int(qsl[i + 1]), n_tok)
+                if q1 > q0:
+                    ridx = int(idx_map[i])
+                    s = (
+                        float(self._req_fw_strength[ridx])
+                        if 0 <= ridx < self.max_num_reqs
+                        else self._fw_default_strength
+                    )
+                    spans.append((q0, q1, s))
+                    if s != 0.0:
+                        all_zero = False
+            state = (raw_n_pad, n_tok, tuple(spans))
+            self._fw_all_zero[0] = all_zero
+            if state == self._fw_last_state:
+                return res
+            if n_pad > 0:
+                self._fw_strength_cpu_np[:n_pad] = 0.0
+                for q0, q1, s in spans:
+                    self._fw_strength_cpu_np[q0:q1] = s
+                self._fw_strength_buf[:n_pad].copy_(
+                    self._fw_strength_cpu[:n_pad], non_blocking=True)
+            self._fw_last_state = state
+            return res
+
+        self._fw_all_zero[0] = False
+        self._fw_last_state = None
+        if n_pad > 0:
+            self._fw_strength_cpu_np[:n_pad] = 0.0
+        for i in range(num_reqs):
             q0 = min(int(qsl[i]), n_tok)
             q1 = min(int(qsl[i + 1]), n_tok)
             if q1 > q0:
@@ -188,8 +409,6 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
                     else self._fw_default_strength
                 )
                 self._fw_strength_cpu_np[q0:q1] = s
-        if n_pad > n_tok:
-            self._fw_strength_cpu_np[n_tok:n_pad] = 0.0
         if n_pad > 0:
             self._fw_strength_buf[:n_pad].copy_(
                 self._fw_strength_cpu[:n_pad], non_blocking=True)

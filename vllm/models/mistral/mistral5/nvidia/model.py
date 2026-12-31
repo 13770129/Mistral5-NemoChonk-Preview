@@ -85,7 +85,9 @@ from vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual import (
     warmup_fused_allreduce_wide_residual,
 )
 from vllm.models.mistral.mistral5.nvidia.freeweights import (
+    _freeweights_fast_enabled,
     apply_freeweights,
+    apply_freeweights_pair,
     get_freeweights_config,
     load_freeweights_layer_basis,
 )
@@ -306,7 +308,7 @@ class Mistral5DecoderLayer(nn.Module):
         self.layer_idx = layer_idx
         _, self._fw_strength, self._fw_mode = get_freeweights_config()
         fw_dev = (
-            torch.device("cuda", torch.cuda.current_device())
+            torch.device("cuda", torch.accelerator.current_device_index())
             if torch.cuda.is_available()
             else None
         )
@@ -316,6 +318,7 @@ class Mistral5DecoderLayer(nn.Module):
         else:
             self._fw_basis = None
         self._fw_strength_buf: torch.Tensor | None = None
+        self._fw_all_zero_ref: list[bool] | None = None
         self.hidden_size = config.hidden_size
         self.fuse_wide_ar = fuse_wide_ar
         self.routed_moe_overlap: RoutedMoEOverlap | None = None
@@ -435,6 +438,19 @@ class Mistral5DecoderLayer(nn.Module):
             )
             return (mixer_read, shortcut_read)
         return (mixer_read,)
+
+    def _can_skip_freeweights_eager(self, is_cuda: bool) -> bool:
+        if torch.compiler.is_compiling():
+            return False
+        if self._fw_all_zero_ref is None or not self._fw_all_zero_ref[0]:
+            return False
+        if (
+            in_piecewise_cudagraph()
+            or BreakableCUDAGraphCapture.is_active()
+            or not _freeweights_fast_enabled()
+        ):
+            return False
+        return not (is_cuda and torch.cuda.is_current_stream_capturing())
 
     def forward(
         self,
@@ -562,15 +578,20 @@ class Mistral5DecoderLayer(nn.Module):
             if scatter is not None
             else mixer_output
         )
-        if self._fw_basis is not None and not getattr(
-            self, "_loop_pass2_active", False
+        if (
+            self._fw_basis is not None
+            and not getattr(self, "_loop_pass2_active", False)
+            and not self._can_skip_freeweights_eager(update.is_cuda)
         ):
             if (
                 self._fw_basis.device != update.device
                 or self._fw_basis.dtype != update.dtype
             ):
-                self._fw_basis = self._fw_basis.to(
-                    device=update.device, dtype=update.dtype
+                self._fw_basis = (
+                    self._fw_basis.t()
+                    .to(device=update.device, dtype=update.dtype)
+                    .contiguous()
+                    .t()
                 )
             update = apply_freeweights(
                 update,
@@ -578,6 +599,7 @@ class Mistral5DecoderLayer(nn.Module):
                 self._fw_strength,
                 self._fw_mode,
                 strength_buf=self._fw_strength_buf,
+                inplace=True,
             )
         if overlap is not None:
             torch.ops.vllm.mistral5_routed_moe_late_fork(
@@ -721,28 +743,36 @@ class Mistral5DecoderLayer(nn.Module):
             self._fw_basis is not None
             and self.mlp is not None
             and not getattr(self, "_loop_pass2_active", False)
+            and not self._can_skip_freeweights_eager(update.is_cuda)
         ):
             if (
                 self._fw_basis.device != update.device
                 or self._fw_basis.dtype != update.dtype
             ):
-                self._fw_basis = self._fw_basis.to(
-                    device=update.device, dtype=update.dtype
+                self._fw_basis = (
+                    self._fw_basis.t()
+                    .to(device=update.device, dtype=update.dtype)
+                    .contiguous()
+                    .t()
                 )
-            update = apply_freeweights(
-                update,
-                self._fw_basis,
-                self._fw_strength,
-                self._fw_mode,
-                strength_buf=self._fw_strength_buf,
-            )
             if extra_update is not None:
-                extra_update = apply_freeweights(
+                update, extra_update = apply_freeweights_pair(
+                    update,
                     extra_update,
                     self._fw_basis,
                     self._fw_strength,
                     self._fw_mode,
                     strength_buf=self._fw_strength_buf,
+                    inplace=True,
+                )
+            else:
+                update = apply_freeweights(
+                    update,
+                    self._fw_basis,
+                    self._fw_strength,
+                    self._fw_mode,
+                    strength_buf=self._fw_strength_buf,
+                    inplace=True,
                 )
         if self.next_wide_reads is None:
             if reduce_update:
