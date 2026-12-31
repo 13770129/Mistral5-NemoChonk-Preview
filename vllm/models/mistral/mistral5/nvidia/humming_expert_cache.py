@@ -684,6 +684,33 @@ class HummingExpertCache:
 
     def remap_expert_ids(self, layer_idx: int, expert_ids: torch.Tensor) -> torch.Tensor:
         base = layer_idx * self.num_experts
+        if (
+            self._cpu_moe is not None
+            and expert_ids.is_cuda
+            and self.slot_of.device == expert_ids.device
+            and expert_ids.dtype == torch.int32
+            and expert_ids.is_contiguous()
+            and os.getenv("VLLM_HUMMING_FAST_REMAP_EIDS", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off")
+        ):
+            out = torch.empty_like(expert_ids)
+            n_eids = expert_ids.numel()
+            if n_eids > 0:
+                stream = int(
+                    torch.cuda.current_stream(expert_ids.device).cuda_stream
+                )
+                self._cpu_moe.lib.cuda_vault_launch_remap_eids_const(
+                    expert_ids.data_ptr(),
+                    out.data_ptr(),
+                    self.slot_of.data_ptr(),
+                    base,
+                    n_eids,
+                    self.num_experts,
+                    stream,
+                )
+            return out
         layer_slots = self.slot_of[base : base + self.num_experts]
         valid = (expert_ids >= 0) & (expert_ids < self.num_experts)
         safe_idx = expert_ids.clamp(0, self.num_experts - 1).long()

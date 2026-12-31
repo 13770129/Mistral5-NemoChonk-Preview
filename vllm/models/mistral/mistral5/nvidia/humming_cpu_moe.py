@@ -214,6 +214,17 @@ def _load_or_build_lib() -> ctypes.CDLL:
     ]
     lib.cuda_moe_launch_mul_sum_join.restype = None
 
+    lib.cuda_vault_launch_remap_eids_const.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_remap_eids_const.restype = None
+
     _LIB = lib
     return lib
 

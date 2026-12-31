@@ -1944,6 +1944,28 @@ __global__ void vault_remap_eids_kernel(
     }
 }
 
+// Remaps expert ids using a constant layer_base (no device layer_idx read).
+// Supports both in-place (src_eids == dst_eids) and out-of-place operation,
+// preserving out-of-range ids and clamping unmapped slots (< 0) to 0.
+__global__ void remap_eids_const_kernel(
+    const int32_t* src_eids,
+    int32_t* dst_eids,
+    const int32_t* __restrict__ slot_of,
+    int layer_base, int num_eids, int num_experts
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = idx; i < num_eids; i += stride) {
+        const int eid = src_eids[i];
+        if (eid >= 0 && eid < num_experts) {
+            const int mapped = slot_of[layer_base + eid];
+            dst_eids[i] = mapped >= 0 ? mapped : 0;
+        } else {
+            dst_eids[i] = eid;
+        }
+    }
+}
+
 // Single-CTA (256 threads) kernel: writes ONLY active vault BF16 rows back
 // into the mailbox (stopping empty zero-row writes over PCIe x1), publishes
 // vault_row_mask on the done cache line, then echoes doorbell -> done with
@@ -2546,6 +2568,18 @@ void cuda_vault_launch_remap_eids(void* expert_ids,
     vault_remap_eids_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
         (int32_t*)expert_ids, (const int32_t*)vault_slot_of,
         (const int32_t*)layer_idx_dev, num_eids, num_experts);
+}
+
+void cuda_vault_launch_remap_eids_const(const void* src_eids, void* dst_eids,
+                                        const void* slot_of, int layer_base,
+                                        int num_eids, int num_experts,
+                                        void* stream) {
+    if (num_eids <= 0 || num_experts <= 0) return;
+    int blocks = (num_eids + 255) / 256;
+    if (blocks > 16) blocks = 16;
+    remap_eids_const_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        (const int32_t*)src_eids, (int32_t*)dst_eids, (const int32_t*)slot_of,
+        layer_base, num_eids, num_experts);
 }
 
 void cuda_vault_launch_pack_and_signal(const void* src_y,

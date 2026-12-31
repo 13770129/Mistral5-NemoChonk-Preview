@@ -110,6 +110,17 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.cuda_vault_launch_remap_eids.restype = None
 
+    lib.cuda_vault_launch_remap_eids_const.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_launch_remap_eids_const.restype = None
+
     lib.cuda_vault_launch_pack_and_signal.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -411,6 +422,7 @@ class HummingRemoteVault:
         ).strip().lower() not in ("0", "false", "no", "off")
         self._prefill_bufs = None
         self._prefill_pipe_bufs = None
+        self._prefill_pipe_chunk: int = 0
         self._prefill_host_bufs = None
         self._prefill_out_dev0 = None
         self.lib.cuda_vault_watcher_start(
@@ -1020,13 +1032,13 @@ class HummingRemoteVault:
             torch.cuda.set_stream(cur0)
             return local_topk_ids
 
-        # W10-30: Full-duplex chunked double-buffered prefill pipeline.
-        # Moves GPU0 D2H + H2D off cur0 (so GPU0 local prepare_layer + MoE
-        # starts immediately without waiting ~3.5ms for a 24 MiB D2H) and
-        # overlaps chunk c's GPU1 compute with chunk c+1's H2D and chunk c-1's
-        # D2H->GPU0 H2D using fixed 2x1024 GPU1 staging (saves 6-30 MiB peak
-        # GPU1 VRAM vs dynamic M-token x_v allocation).
-        CHUNK = 1024
+        # W10-30 / W10-38: Full-duplex chunked double-buffered prefill pipeline.
+        # W10-38 defaults CHUNK=2048 when GPU1 has >=256 MiB safety margin after
+        # allocation (auto-falling back to 1024 if tight), halving GPU1 Vault
+        # weight reads and 64-row padding waste on 4K-1M prefills.
+        if self._prefill_pipe_chunk <= 0:
+            self._prefill_pipe_chunk = self._resolve_prefill_pipe_chunk()
+        CHUNK = self._prefill_pipe_chunk
         n_chunks = (M + CHUNK - 1) // CHUNK
         while len(self._ev_d2h_chunks) < n_chunks:
             self._ev_d2h_chunks.append(torch.cuda.Event())
@@ -1142,8 +1154,33 @@ class HummingRemoteVault:
             ) = self._prefill_pipe_bufs
 
             lv1 = self.vault_slot_of_dev1[base : base + self.num_experts]
+            use_fast_remap = os.getenv(
+                "VLLM_HUMMING_FAST_REMAP_EIDS", "1"
+            ).strip().lower() not in ("0", "false", "no", "off")
 
             def _remap_pipe(eids):
+                if (
+                    use_fast_remap
+                    and eids.dtype == torch.int32
+                    and eids.is_contiguous()
+                ):
+                    n_eids = eids.numel()
+                    if n_eids > 0:
+                        st = int(
+                            torch.cuda.current_stream(
+                                self.vault_device
+                            ).cuda_stream
+                        )
+                        self.lib.cuda_vault_launch_remap_eids_const(
+                            eids.data_ptr(),
+                            eids.data_ptr(),
+                            self.vault_slot_of_dev1.data_ptr(),
+                            base,
+                            n_eids,
+                            self.num_experts,
+                            st,
+                        )
+                    return eids
                 ve = (eids >= 0) & (eids < self.num_experts)
                 se = eids.clamp(0, self.num_experts - 1).long()
                 return torch.where(ve, lv1[se].clamp_min(0), eids)
@@ -1291,6 +1328,33 @@ class HummingRemoteVault:
         self._prefill_pipe_used = True
         self._prefill_pipe_active = True
         return local_topk_ids
+
+    def _resolve_prefill_pipe_chunk(self) -> int:
+        raw = os.getenv("VLLM_HUMMING_VAULT_PREFILL_CHUNK", "2048").strip()
+        try:
+            req = int(raw) if raw else 2048
+        except ValueError:
+            req = 2048
+        req = max(256, min(4096, req))
+        c_sz = torch.empty((), dtype=self._c_dtype).element_size()
+        d_sz = torch.empty((), dtype=self._down_dtype).element_size()
+        bytes_per_tok = (
+            self._topk * (self._N_gate * c_sz + self._down_w * d_sz + self._K * c_sz)
+            + 2 * (self._K * 2 + self._topk * 8 + self._K * c_sz)
+        )
+        chosen = req
+        if chosen > 1024 and torch.cuda.is_available():
+            free_b, _ = torch.cuda.mem_get_info(self.vault_device)
+            need_b = chosen * bytes_per_tok
+            if need_b + (256 << 20) > free_b:
+                chosen = 1024
+        logger.info(
+            "HummingRemoteVault prefill pipeline CHUNK=%d (requested=%d, %.1f MiB staging)",
+            chosen,
+            req,
+            (chosen * bytes_per_tok) / (1024 * 1024),
+        )
+        return chosen
 
     def finish_prefill_async(self, output: torch.Tensor, num_tokens: int) -> None:
         if num_tokens <= 0:
