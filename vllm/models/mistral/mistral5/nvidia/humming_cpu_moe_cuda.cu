@@ -233,34 +233,75 @@ __device__ __forceinline__ void stage_vault_payload(
     copy_bf16_masked_vec(vmb->x_bf16, x_bf16, M, K, vault_row_mask);
 }
 
-// Standalone vault dispatch (used when n_miss == 0).
-__device__ __forceinline__ void dispatch_vault_stage(
+// Standalone dual-vault dispatch (used when n_miss == 0). Stages both primary
+// and peer vault payloads before ONE coalesced __threadfence_system().
+__device__ __forceinline__ void dispatch_dual_vault_stage(
     const int32_t* __restrict__ s_topk_ids,
     const float* __restrict__ s_weights,
     RemoteVaultMailbox* __restrict__ vmb,
     uint32_t* __restrict__ vault_dev_seq,
+    int n_vault, uint32_t vault_row_mask,
+    const int32_t* __restrict__ s_topk_ids2,
+    const float* __restrict__ s_weights2,
+    RemoteVaultMailbox* __restrict__ peer_vmb,
+    uint32_t* __restrict__ peer_dev_seq,
+    int n_vault2, uint32_t vault2_row_mask,
     const uint16_t* __restrict__ x_bf16,
-    int layer_idx, int M, int topk, int K,
-    int n_vault, uint32_t vault_row_mask) {
+    int layer_idx, int M, int topk, int K) {
     const int tid = threadIdx.x;
-    if (n_vault > 0) {
+    const bool fire0 = (vmb != nullptr && vault_dev_seq != nullptr && n_vault > 0);
+    const bool fire1 = (peer_vmb != nullptr && peer_dev_seq != nullptr && n_vault2 > 0);
+    if (fire0) {
         stage_vault_payload(s_topk_ids, s_weights, vmb, x_bf16,
                             M, topk, K, vault_row_mask);
+    }
+    if (fire1) {
+        stage_vault_payload(s_topk_ids2, s_weights2, peer_vmb, x_bf16,
+                            M, topk, K, vault2_row_mask);
+    }
+    if (fire0 || fire1) {
         __syncthreads();
-        if (tid == 0) {
-            vmb->layer_idx = layer_idx;
-            vmb->M = M;
-            vmb->topk = topk;
-            vmb->n_vault_routes = n_vault;
-            uint32_t vseq = (vault_dev_seq[0] + 1u) & SEQ24_MASK;
-            if (vseq == 0u) vseq = 1u;
-            vault_dev_seq[0] = vseq;
-            vault_dev_seq[1] = ((vault_row_mask & 0xFFu) << 24) | vseq;
-            __threadfence_system();
-            store_release_sys_u32(&vmb->doorbell, vseq);
+    }
+    if (tid == 0) {
+        uint32_t vseq0 = 0u;
+        uint32_t vseq1 = 0u;
+        if (vmb != nullptr && vault_dev_seq != nullptr) {
+            if (n_vault > 0) {
+                vmb->layer_idx = layer_idx;
+                vmb->M = M;
+                vmb->topk = topk;
+                vmb->n_vault_routes = n_vault;
+                vseq0 = (vault_dev_seq[0] + 1u) & SEQ24_MASK;
+                if (vseq0 == 0u) vseq0 = 1u;
+                vault_dev_seq[0] = vseq0;
+                vault_dev_seq[1] = ((vault_row_mask & 0xFFu) << 24) | vseq0;
+            } else {
+                vault_dev_seq[1] = 0u;
+            }
         }
-    } else if (tid == 0) {
-        vault_dev_seq[1] = 0;
+        if (peer_vmb != nullptr && peer_dev_seq != nullptr) {
+            if (n_vault2 > 0) {
+                peer_vmb->layer_idx = layer_idx;
+                peer_vmb->M = M;
+                peer_vmb->topk = topk;
+                peer_vmb->n_vault_routes = n_vault2;
+                vseq1 = (peer_dev_seq[0] + 1u) & SEQ24_MASK;
+                if (vseq1 == 0u) vseq1 = 1u;
+                peer_dev_seq[0] = vseq1;
+                peer_dev_seq[1] = ((vault2_row_mask & 0xFFu) << 24) | vseq1;
+            } else {
+                peer_dev_seq[1] = 0u;
+            }
+        }
+        if (vseq0 != 0u || vseq1 != 0u) {
+            __threadfence_system();
+            if (vseq0 != 0u) {
+                store_release_sys_u32(&vmb->doorbell, vseq0);
+            }
+            if (vseq1 != 0u) {
+                store_release_sys_u32(&peer_vmb->doorbell, vseq1);
+            }
+        }
     }
 }
 
@@ -503,12 +544,16 @@ __global__ void hybrid_dispatch_kernel(
     int vault_promote_thresh = 0,
     int ghost_window = 1024,
     int vault_swap_enabled = 0,
-    int dedup_x_bf16 = 0
+    int dedup_x_bf16 = 0,
+    uint32_t* __restrict__ peer_vault_dev_seq = nullptr,
+    RemoteVaultMailbox* __restrict__ peer_vmb = nullptr
 ) {
     __shared__ int s_n_miss;
     __shared__ int s_n_vault;
+    __shared__ int s_n_vault2;
     __shared__ uint32_t s_miss_row_mask;
     __shared__ uint32_t s_vault_row_mask;
+    __shared__ uint32_t s_vault2_row_mask;
     __shared__ int64_t s_cur_step;
     __shared__ int s_n_promo;
     __shared__ int s_n_gpu_hits;
@@ -524,6 +569,8 @@ __global__ void hybrid_dispatch_kernel(
     __shared__ __align__(16) float s_miss_weights[CPU_MOE_MAX_MISS][CPU_MOE_MAX_M];
     __shared__ __align__(16) int s_vault_topk_ids[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
     __shared__ __align__(16) float s_vault_weights[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
+    __shared__ __align__(16) int s_vault2_topk_ids[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
+    __shared__ __align__(16) float s_vault2_weights[CPU_MOE_MAX_M * VAULT_MAX_TOPK];
     __shared__ __align__(16) int s_hash_e[256];
     __shared__ __align__(16) int s_hash_j[256];
     __shared__ int s_tok_hit_counts[CPU_MOE_MAX_M];
@@ -531,6 +578,8 @@ __global__ void hybrid_dispatch_kernel(
     const int layer_base = layer_idx * num_experts;
     const bool vault_enabled =
         vmb != nullptr && vault_slot_of != nullptr && vault_dev_seq != nullptr;
+    const bool peer_vault_enabled =
+        vault_enabled && peer_vmb != nullptr && peer_vault_dev_seq != nullptr;
     // Per-launch dynamic slot count so CUDA-graph captures observe
     // elastic VMM growth/shrink without recapturing.
     const int n_slots = *active_n_slots_ptr;
@@ -563,8 +612,10 @@ __global__ void hybrid_dispatch_kernel(
         s_cur_step = cur_step;
         s_n_miss = 0;
         s_n_vault = 0;
+        s_n_vault2 = 0;
         s_miss_row_mask = 0u;
         s_vault_row_mask = 0u;
+        s_vault2_row_mask = 0u;
         s_n_active_routes = 0;
     }
     if (tid < M) s_tok_hit_counts[tid] = 0;
@@ -575,6 +626,10 @@ __global__ void hybrid_dispatch_kernel(
     for (int i = tid; i < M * topk; i += blockDim.x) {
         s_vault_topk_ids[i] = -1;
         s_vault_weights[i] = 0.0f;
+        if (peer_vault_enabled) {
+            s_vault2_topk_ids[i] = -1;
+            s_vault2_weights[i] = 0.0f;
+        }
     }
     __syncthreads();
 
@@ -620,35 +675,45 @@ __global__ void hybrid_dispatch_kernel(
                 if (prev == old_bits) break;
                 old_val = static_cast<int64_t>(prev);
             }
-        } else if (vault_enabled &&
-                   vault_slot_of[layer_base + e] >= 0) {
-            hit_topk_ids[r] = -1;
-            s_vault_topk_ids[r] = e;
-            s_vault_weights[r] = topk_weights[r];
-            atomicAdd(&s_n_vault, 1);
-            atomicOr(&s_vault_row_mask, 1u << m);
         } else {
-            hit_topk_ids[r] = -1;
-            if (vault_enabled) s_vault_topk_ids[r] = -1;
-            atomicOr(&s_miss_row_mask, 1u << m);
-            // Register the miss expert in the shared linear-probe hash.
-            unsigned h =
-                (static_cast<unsigned>(e) * 2654435761u) & 255u;
-            for (int probe = 0; probe < 256; ++probe) {
-                unsigned hh = (h + probe) & 255u;
-                // Lock-free claim: CAS an empty bucket (-1 -> e).
-                const int prev = atomicCAS(&s_hash_e[hh], -1, e);
-                if (prev == e) {
-                    break;  // already registered
-                }
-                if (prev == -1) {
-                    const int slot_idx = atomicAdd(&s_n_miss, 1);
-                    s_hash_j[hh] = slot_idx;
-                    if (slot_idx < CPU_MOE_MAX_MISS) {
-                        s_miss_eids[slot_idx] = e;
-                        s_miss_ntoks[slot_idx] = 0;
+            const int vs = vault_enabled ? vault_slot_of[layer_base + e] : -1;
+            if (vs >= 0 && (vs & VAULT_PEER_SLOT_FLAG) == 0) {
+                hit_topk_ids[r] = -1;
+                s_vault_topk_ids[r] = e;
+                s_vault_weights[r] = topk_weights[r];
+                atomicAdd(&s_n_vault, 1);
+                atomicOr(&s_vault_row_mask, 1u << m);
+            } else if (peer_vault_enabled && vs >= 0 &&
+                       (vs & VAULT_PEER_SLOT_FLAG) != 0) {
+                hit_topk_ids[r] = -1;
+                s_vault_topk_ids[r] = -1;
+                s_vault2_topk_ids[r] = e;
+                s_vault2_weights[r] = topk_weights[r];
+                atomicAdd(&s_n_vault2, 1);
+                atomicOr(&s_vault2_row_mask, 1u << m);
+            } else {
+                hit_topk_ids[r] = -1;
+                if (vault_enabled) s_vault_topk_ids[r] = -1;
+                atomicOr(&s_miss_row_mask, 1u << m);
+                // Register the miss expert in the shared linear-probe hash.
+                unsigned h =
+                    (static_cast<unsigned>(e) * 2654435761u) & 255u;
+                for (int probe = 0; probe < 256; ++probe) {
+                    unsigned hh = (h + probe) & 255u;
+                    // Lock-free claim: CAS an empty bucket (-1 -> e).
+                    const int prev = atomicCAS(&s_hash_e[hh], -1, e);
+                    if (prev == e) {
+                        break;  // already registered
                     }
-                    break;
+                    if (prev == -1) {
+                        const int slot_idx = atomicAdd(&s_n_miss, 1);
+                        s_hash_j[hh] = slot_idx;
+                        if (slot_idx < CPU_MOE_MAX_MISS) {
+                            s_miss_eids[slot_idx] = e;
+                            s_miss_ntoks[slot_idx] = 0;
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -663,8 +728,13 @@ __global__ void hybrid_dispatch_kernel(
             const int e = topk_ids[r];
             if (e < 0 || e >= num_experts) continue;
             if (slot_of[layer_base + e] >= 0) continue;
-            if (vault_enabled &&
-                vault_slot_of[layer_base + e] >= 0) continue;
+            if (vault_enabled) {
+                const int vs = vault_slot_of[layer_base + e];
+                if (vs >= 0 &&
+                    ((vs & VAULT_PEER_SLOT_FLAG) == 0 || peer_vault_enabled)) {
+                    continue;
+                }
+            }
             unsigned h =
                 (static_cast<unsigned>(e) * 2654435761u) & 255u;
             for (int probe = 0; probe < 256; ++probe) {
@@ -690,8 +760,10 @@ __global__ void hybrid_dispatch_kernel(
     if (tid < M) tok_hit_counts[tid] = s_tok_hit_counts[tid];
     const int n_miss = n_miss_reg;
     const int n_vault = s_n_vault;
+    const int n_vault2 = s_n_vault2;
     const uint32_t miss_row_mask = s_miss_row_mask;
     const uint32_t vault_row_mask = s_vault_row_mask;
+    const uint32_t vault2_row_mask = s_vault2_row_mask;
     if (tid == 0) {
         stats[0] += 1;
         stats[1] += s_n_active_routes;
@@ -743,6 +815,10 @@ __global__ void hybrid_dispatch_kernel(
             stage_vault_payload(s_vault_topk_ids, s_vault_weights,
                                 vmb, x_bf16, M, topk, K, vault_row_mask);
         }
+        if (peer_vault_enabled && n_vault2 > 0) {
+            stage_vault_payload(s_vault2_topk_ids, s_vault2_weights,
+                                peer_vmb, x_bf16, M, topk, K, vault2_row_mask);
+        }
         __syncthreads();
         if (tid == 0) {
             mb->layer_idx = layer_idx;
@@ -755,6 +831,7 @@ __global__ void hybrid_dispatch_kernel(
             dev_seq[0] = seq;
             dev_seq[1] = ((miss_row_mask & 0xFFu) << 24) | seq;
             uint32_t vseq = 0;
+            uint32_t vseq2 = 0;
             if (vault_enabled) {
                 if (n_vault > 0) {
                     vmb->layer_idx = layer_idx;
@@ -769,9 +846,27 @@ __global__ void hybrid_dispatch_kernel(
                     vault_dev_seq[1] = 0;
                 }
             }
+            if (peer_vault_enabled) {
+                if (n_vault2 > 0) {
+                    peer_vmb->layer_idx = layer_idx;
+                    peer_vmb->M = M;
+                    peer_vmb->topk = topk;
+                    peer_vmb->n_vault_routes = n_vault2;
+                    vseq2 = (peer_vault_dev_seq[0] + 1u) & SEQ24_MASK;
+                    if (vseq2 == 0u) vseq2 = 1u;
+                    peer_vault_dev_seq[0] = vseq2;
+                    peer_vault_dev_seq[1] =
+                        ((vault2_row_mask & 0xFFu) << 24) | vseq2;
+                } else {
+                    peer_vault_dev_seq[1] = 0;
+                }
+            }
             __threadfence_system();
             if (vseq != 0) {
                 store_release_sys_u32(&vmb->doorbell, vseq);
+            }
+            if (vseq2 != 0) {
+                store_release_sys_u32(&peer_vmb->doorbell, vseq2);
             }
             store_release_sys_u32(&mb->doorbell, seq);
         }
@@ -887,8 +982,10 @@ __global__ void hybrid_dispatch_kernel(
                             const int v_slot = vault_slot_of[new_owner];
                             if (v_slot == -2) {
                                 ok = false;
-                            } else if (v_slot >= 0 && old_owner >= 0 &&
-                                old_owner != new_owner) {
+                            } else if (v_slot >= 0 &&
+                                       (v_slot & VAULT_PEER_SLOT_FLAG) == 0 &&
+                                       old_owner >= 0 &&
+                                       old_owner != new_owner) {
                                 const int old_vslot = vault_slot_of[old_owner];
                                 if (old_vslot == -1) {
                                     const uint32_t head =
@@ -946,11 +1043,16 @@ __global__ void hybrid_dispatch_kernel(
             *fetch_count = actual;
         }
     } else {
-    // Ring the vault doorbell before the eviction/promotion scan below.
+    // Ring the vault doorbell(s) before the eviction/promotion scan below.
     if (vault_enabled) {
-        dispatch_vault_stage(s_vault_topk_ids, s_vault_weights,
-                             vmb, vault_dev_seq, x_bf16,
-                             layer_idx, M, topk, K, n_vault, vault_row_mask);
+        dispatch_dual_vault_stage(
+            s_vault_topk_ids, s_vault_weights,
+            vmb, vault_dev_seq, n_vault, vault_row_mask,
+            s_vault2_topk_ids, s_vault2_weights,
+            peer_vault_enabled ? peer_vmb : nullptr,
+            peer_vault_enabled ? peer_vault_dev_seq : nullptr,
+            n_vault2, vault2_row_mask,
+            x_bf16, layer_idx, M, topk, K);
     }
         const bool vault_promo_active =
             max_promote > 0 && vault_enabled &&
@@ -1032,8 +1134,10 @@ __global__ void hybrid_dispatch_kernel(
                             const int v_slot = vault_slot_of[new_owner];
                             if (v_slot == -2) {
                                 ok = false;
-                            } else if (v_slot >= 0 && old_owner >= 0 &&
-                                old_owner != new_owner) {
+                            } else if (v_slot >= 0 &&
+                                       (v_slot & VAULT_PEER_SLOT_FLAG) == 0 &&
+                                       old_owner >= 0 &&
+                                       old_owner != new_owner) {
                                 const int old_vslot = vault_slot_of[old_owner];
                                 if (old_vslot == -1) {
                                     const uint32_t head =
@@ -1136,13 +1240,17 @@ __global__ void hybrid_join_kernel(
     CpuMoeMailbox* __restrict__ mb,
     int M, int K,
     const uint32_t* __restrict__ vault_dev_seq,
-    RemoteVaultMailbox* __restrict__ vmb
+    RemoteVaultMailbox* __restrict__ vmb,
+    const uint32_t* __restrict__ peer_vault_dev_seq = nullptr,
+    RemoteVaultMailbox* __restrict__ peer_vmb = nullptr
 ) {
     __shared__ uint32_t s_expected;
     __shared__ uint32_t s_vault_expected;
+    __shared__ uint32_t s_vault2_expected;
     __shared__ uint32_t s_hit_mask;
     __shared__ uint32_t s_miss_mask;
     __shared__ uint32_t s_vault_mask;
+    __shared__ uint32_t s_vault2_mask;
     const int tid = threadIdx.x;
     if (tid == 0) {
         const uint32_t raw_seq = dev_seq[1];
@@ -1150,8 +1258,14 @@ __global__ void hybrid_join_kernel(
         const uint32_t raw_vseq =
             (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0u;
         const uint32_t vault_expected = raw_vseq & SEQ24_MASK;
+        const uint32_t raw_vseq2 =
+            (peer_vmb != nullptr && peer_vault_dev_seq != nullptr)
+                ? peer_vault_dev_seq[1]
+                : 0u;
+        const uint32_t vault2_expected = raw_vseq2 & SEQ24_MASK;
         s_expected = expected;
         s_vault_expected = vault_expected;
+        s_vault2_expected = vault2_expected;
         if (expected != 0u) {
             while (load_acquire_sys_u32(&mb->done) != expected) {
                 #if __CUDA_ARCH__ >= 700
@@ -1161,6 +1275,13 @@ __global__ void hybrid_join_kernel(
         }
         if (vault_expected != 0u) {
             while (load_acquire_sys_u32(&vmb->done) != vault_expected) {
+                #if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+                #endif
+            }
+        }
+        if (vault2_expected != 0u) {
+            while (load_acquire_sys_u32(&peer_vmb->done) != vault2_expected) {
                 #if __CUDA_ARCH__ >= 700
                 __nanosleep(200);
                 #endif
@@ -1189,31 +1310,47 @@ __global__ void hybrid_join_kernel(
                 if (vmask == 0u) vmask = 0xFFFFFFFFu;
             }
         }
+        uint32_t vmask2 = 0u;
+        if (vault2_expected != 0u) {
+            vmask2 = raw_vseq2 >> 24;
+            if (vmask2 == 0u) {
+                vmask2 = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &peer_vmb->vault_row_mask));
+                if (vmask2 == 0u) vmask2 = 0xFFFFFFFFu;
+            }
+        }
         s_hit_mask = hmask;
         s_miss_mask = mmask;
         s_vault_mask = vmask;
+        s_vault2_mask = vmask2;
     }
     __syncthreads();
     const uint32_t expected = s_expected;
     const uint32_t vault_expected = s_vault_expected;
-    if (expected == 0 && vault_expected == 0) return;
+    const uint32_t vault2_expected = s_vault2_expected;
+    if (expected == 0 && vault_expected == 0 && vault2_expected == 0) return;
     const uint32_t hit_mask = s_hit_mask;
     const uint32_t miss_mask = s_miss_mask;
     const uint32_t vault_mask = s_vault_mask;
-    // Skip hit-only rows (has_hit && !has_miss && !has_vault); compact all
-    // remaining rows into a single 256-thread flat loop so PCIe loads saturate
-    // all 8 warps simultaneously instead of 96 threads per row.
-    const uint32_t work_mask = (~hit_mask) | miss_mask | vault_mask;
+    const uint32_t vault2_mask = s_vault2_mask;
+    // Skip hit-only rows (has_hit && !has_miss && !has_vault && !has_vault2);
+    // compact all remaining rows into a single 256-thread flat loop so PCIe
+    // loads saturate all 8 warps simultaneously instead of 96 threads per row.
+    const uint32_t work_mask = (~hit_mask) | miss_mask | vault_mask | vault2_mask;
     uint32_t packed_work = 0u;
     const int n_work = pack_active_rows(M, work_mask, &packed_work);
     if (n_work == 0) return;
 
     const uintptr_t vmb_addr = (vault_expected != 0)
         ? reinterpret_cast<uintptr_t>(vmb->y_bf16) : 0u;
+    const uintptr_t peer_vmb_addr = (vault2_expected != 0)
+        ? reinterpret_cast<uintptr_t>(peer_vmb->y_bf16) : 0u;
     const bool aligned =
         (((reinterpret_cast<uintptr_t>(output) |
            reinterpret_cast<uintptr_t>(mb->y_f32) |
-           vmb_addr) & 15u) == 0);
+           vmb_addr |
+           peer_vmb_addr) & 15u) == 0);
     if (aligned && (K & 7) == 0) {
         const int vec_per_row = K >> 3;
         const int total_vec = n_work * vec_per_row;
@@ -1225,6 +1362,7 @@ __global__ void hybrid_join_kernel(
             const bool has_hit = (hit_mask & bit) != 0u;
             const bool has_miss = (miss_mask & bit) != 0u;
             const bool has_vault = (vault_mask & bit) != 0u;
+            const bool has_vault2 = (vault2_mask & bit) != 0u;
             const int off = m * K + (c << 3);
             float a[8];
             if (has_hit) {
@@ -1260,6 +1398,17 @@ __global__ void hybrid_join_kernel(
                     a[j] += __bfloat162float(__ushort_as_bfloat16(vt[j]));
                 }
             }
+            if (has_vault2) {
+                const uint4 v1 = load_cv_v4_u32(
+                    reinterpret_cast<const uint32_t*>(
+                        peer_vmb->y_bf16 + off));
+                const uint16_t* vt =
+                    reinterpret_cast<const uint16_t*>(&v1);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    a[j] += __bfloat162float(__ushort_as_bfloat16(vt[j]));
+                }
+            }
             __nv_bfloat16 out_bf[8];
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -1279,12 +1428,17 @@ __global__ void hybrid_join_kernel(
             const bool has_hit = (hit_mask & bit) != 0u;
             const bool has_miss = (miss_mask & bit) != 0u;
             const bool has_vault = (vault_mask & bit) != 0u;
+            const bool has_vault2 = (vault2_mask & bit) != 0u;
             const int off = m * K + c;
             float acc = has_hit ? __bfloat162float(output[off]) : 0.0f;
             if (has_miss) acc += load_cv_f32(&mb->y_f32[off]);
             if (has_vault) {
                 acc += __bfloat162float(
                     __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[off])));
+            }
+            if (has_vault2) {
+                acc += __bfloat162float(
+                    __ushort_as_bfloat16(load_cv_u16(&peer_vmb->y_bf16[off])));
             }
             output[off] = __float2bfloat16(acc);
         }
@@ -1307,7 +1461,9 @@ __global__ void hybrid_mul_sum_join_kernel(
     CpuMoeMailbox* __restrict__ mb,
     int M, int topk, int K,
     const uint32_t* __restrict__ vault_dev_seq,
-    RemoteVaultMailbox* __restrict__ vmb
+    RemoteVaultMailbox* __restrict__ vmb,
+    const uint32_t* __restrict__ peer_vault_dev_seq = nullptr,
+    RemoteVaultMailbox* __restrict__ peer_vmb = nullptr
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -1315,8 +1471,10 @@ __global__ void hybrid_mul_sum_join_kernel(
     __shared__ float s_w[VAULT_MAX_TOPK];
     __shared__ uint32_t s_expected;
     __shared__ uint32_t s_vault_expected;
+    __shared__ uint32_t s_vault2_expected;
     __shared__ uint32_t s_miss_mask;
     __shared__ uint32_t s_vault_mask;
+    __shared__ uint32_t s_vault2_mask;
     const int tid = threadIdx.x;
 
     // Phase 1: resolve row m's hit slots.
@@ -1394,8 +1552,14 @@ __global__ void hybrid_mul_sum_join_kernel(
         const uint32_t raw_vseq =
             (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0u;
         const uint32_t vault_expected = raw_vseq & SEQ24_MASK;
+        const uint32_t raw_vseq2 =
+            (peer_vmb != nullptr && peer_vault_dev_seq != nullptr)
+                ? peer_vault_dev_seq[1]
+                : 0u;
+        const uint32_t vault2_expected = raw_vseq2 & SEQ24_MASK;
         s_expected = expected;
         s_vault_expected = vault_expected;
+        s_vault2_expected = vault2_expected;
         if (expected != 0u) {
             while (load_acquire_sys_u32(&mb->done) != expected) {
                 #if __CUDA_ARCH__ >= 700
@@ -1410,8 +1574,16 @@ __global__ void hybrid_mul_sum_join_kernel(
                 #endif
             }
         }
+        if (vault2_expected != 0u) {
+            while (load_acquire_sys_u32(&peer_vmb->done) != vault2_expected) {
+                #if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+                #endif
+            }
+        }
         uint32_t mmask = 0u;
         uint32_t vmask = 0u;
+        uint32_t vmask2 = 0u;
         if (expected != 0u) {
             mmask = raw_seq >> 24;
             if (mmask == 0u) {
@@ -1430,27 +1602,42 @@ __global__ void hybrid_mul_sum_join_kernel(
                 if (vmask == 0u) vmask = 0xFFFFFFFFu;
             }
         }
+        if (vault2_expected != 0u) {
+            vmask2 = raw_vseq2 >> 24;
+            if (vmask2 == 0u) {
+                vmask2 = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &peer_vmb->vault_row_mask));
+                if (vmask2 == 0u) vmask2 = 0xFFFFFFFFu;
+            }
+        }
         s_miss_mask = mmask;
         s_vault_mask = vmask;
+        s_vault2_mask = vmask2;
     }
     __syncthreads();
 
     const uint32_t expected = s_expected;
     const uint32_t vault_expected = s_vault_expected;
+    const uint32_t vault2_expected = s_vault2_expected;
     const uint32_t bit = 1u << m;
     const bool has_miss = (s_miss_mask & bit) != 0u;
     const bool has_vault = (s_vault_mask & bit) != 0u;
+    const bool has_vault2 = (s_vault2_mask & bit) != 0u;
 
     if (reg_fast) {
         // When no CPU/Vault fired and row has no hits, leave output untouched
         // (matches separate moe_fused_mul_sum + hybrid_join early return).
-        if (expected == 0 && vault_expected == 0 && !has_hit) return;
+        if (expected == 0 && vault_expected == 0 && vault2_expected == 0 && !has_hit) return;
         if (tid >= vec_per_row) return;
         const int off = m * K + (tid << 3);
         const uintptr_t vmb_addr = (vault_expected != 0)
             ? reinterpret_cast<uintptr_t>(vmb->y_bf16) : 0u;
+        const uintptr_t peer_vmb_addr = (vault2_expected != 0)
+            ? reinterpret_cast<uintptr_t>(peer_vmb->y_bf16) : 0u;
         const bool mb_aligned =
-            (((reinterpret_cast<uintptr_t>(mb->y_f32) | vmb_addr) & 15u) == 0);
+            (((reinterpret_cast<uintptr_t>(mb->y_f32) | vmb_addr |
+               peer_vmb_addr) & 15u) == 0);
         if (has_miss) {
             if (mb_aligned) {
                 const float4 y0 = load_cv_v4_f32(mb->y_f32 + off);
@@ -1483,6 +1670,24 @@ __global__ void hybrid_mul_sum_join_kernel(
                 }
             }
         }
+        if (has_vault2) {
+            if (mb_aligned) {
+                const uint4 v1 = load_cv_v4_u32(
+                    reinterpret_cast<const uint32_t*>(peer_vmb->y_bf16 + off));
+                const uint16_t* vt = reinterpret_cast<const uint16_t*>(&v1);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    hit_r[j] += __bfloat162float(__ushort_as_bfloat16(vt[j]));
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    hit_r[j] += __bfloat162float(
+                        __ushort_as_bfloat16(
+                            load_cv_u16(&peer_vmb->y_bf16[off + j])));
+                }
+            }
+        }
         alignas(16) __nv_bfloat16 out_bf[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -1492,8 +1697,8 @@ __global__ void hybrid_mul_sum_join_kernel(
             reinterpret_cast<__nv_bfloat16*>(output) + off) =
             *reinterpret_cast<const uint4*>(out_bf);
     } else {
-        if (expected == 0 && vault_expected == 0) return;
-        if (has_hit && !has_miss && !has_vault) return;
+        if (expected == 0 && vault_expected == 0 && vault2_expected == 0) return;
+        if (has_hit && !has_miss && !has_vault && !has_vault2) return;
         const int row_off = m * K;
         for (int c = tid; c < K; c += blockDim.x) {
             const int off = row_off + c;
@@ -1502,6 +1707,10 @@ __global__ void hybrid_mul_sum_join_kernel(
             if (has_vault) {
                 acc += __bfloat162float(
                     __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[off])));
+            }
+            if (has_vault2) {
+                acc += __bfloat162float(
+                    __ushort_as_bfloat16(load_cv_u16(&peer_vmb->y_bf16[off])));
             }
             output[off] = __float2bfloat16(acc);
         }
@@ -1525,15 +1734,19 @@ hybrid_mul_sum_join_1cta_kernel(
     CpuMoeMailbox* __restrict__ mb,
     int M, int topk, int K,
     const uint32_t* __restrict__ vault_dev_seq,
-    RemoteVaultMailbox* __restrict__ vmb
+    RemoteVaultMailbox* __restrict__ vmb,
+    const uint32_t* __restrict__ peer_vault_dev_seq = nullptr,
+    RemoteVaultMailbox* __restrict__ peer_vmb = nullptr
 ) {
     __shared__ uint32_t s_k_mask[CPU_MOE_MAX_M];
     __shared__ float s_w[CPU_MOE_MAX_M][VAULT_MAX_TOPK];
     __shared__ __align__(16) uint16_t s_hit_bf16[CPU_MOE_MAX_M * CPU_MOE_MAX_K];
     __shared__ uint32_t s_expected;
     __shared__ uint32_t s_vault_expected;
+    __shared__ uint32_t s_vault2_expected;
     __shared__ uint32_t s_miss_mask;
     __shared__ uint32_t s_vault_mask;
+    __shared__ uint32_t s_vault2_mask;
 
     const int tid = threadIdx.x;
     if (tid < M) {
@@ -1591,8 +1804,14 @@ hybrid_mul_sum_join_1cta_kernel(
         const uint32_t raw_vseq =
             (vmb != nullptr && vault_dev_seq != nullptr) ? vault_dev_seq[1] : 0u;
         const uint32_t vault_expected = raw_vseq & SEQ24_MASK;
+        const uint32_t raw_vseq2 =
+            (peer_vmb != nullptr && peer_vault_dev_seq != nullptr)
+                ? peer_vault_dev_seq[1]
+                : 0u;
+        const uint32_t vault2_expected = raw_vseq2 & SEQ24_MASK;
         s_expected = expected;
         s_vault_expected = vault_expected;
+        s_vault2_expected = vault2_expected;
         if (expected != 0u) {
             while (load_acquire_sys_u32(&mb->done) != expected) {
                 #if __CUDA_ARCH__ >= 700
@@ -1607,8 +1826,16 @@ hybrid_mul_sum_join_1cta_kernel(
                 #endif
             }
         }
+        if (vault2_expected != 0u) {
+            while (load_acquire_sys_u32(&peer_vmb->done) != vault2_expected) {
+                #if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+                #endif
+            }
+        }
         uint32_t mmask = 0u;
         uint32_t vmask = 0u;
+        uint32_t vmask2 = 0u;
         if (expected != 0u) {
             mmask = raw_seq >> 24;
             if (mmask == 0u) {
@@ -1627,16 +1854,28 @@ hybrid_mul_sum_join_1cta_kernel(
                 if (vmask == 0u) vmask = 0xFFFFFFFFu;
             }
         }
+        if (vault2_expected != 0u) {
+            vmask2 = raw_vseq2 >> 24;
+            if (vmask2 == 0u) {
+                vmask2 = load_cv_u32(
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &peer_vmb->vault_row_mask));
+                if (vmask2 == 0u) vmask2 = 0xFFFFFFFFu;
+            }
+        }
         s_miss_mask = mmask;
         s_vault_mask = vmask;
+        s_vault2_mask = vmask2;
     }
     __syncthreads();
 
     // Phase 3: merge all M rows in parallel and write output once.
     const uint32_t expected = s_expected;
     const uint32_t vault_expected = s_vault_expected;
+    const uint32_t vault2_expected = s_vault2_expected;
     const uint32_t miss_mask = s_miss_mask;
     const uint32_t vault_mask = s_vault_mask;
+    const uint32_t vault2_mask = s_vault2_mask;
     const uintptr_t mb_addr =
         (expected != 0u && mb != nullptr)
             ? reinterpret_cast<uintptr_t>(mb->y_f32)
@@ -1645,18 +1884,26 @@ hybrid_mul_sum_join_1cta_kernel(
         (vault_expected != 0u && vmb != nullptr)
             ? reinterpret_cast<uintptr_t>(vmb->y_bf16)
             : 0u;
-    const bool mb_aligned = (((mb_addr | vmb_addr) & 15u) == 0);
+    const uintptr_t peer_vmb_addr =
+        (vault2_expected != 0u && peer_vmb != nullptr)
+            ? reinterpret_cast<uintptr_t>(peer_vmb->y_bf16)
+            : 0u;
+    const bool mb_aligned = (((mb_addr | vmb_addr | peer_vmb_addr) & 15u) == 0);
 
     for (int idx = tid; idx < total_vec; idx += 256) {
         const int m = idx / vec_per_row;
         const bool has_hit = (s_k_mask[m] != 0u);
-        if (expected == 0u && vault_expected == 0u && !has_hit) continue;
+        if (expected == 0u && vault_expected == 0u && vault2_expected == 0u &&
+            !has_hit) {
+            continue;
+        }
         const uint32_t bit = 1u << m;
         const bool has_miss = (miss_mask & bit) != 0u;
         const bool has_vault = (vault_mask & bit) != 0u;
+        const bool has_vault2 = (vault2_mask & bit) != 0u;
         const int c8 = (idx - m * vec_per_row) << 3;
         const int off = m * K + c8;
-        if (has_hit && !has_miss && !has_vault) {
+        if (has_hit && !has_miss && !has_vault && !has_vault2) {
             *reinterpret_cast<uint4*>(
                 reinterpret_cast<__nv_bfloat16*>(output) + off) =
                 *reinterpret_cast<const uint4*>(s_hit_bf16 + off);
@@ -1703,6 +1950,24 @@ hybrid_mul_sum_join_1cta_kernel(
                 for (int j = 0; j < 8; ++j) {
                     hit_r[j] += __bfloat162float(
                         __ushort_as_bfloat16(load_cv_u16(&vmb->y_bf16[off + j])));
+                }
+            }
+        }
+        if (has_vault2) {
+            if (mb_aligned) {
+                const uint4 v1 = load_cv_v4_u32(
+                    reinterpret_cast<const uint32_t*>(peer_vmb->y_bf16 + off));
+                const uint16_t* vt = reinterpret_cast<const uint16_t*>(&v1);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    hit_r[j] += __bfloat162float(__ushort_as_bfloat16(vt[j]));
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    hit_r[j] += __bfloat162float(
+                        __ushort_as_bfloat16(
+                            load_cv_u16(&peer_vmb->y_bf16[off + j])));
                 }
             }
         }
@@ -2241,18 +2506,28 @@ __global__ void vault_publish_swaps_dev0_kernel(
 
 } // namespace
 
-// Vault watcher state: one cached CUDA graph per batch size M, the polling
-// thread, and a stop flag.
-static cudaGraphExec_t g_vault_exec[CPU_MOE_MAX_M + 1] = {};
-static bool g_vault_owned[CPU_MOE_MAX_M + 1] = {};
-static bool g_vault_prequeue_capable[CPU_MOE_MAX_M + 1] = {};
-static std::thread g_vault_thread;
-static std::atomic<bool> g_vault_stop{false};
-static std::atomic<int> g_vault_swap_registered{0};
+// Vault watcher state: supports up to VAULT_MAX_INSTANCES independent remote
+// vaults (e.g., Vault 0 on headless GPU1 + Vault 1 on GUI GPU2 for remnants).
+struct VaultRuntime {
+    cudaGraphExec_t exec[CPU_MOE_MAX_M + 1] = {};
+    bool owned[CPU_MOE_MAX_M + 1] = {};
+    bool prequeue_capable[CPU_MOE_MAX_M + 1] = {};
+    std::thread thread;
+    std::atomic<bool> stop{false};
+    std::atomic<int> swap_registered{0};
+    std::atomic<int> prequeue_cancel_req{0};
+    std::atomic<int> prequeue_in_flight{0};
+    std::atomic<uint64_t> prequeue_abort_epoch{0};
+};
+static VaultRuntime g_vaults[VAULT_MAX_INSTANCES];
 static std::atomic<int> g_vault_x_dedup_registered{0};
-static std::atomic<int> g_vault_prequeue_cancel_req{0};
-static std::atomic<int> g_vault_prequeue_in_flight{0};
-static std::atomic<uint64_t> g_vault_prequeue_abort_epoch{0};
+static std::atomic<RemoteVaultMailbox*> g_vault0_vmb_dev0{nullptr};
+static std::atomic<RemoteVaultMailbox*> g_vault_peer_vmb_dev0{nullptr};
+static std::atomic<uint32_t*> g_vault_peer_dev_seq{nullptr};
+
+static inline bool valid_vault_id(int vault_id) {
+    return vault_id >= 0 && vault_id < VAULT_MAX_INSTANCES;
+}
 
 static inline uint32_t vault_next_seq24(uint32_t cur) {
     uint32_t n = (cur + 1u) & SEQ24_MASK;
@@ -2260,6 +2535,15 @@ static inline uint32_t vault_next_seq24(uint32_t cur) {
 }
 
 extern "C" {
+
+void cuda_vault_link_peer(void* vmb0_dev0, void* vmb1_dev0, void* dev_seq1) {
+    g_vault_peer_vmb_dev0.store((RemoteVaultMailbox*)vmb1_dev0,
+                                std::memory_order_relaxed);
+    g_vault_peer_dev_seq.store((uint32_t*)dev_seq1,
+                               std::memory_order_relaxed);
+    g_vault0_vmb_dev0.store((RemoteVaultMailbox*)vmb0_dev0,
+                            std::memory_order_release);
+}
 
 void cuda_moe_set_vault_x_registered(int enabled) {
     g_vault_x_dedup_registered.store(enabled ? 1 : 0, std::memory_order_release);
@@ -2307,7 +2591,7 @@ void cuda_moe_launch_dispatch(
         knob_int_env("VLLM_HUMMING_VAULT_SWAP", 1);
     const int vault_swap_active =
         (vault_swap_env > 0 && vault_promote_thresh > 0 &&
-         g_vault_swap_registered.load(std::memory_order_acquire) != 0)
+         g_vaults[0].swap_registered.load(std::memory_order_acquire) != 0)
             ? 1
             : 0;
     const int ghost_window =
@@ -2317,6 +2601,13 @@ void cuda_moe_launch_dispatch(
          g_vault_x_dedup_registered.load(std::memory_order_acquire) != 0)
             ? 1
             : 0;
+    RemoteVaultMailbox* peer_vmb = nullptr;
+    uint32_t* peer_dev_seq = nullptr;
+    if (vmb != nullptr &&
+        vmb == g_vault0_vmb_dev0.load(std::memory_order_acquire)) {
+        peer_vmb = g_vault_peer_vmb_dev0.load(std::memory_order_acquire);
+        peer_dev_seq = g_vault_peer_dev_seq.load(std::memory_order_acquire);
+    }
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
         (const uint16_t*)x_bf16, (const int32_t*)topk_ids, (const float*)topk_weights,
         (int32_t*)hit_topk_ids, (int32_t*)tok_hit_counts,
@@ -2331,7 +2622,7 @@ void cuda_moe_launch_dispatch(
         nullptr, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr,
             num_layers, layer_dist_weight, brake_pct,
             vault_promote_thresh, ghost_window, vault_swap_active,
-            dedup_x_bf16
+            dedup_x_bf16, peer_dev_seq, peer_vmb
     );
 }
 
@@ -2369,7 +2660,7 @@ void cuda_moe_launch_dispatch_fused(
         knob_int_env("VLLM_HUMMING_VAULT_SWAP", 1);
     const int vault_swap_active =
         (vault_swap_env > 0 && vault_promote_thresh > 0 &&
-         g_vault_swap_registered.load(std::memory_order_acquire) != 0)
+         g_vaults[0].swap_registered.load(std::memory_order_acquire) != 0)
             ? 1
             : 0;
     const int ghost_window =
@@ -2382,6 +2673,13 @@ void cuda_moe_launch_dispatch_fused(
     assert(align_sorted_ids == nullptr || num_experts <= CPU_MOE_ALIGN_MAX_EXPERTS);
     if (align_sorted_ids != nullptr && num_experts > CPU_MOE_ALIGN_MAX_EXPERTS) {
         return;
+    }
+    RemoteVaultMailbox* peer_vmb = nullptr;
+    uint32_t* peer_dev_seq = nullptr;
+    if (vmb != nullptr &&
+        vmb == g_vault0_vmb_dev0.load(std::memory_order_acquire)) {
+        peer_vmb = g_vault_peer_vmb_dev0.load(std::memory_order_acquire);
+        peer_dev_seq = g_vault_peer_dev_seq.load(std::memory_order_acquire);
     }
     hybrid_dispatch_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
         (const uint16_t*)x_bf16, (const int32_t*)topk_ids, (const float*)topk_weights,
@@ -2401,7 +2699,7 @@ void cuda_moe_launch_dispatch_fused(
         (int32_t*)align_num_tokens_padded2,
             num_layers, layer_dist_weight, brake_pct,
             vault_promote_thresh, ghost_window, vault_swap_active,
-            dedup_x_bf16
+            dedup_x_bf16, peer_dev_seq, peer_vmb
     );
 }
 
@@ -2411,10 +2709,17 @@ void cuda_moe_launch_join(
     const uint32_t* vault_dev_seq, RemoteVaultMailbox* vmb,
     void* cuda_stream
 ) {
+    RemoteVaultMailbox* peer_vmb = nullptr;
+    const uint32_t* peer_dev_seq = nullptr;
+    if (vmb != nullptr &&
+        vmb == g_vault0_vmb_dev0.load(std::memory_order_acquire)) {
+        peer_vmb = g_vault_peer_vmb_dev0.load(std::memory_order_acquire);
+        peer_dev_seq = g_vault_peer_dev_seq.load(std::memory_order_acquire);
+    }
     hybrid_join_kernel<<<1, 256, 0, (cudaStream_t)cuda_stream>>>(
         (__nv_bfloat16*)output, (const int32_t*)tok_hit_counts, (const uint32_t*)dev_seq,
         (CpuMoeMailbox*)mb_dev_ptr, M, K,
-        vault_dev_seq, vmb
+        vault_dev_seq, vmb, peer_dev_seq, peer_vmb
     );
 }
 
@@ -2426,6 +2731,13 @@ void cuda_moe_launch_mul_sum_join(
     void* cuda_stream
 ) {
     if (M <= 0) return;
+    RemoteVaultMailbox* peer_vmb = nullptr;
+    const uint32_t* peer_dev_seq = nullptr;
+    if (vmb != nullptr &&
+        vmb == g_vault0_vmb_dev0.load(std::memory_order_acquire)) {
+        peer_vmb = g_vault_peer_vmb_dev0.load(std::memory_order_acquire);
+        peer_dev_seq = g_vault_peer_dev_seq.load(std::memory_order_acquire);
+    }
     const bool use_1cta =
         knob_int_env("VLLM_HUMMING_SINGLE_POLLER_JOIN", 1) > 0 &&
         M <= CPU_MOE_MAX_M &&
@@ -2439,7 +2751,7 @@ void cuda_moe_launch_mul_sum_join(
             (const uint16_t*)down_output, (const float*)topk_weights,
             (const int32_t*)hit_topk_ids, (__nv_bfloat16*)output,
             (const uint32_t*)dev_seq, (CpuMoeMailbox*)mb_dev_ptr,
-            M, topk, K, vault_dev_seq, vmb
+            M, topk, K, vault_dev_seq, vmb, peer_dev_seq, peer_vmb
         );
         return;
     }
@@ -2447,7 +2759,7 @@ void cuda_moe_launch_mul_sum_join(
         (const uint16_t*)down_output, (const float*)topk_weights,
         (const int32_t*)hit_topk_ids, (__nv_bfloat16*)output,
         (const uint32_t*)dev_seq, (CpuMoeMailbox*)mb_dev_ptr,
-        M, topk, K, vault_dev_seq, vmb
+        M, topk, K, vault_dev_seq, vmb, peer_dev_seq, peer_vmb
     );
 }
 
@@ -2471,11 +2783,25 @@ RemoteVaultMailbox* cuda_vault_alloc_mailbox(RemoteVaultMailbox** dev0_out,
     return host_ptr;
 }
 
-void cuda_vault_free_mailbox(RemoteVaultMailbox* host_ptr) {
-    g_vault_swap_registered.store(0, std::memory_order_release);
-    g_vault_x_dedup_registered.store(0, std::memory_order_release);
-    cpu_moe_set_vault_x_ptr(nullptr);
+void cuda_vault_free_mailbox_id(int vault_id, RemoteVaultMailbox* host_ptr) {
+    if (valid_vault_id(vault_id)) {
+        g_vaults[vault_id].swap_registered.store(0, std::memory_order_release);
+    }
+    if (vault_id == 0) {
+        g_vault_x_dedup_registered.store(0, std::memory_order_release);
+        cpu_moe_set_vault_x_ptr(nullptr);
+        g_vault0_vmb_dev0.store(nullptr, std::memory_order_release);
+        g_vault_peer_vmb_dev0.store(nullptr, std::memory_order_release);
+        g_vault_peer_dev_seq.store(nullptr, std::memory_order_release);
+    } else if (vault_id == 1) {
+        g_vault_peer_vmb_dev0.store(nullptr, std::memory_order_release);
+        g_vault_peer_dev_seq.store(nullptr, std::memory_order_release);
+    }
     if (host_ptr) cudaFreeHost(host_ptr);
+}
+
+void cuda_vault_free_mailbox(RemoteVaultMailbox* host_ptr) {
+    cuda_vault_free_mailbox_id(0, host_ptr);
 }
 
 int cuda_vault_register_swap(
@@ -2535,23 +2861,24 @@ int cuda_vault_register_swap(
     __atomic_store_n((uint32_t*)&vmb->swap.completed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n((uint32_t*)&vmb->swap.drain_requested, 0u, __ATOMIC_RELEASE);
     __atomic_store_n((uint32_t*)&vmb->swap.enabled, 1u, __ATOMIC_RELEASE);
-    g_vault_swap_registered.store(1, std::memory_order_release);
+    g_vaults[0].swap_registered.store(1, std::memory_order_release);
     return 0;
 }
 
-void cuda_vault_abort_prequeue(void* vmb_host) {
-    if (!vmb_host) return;
+void cuda_vault_abort_prequeue_id(int vault_id, void* vmb_host) {
+    if (!vmb_host || !valid_vault_id(vault_id)) return;
+    VaultRuntime& vr = g_vaults[vault_id];
     RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
-    g_vault_prequeue_abort_epoch.fetch_add(1, std::memory_order_seq_cst);
-    g_vault_prequeue_cancel_req.fetch_add(1, std::memory_order_seq_cst);
-    if (g_vault_prequeue_in_flight.load(std::memory_order_seq_cst) != 0) {
+    vr.prequeue_abort_epoch.fetch_add(1, std::memory_order_seq_cst);
+    vr.prequeue_cancel_req.fetch_add(1, std::memory_order_seq_cst);
+    if (vr.prequeue_in_flight.load(std::memory_order_seq_cst) != 0) {
         __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 1u, __ATOMIC_RELEASE);
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
         int spins = 0;
-        while (g_vault_thread.joinable() &&
-               !g_vault_stop.load(std::memory_order_relaxed) &&
-               g_vault_prequeue_in_flight.load(std::memory_order_acquire) != 0) {
+        while (vr.thread.joinable() &&
+               !vr.stop.load(std::memory_order_relaxed) &&
+               vr.prequeue_in_flight.load(std::memory_order_acquire) != 0) {
             if (std::chrono::steady_clock::now() >= deadline) break;
             if (++spins < 4096) {
 #if defined(__x86_64__)
@@ -2562,7 +2889,11 @@ void cuda_vault_abort_prequeue(void* vmb_host) {
             }
         }
     }
-    g_vault_prequeue_cancel_req.fetch_sub(1, std::memory_order_seq_cst);
+    vr.prequeue_cancel_req.fetch_sub(1, std::memory_order_seq_cst);
+}
+
+void cuda_vault_abort_prequeue(void* vmb_host) {
+    cuda_vault_abort_prequeue_id(0, vmb_host);
 }
 
 void cuda_vault_drain_swaps(void* vmb_host, void* vmb_dev0, void* dev0_stream,
@@ -2571,7 +2902,7 @@ void cuda_vault_drain_swaps(void* vmb_host, void* vmb_dev0, void* dev0_stream,
     if (sync_dev0 != 0) {
         cudaStreamSynchronize((cudaStream_t)dev0_stream);
     }
-    cuda_vault_abort_prequeue(vmb_host);
+    cuda_vault_abort_prequeue_id(0, vmb_host);
     RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
     if (__atomic_load_n((const uint32_t*)&vmb->swap.enabled,
                         __ATOMIC_ACQUIRE) == 0u) {
@@ -2590,8 +2921,8 @@ void cuda_vault_drain_swaps(void* vmb_host, void* vmb_dev0, void* dev0_stream,
                      __ATOMIC_RELEASE);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (g_vault_thread.joinable() &&
-           !g_vault_stop.load(std::memory_order_relaxed)) {
+    while (g_vaults[0].thread.joinable() &&
+           !g_vaults[0].stop.load(std::memory_order_relaxed)) {
         const uint32_t comp = __atomic_load_n(
             (const uint32_t*)&vmb->swap.completed, __ATOMIC_ACQUIRE);
         if (static_cast<int32_t>(comp - target) >= 0) break;
@@ -2646,7 +2977,10 @@ int cuda_vault_begin_capture(int vault_dev, void* stream) {
     return (int)err;
 }
 
-int cuda_vault_end_capture(int vault_dev, void* stream, int m_slot) {
+int cuda_vault_end_capture_id(int vault_id, int vault_dev, void* stream,
+                              int m_slot) {
+    if (!valid_vault_id(vault_id)) return (int)cudaErrorInvalidValue;
+    VaultRuntime& vr = g_vaults[vault_id];
     int caller_device = -1;
     cudaGetDevice(&caller_device);
     cudaError_t err = cudaSetDevice(vault_dev);
@@ -2655,30 +2989,44 @@ int cuda_vault_end_capture(int vault_dev, void* stream, int m_slot) {
         err = cudaStreamEndCapture((cudaStream_t)stream, &graph);
     }
     if (err == cudaSuccess && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
-        err = cudaGraphInstantiate(&g_vault_exec[m_slot], graph, nullptr,
+        err = cudaGraphInstantiate(&vr.exec[m_slot], graph, nullptr,
                                    nullptr, 0);
     }
     if (err == cudaSuccess && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
-        g_vault_owned[m_slot] = true;
-        g_vault_prequeue_capable[m_slot] = false;
+        vr.owned[m_slot] = true;
+        vr.prequeue_capable[m_slot] = false;
     }
     if (graph) cudaGraphDestroy(graph);
     cudaSetDevice(caller_device);
     return (int)err;
 }
 
+int cuda_vault_end_capture(int vault_dev, void* stream, int m_slot) {
+    return cuda_vault_end_capture_id(0, vault_dev, stream, m_slot);
+}
+
+void cuda_vault_register_exec_id(int vault_id, int m_slot, void* graph_exec) {
+    if (valid_vault_id(vault_id) && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        VaultRuntime& vr = g_vaults[vault_id];
+        vr.exec[m_slot] = (cudaGraphExec_t)graph_exec;
+        vr.owned[m_slot] = false;
+        vr.prequeue_capable[m_slot] = false;
+    }
+}
+
 void cuda_vault_register_exec(int m_slot, void* graph_exec) {
-    if (m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
-        g_vault_exec[m_slot] = (cudaGraphExec_t)graph_exec;
-        g_vault_owned[m_slot] = false;
-        g_vault_prequeue_capable[m_slot] = false;
+    cuda_vault_register_exec_id(0, m_slot, graph_exec);
+}
+
+void cuda_vault_register_prequeue_capable_id(int vault_id, int m_slot,
+                                             int capable) {
+    if (valid_vault_id(vault_id) && m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
+        g_vaults[vault_id].prequeue_capable[m_slot] = (capable != 0);
     }
 }
 
 void cuda_vault_register_prequeue_capable(int m_slot, int capable) {
-    if (m_slot >= 0 && m_slot <= CPU_MOE_MAX_M) {
-        g_vault_prequeue_capable[m_slot] = (capable != 0);
-    }
+    cuda_vault_register_prequeue_capable_id(0, m_slot, capable);
 }
 
 void cuda_vault_launch_unpack(const void* vmb_dev1, void* dst_x,
@@ -2793,15 +3141,21 @@ void cuda_vault_launch_mul_sum_pack_and_signal_v2(
         (const int32_t*)layer_idx_dev, (const int32_t*)skip_flag, M, topk, K);
 }
 
-void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
-    g_vault_stop.store(false, std::memory_order_relaxed);
+void cuda_vault_watcher_start_id(int vault_id, void* vmb_host, int vault_dev,
+                                 void* stream) {
+    if (!valid_vault_id(vault_id)) return;
+    VaultRuntime& vr = g_vaults[vault_id];
+    vr.stop.store(false, std::memory_order_relaxed);
     RemoteVaultMailbox* vmb = (RemoteVaultMailbox*)vmb_host;
     cudaStream_t cuda_stream = (cudaStream_t)stream;
-    g_vault_thread = std::thread([vmb, vault_dev, cuda_stream]() {
+    vr.thread = std::thread([vault_id, vmb, vault_dev, cuda_stream]() {
+        VaultRuntime& vr_local = g_vaults[vault_id];
         cudaSetDevice(vault_dev);
 
         // Optional pinning of the watcher thread to a logical CPU id.
-        const char* cpu_env = std::getenv("VLLM_HUMMING_VAULT_CPU");
+        const char* cpu_env = std::getenv(
+            vault_id == 0 ? "VLLM_HUMMING_VAULT_CPU"
+                          : "VLLM_HUMMING_VAULT2_CPU");
         if (cpu_env != nullptr) {
             char* end = nullptr;
             long cpu = std::strtol(cpu_env, &end, 10);
@@ -2830,7 +3184,9 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
         const int swap_cooldown_ms =
             knob_int_env("VLLM_HUMMING_VAULT_SWAP_COOLDOWN_MS", 20);
         const bool prequeue_enabled =
-            knob_int_env("VLLM_HUMMING_VAULT_PREQUEUE", 1) > 0;
+            (vault_id == 0)
+                ? (knob_int_env("VLLM_HUMMING_VAULT_PREQUEUE", 1) > 0)
+                : (knob_int_env("VLLM_HUMMING_VAULT2_PREQUEUE", 0) > 0);
         const int num_moe_layers =
             knob_int_env("VLLM_HUMMING_NUM_LAYERS", 28);
         const int prequeue_idle_abort_us =
@@ -2864,13 +3220,13 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                                 uint32_t completed_seq,
                                 uint64_t expected_epoch) {
             if (!prequeue_enabled || m < 1 || m > CPU_MOE_MAX_M ||
-                g_vault_exec[m] == nullptr || !g_vault_prequeue_capable[m] ||
+                vr_local.exec[m] == nullptr || !vr_local.prequeue_capable[m] ||
                 completed_layer < 0 ||
                 completed_layer >= num_moe_layers - 1 ||
-                g_vault_stop.load(std::memory_order_relaxed) ||
-                g_vault_prequeue_cancel_req.load(std::memory_order_seq_cst) >
+                vr_local.stop.load(std::memory_order_relaxed) ||
+                vr_local.prequeue_cancel_req.load(std::memory_order_seq_cst) >
                     0 ||
-                g_vault_prequeue_abort_epoch.load(std::memory_order_seq_cst) !=
+                vr_local.prequeue_abort_epoch.load(std::memory_order_seq_cst) !=
                     expected_epoch ||
                 __atomic_load_n((const uint32_t*)&vmb->swap.drain_requested,
                                 __ATOMIC_ACQUIRE) != 0u) {
@@ -2885,19 +3241,19 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                              __ATOMIC_RELAXED);
             __atomic_store_n((uint32_t*)&vmb->prequeue_active, 1u,
                              __ATOMIC_RELEASE);
-            g_vault_prequeue_in_flight.store(1, std::memory_order_seq_cst);
-            // Dekker re-check against concurrent cuda_vault_abort_prequeue().
-            if (g_vault_prequeue_cancel_req.load(std::memory_order_seq_cst) >
+            vr_local.prequeue_in_flight.store(1, std::memory_order_seq_cst);
+            // Dekker re-check against concurrent cuda_vault_abort_prequeue_id().
+            if (vr_local.prequeue_cancel_req.load(std::memory_order_seq_cst) >
                     0 ||
-                g_vault_prequeue_abort_epoch.load(std::memory_order_seq_cst) !=
+                vr_local.prequeue_abort_epoch.load(std::memory_order_seq_cst) !=
                     expected_epoch ||
-                g_vault_stop.load(std::memory_order_relaxed)) {
+                vr_local.stop.load(std::memory_order_relaxed)) {
                 __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
                                  __ATOMIC_RELEASE);
-                g_vault_prequeue_in_flight.store(0, std::memory_order_seq_cst);
+                vr_local.prequeue_in_flight.store(0, std::memory_order_seq_cst);
                 return;
             }
-            cudaError_t perr = cudaGraphLaunch(g_vault_exec[m], cuda_stream);
+            cudaError_t perr = cudaGraphLaunch(vr_local.exec[m], cuda_stream);
             if (perr == cudaSuccess) {
                 pq_active = true;
                 pq_abort_sent = false;
@@ -2909,15 +3265,15 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
             } else {
                 __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
                                  __ATOMIC_RELEASE);
-                g_vault_prequeue_in_flight.store(0, std::memory_order_seq_cst);
+                vr_local.prequeue_in_flight.store(0, std::memory_order_seq_cst);
                 fprintf(stderr,
-                        "[HummingRemoteVault] prequeue launch M=%d failed: "
+                        "[HummingRemoteVault:%d] prequeue launch M=%d failed: "
                         "%s\n",
-                        m, cudaGetErrorString(perr));
+                        vault_id, m, cudaGetErrorString(perr));
                 fflush(stderr);
             }
         };
-        while (!g_vault_stop.load(std::memory_order_relaxed)) {
+        while (!vr_local.stop.load(std::memory_order_relaxed)) {
             if (pq_active) {
                 const uint32_t done_now = __atomic_load_n(
                     (const uint32_t*)&vmb->done, __ATOMIC_ACQUIRE);
@@ -2926,7 +3282,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                         (const int32_t*)&vmb->done_layer_idx, __ATOMIC_ACQUIRE);
                     const bool suppress_requeue =
                         pq_abort_sent ||
-                        g_vault_prequeue_abort_epoch.load(
+                        vr_local.prequeue_abort_epoch.load(
                             std::memory_order_seq_cst) != pq_launch_epoch;
                     pq_active = false;
                     pq_abort_sent = false;
@@ -2934,7 +3290,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                                      __ATOMIC_RELAXED);
                     __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
                                      __ATOMIC_RELEASE);
-                    g_vault_prequeue_in_flight.store(
+                    vr_local.prequeue_in_flight.store(
                         0, std::memory_order_seq_cst);
                     last = pq_expected;
                     spin = 0;
@@ -2947,9 +3303,9 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                     }
                     if (debug && dbg_cnt < 8) {
                         fprintf(stderr,
-                                "[HummingRemoteVault] prequeue HIT seq=%u "
+                                "[HummingRemoteVault:%d] prequeue HIT seq=%u "
                                 "M=%d layer=%d\n",
-                                last, pq_m, done_layer);
+                                vault_id, last, pq_m, done_layer);
                         fflush(stderr);
                         ++dbg_cnt;
                     }
@@ -2977,15 +3333,15 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                                      __ATOMIC_RELAXED);
                     __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
                                      __ATOMIC_RELEASE);
-                    g_vault_prequeue_in_flight.store(
+                    vr_local.prequeue_in_flight.store(
                         0, std::memory_order_seq_cst);
                     continue;
                 }
                 if (!pq_abort_sent) {
                     const bool need_abort =
-                        g_vault_prequeue_cancel_req.load(
+                        vr_local.prequeue_cancel_req.load(
                             std::memory_order_acquire) > 0 ||
-                        g_vault_prequeue_abort_epoch.load(
+                        vr_local.prequeue_abort_epoch.load(
                             std::memory_order_acquire) != pq_launch_epoch ||
                         __atomic_load_n(
                             (const uint32_t*)&vmb->swap.drain_requested,
@@ -3025,7 +3381,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                                              0u, __ATOMIC_RELAXED);
                             __atomic_store_n((uint32_t*)&vmb->prequeue_active,
                                              0u, __ATOMIC_RELEASE);
-                            g_vault_prequeue_in_flight.store(
+                            vr_local.prequeue_in_flight.store(
                                 0, std::memory_order_seq_cst);
                             continue;
                         }
@@ -3049,26 +3405,26 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                 const int m = vmb->M;
                 const int req_layer = vmb->layer_idx;
                 const uint64_t launch_epoch =
-                    g_vault_prequeue_abort_epoch.load(
+                    vr_local.prequeue_abort_epoch.load(
                         std::memory_order_seq_cst);
                 if (debug && dbg_cnt < 8) {
                     fprintf(stderr,
-                            "[HummingRemoteVault] doorbell=%u M=%d layer=%d "
+                            "[HummingRemoteVault:%d] doorbell=%u M=%d layer=%d "
                             "routes=%d\n",
-                            cur, vmb->M, req_layer,
+                            vault_id, cur, vmb->M, req_layer,
                             vmb->n_vault_routes);
                     fflush(stderr);
                     ++dbg_cnt;
                 }
                 bool launched_ok = false;
                 if (m >= 0 && m <= CPU_MOE_MAX_M &&
-                    g_vault_exec[m] != nullptr) {
+                    vr_local.exec[m] != nullptr) {
                     __atomic_store_n((uint32_t*)&vmb->prequeue_abort, 0u,
                                      __ATOMIC_RELAXED);
                     __atomic_store_n((uint32_t*)&vmb->prequeue_active, 0u,
                                      __ATOMIC_RELEASE);
                     cudaError_t err = cudaGraphLaunch(
-                        g_vault_exec[m], cuda_stream);
+                        vr_local.exec[m], cuda_stream);
                     if (err == cudaSuccess) {
                         // Wait on host-coherent vmb->done written by the graph's
                         // terminal vault_pack_and_signal_kernel (zero CUDA API
@@ -3076,7 +3432,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                         // cudaStreamSynchronize deadlocks and per-layer
                         // cudaEventRecord/Query driver-lock overhead).
                         int poll_spins = 0;
-                        while (!g_vault_stop.load(
+                        while (!vr_local.stop.load(
                             std::memory_order_relaxed)) {
                             if (__atomic_load_n(
                                     (const uint32_t*)&vmb->done,
@@ -3089,7 +3445,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                                 _mm_pause();
 #endif
                             } else {
-                                // Only touch CUDA runtime if GPU1 stalls
+                                // Only touch CUDA runtime if GPU stalls
                                 // abnormally long (catch sticky errors).
                                 if ((poll_spins & 1023) == 0) {
                                     cudaError_t q =
@@ -3117,9 +3473,9 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                     }
                     if (err != cudaSuccess) {
                         fprintf(stderr,
-                                "[HummingRemoteVault] M=%d layer=%d failed: "
+                                "[HummingRemoteVault:%d] M=%d layer=%d failed: "
                                 "%s\n",
-                                m, req_layer,
+                                vault_id, m, req_layer,
                                 cudaGetErrorString(err));
                         fflush(stderr);
                         __atomic_store_n((uint32_t*)&vmb->done, cur,
@@ -3143,7 +3499,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
                         swap_completed, __ATOMIC_RELEASE);
                 }
                 if (launched_ok &&
-                    g_vault_prequeue_abort_epoch.load(
+                    vr_local.prequeue_abort_epoch.load(
                         std::memory_order_seq_cst) == launch_epoch) {
                     try_prequeue(m, req_layer, cur, launch_epoch);
                 }
@@ -3319,7 +3675,7 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
             }
             usleep(100);
         }
-        g_vault_prequeue_in_flight.store(0, std::memory_order_seq_cst);
+        vr_local.prequeue_in_flight.store(0, std::memory_order_seq_cst);
         for (int i = 0; i < VAULT_SWAP_RING_CAP; ++i) {
             if (swap_events[i] != nullptr) cudaEventDestroy(swap_events[i]);
         }
@@ -3329,19 +3685,29 @@ void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
     });
 }
 
-void cuda_vault_watcher_stop() {
-    g_vault_swap_registered.store(0, std::memory_order_release);
-    g_vault_stop.store(true, std::memory_order_relaxed);
-    if (g_vault_thread.joinable()) g_vault_thread.join();
-    g_vault_prequeue_in_flight.store(0, std::memory_order_seq_cst);
+void cuda_vault_watcher_start(void* vmb_host, int vault_dev, void* stream) {
+    cuda_vault_watcher_start_id(0, vmb_host, vault_dev, stream);
+}
+
+void cuda_vault_watcher_stop_id(int vault_id) {
+    if (!valid_vault_id(vault_id)) return;
+    VaultRuntime& vr = g_vaults[vault_id];
+    vr.swap_registered.store(0, std::memory_order_release);
+    vr.stop.store(true, std::memory_order_relaxed);
+    if (vr.thread.joinable()) vr.thread.join();
+    vr.prequeue_in_flight.store(0, std::memory_order_seq_cst);
     for (int i = 0; i <= CPU_MOE_MAX_M; ++i) {
-        if (g_vault_exec[i] != nullptr) {
-            if (g_vault_owned[i]) cudaGraphExecDestroy(g_vault_exec[i]);
-            g_vault_exec[i] = nullptr;
-            g_vault_owned[i] = false;
+        if (vr.exec[i] != nullptr) {
+            if (vr.owned[i]) cudaGraphExecDestroy(vr.exec[i]);
+            vr.exec[i] = nullptr;
+            vr.owned[i] = false;
         }
-        g_vault_prequeue_capable[i] = false;
+        vr.prequeue_capable[i] = false;
     }
+}
+
+void cuda_vault_watcher_stop() {
+    cuda_vault_watcher_stop_id(0);
 }
 
 } // extern C

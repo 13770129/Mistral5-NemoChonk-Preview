@@ -28,6 +28,7 @@ from .humming_df_scale import (
 logger = init_logger(__name__)
 
 _VAULT_RESERVE_GIB = float(os.getenv("VLLM_HUMMING_VAULT_RESERVE_GIB", "1.2"))
+_VAULT_PEER_SLOT_FLAG = 0x10000
 
 
 def _bind_vault_lib(lib: ctypes.CDLL) -> None:
@@ -42,6 +43,16 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
 
     lib.cuda_vault_free_mailbox.argtypes = [ctypes.c_void_p]
     lib.cuda_vault_free_mailbox.restype = None
+
+    lib.cuda_vault_free_mailbox_id.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    lib.cuda_vault_free_mailbox_id.restype = None
+
+    lib.cuda_vault_link_peer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_link_peer.restype = None
 
     lib.cuda_vault_create_stream.argtypes = [ctypes.c_int]
     lib.cuda_vault_create_stream.restype = ctypes.c_void_p
@@ -64,6 +75,14 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
         ctypes.c_int,
     ]
     lib.cuda_vault_end_capture.restype = ctypes.c_int
+
+    lib.cuda_vault_end_capture_id.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    lib.cuda_vault_end_capture_id.restype = ctypes.c_int
 
     lib.cuda_vault_launch_unpack.argtypes = [
         ctypes.c_void_p,
@@ -213,8 +232,19 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.cuda_vault_watcher_start.restype = None
 
+    lib.cuda_vault_watcher_start_id.argtypes = [
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_watcher_start_id.restype = None
+
     lib.cuda_vault_watcher_stop.argtypes = []
     lib.cuda_vault_watcher_stop.restype = None
+
+    lib.cuda_vault_watcher_stop_id.argtypes = [ctypes.c_int]
+    lib.cuda_vault_watcher_stop_id.restype = None
 
     lib.cuda_vault_register_exec.argtypes = [
         ctypes.c_int,
@@ -222,14 +252,31 @@ def _bind_vault_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.cuda_vault_register_exec.restype = None
 
+    lib.cuda_vault_register_exec_id.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cuda_vault_register_exec_id.restype = None
+
     lib.cuda_vault_register_prequeue_capable.argtypes = [
         ctypes.c_int,
         ctypes.c_int,
     ]
     lib.cuda_vault_register_prequeue_capable.restype = None
 
+    lib.cuda_vault_register_prequeue_capable_id.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.cuda_vault_register_prequeue_capable_id.restype = None
+
     lib.cuda_vault_abort_prequeue.argtypes = [ctypes.c_void_p]
     lib.cuda_vault_abort_prequeue.restype = None
+
+    lib.cuda_vault_abort_prequeue_id.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    lib.cuda_vault_abort_prequeue_id.restype = None
 
     lib.cuda_vault_register_swap.argtypes = [
         ctypes.c_void_p,
@@ -282,8 +329,26 @@ class HummingRemoteVault:
         max_vram_gib: float = 21.5,
         hot_order: list[tuple[int, int]] | None = None,
         reserved_keys: set[int] | None = None,
+        vault_id: int = 0,
+        reserve_gib: float | None = None,
+        prefill_chunk_env: str | None = None,
+        prefill_chunk_default: int = 2048,
     ) -> None:
         self._closed = False
+        self.vault_id = int(vault_id)
+        self._reserve_gib = (
+            _VAULT_RESERVE_GIB if reserve_gib is None else float(reserve_gib)
+        )
+        self._prefill_chunk_env = (
+            prefill_chunk_env
+            if prefill_chunk_env is not None
+            else (
+                "VLLM_HUMMING_VAULT_PREFILL_CHUNK"
+                if self.vault_id == 0
+                else "VLLM_HUMMING_VAULT2_PREFILL_CHUNK"
+            )
+        )
+        self._prefill_chunk_default = int(prefill_chunk_default)
         self.lib = _load_or_build_lib()
         _bind_vault_lib(self.lib)
         self.device0 = torch.device(device0)
@@ -321,15 +386,20 @@ class HummingRemoteVault:
         ]
         total_cands = sum(len(c) for c in cands)
 
-        # Slot budget: VLLM_HUMMING_VAULT_SLOTS overrides the VRAM-derived
+        # Slot budget: VLLM_HUMMING_VAULT[2]_SLOTS overrides the VRAM-derived
         # cap (max_vram_gib minus the reserve).
-        env_slots = os.getenv("VLLM_HUMMING_VAULT_SLOTS")
+        slots_env = (
+            "VLLM_HUMMING_VAULT_SLOTS"
+            if self.vault_id == 0
+            else "VLLM_HUMMING_VAULT2_SLOTS"
+        )
+        env_slots = os.getenv(slots_env)
         if env_slots is not None:
             n_slots = min(total_cands, max(0, int(env_slots)))
         elif self.bytes_per_expert > 0:
             free_b, total_b = torch.cuda.mem_get_info(self.vault_device)
             used_b = total_b - free_b
-            reserve_b = int(_VAULT_RESERVE_GIB * 1024**3)
+            reserve_b = int(self._reserve_gib * 1024**3)
             avail_b = max(
                 0, min(free_b - reserve_b,
                        int(self.max_vram_gib * 1024**3) - used_b - reserve_b))
@@ -377,6 +447,10 @@ class HummingRemoteVault:
                 break
         self.n_slots = next_slot
         self.vault_n_slots = self.n_slots
+        self.vault_slot_of_cpu = vault_slot_of_cpu
+        self.resident_keys: set[int] = set(
+            torch.nonzero(vault_slot_of_cpu >= 0).reshape(-1).tolist()
+        )
         self.vault_slot_of_dev0 = vault_slot_of_cpu.to(self.device0)
 
         self.pool_w13 = torch.empty(
@@ -461,7 +535,7 @@ class HummingRemoteVault:
         self.vault_stream = self.lib.cuda_vault_create_stream(
             self.vault_dev_idx)
         if not self.vault_stream:
-            self.lib.cuda_vault_free_mailbox(self.vmb_host)
+            self.lib.cuda_vault_free_mailbox_id(self.vault_id, self.vmb_host)
             raise RuntimeError("cuda_vault_create_stream failed")
 
         self._vault_stream = int(self.vault_stream)
@@ -497,14 +571,14 @@ class HummingRemoteVault:
         self._prefill_pipe_chunk: int = 0
         self._prefill_host_bufs = None
         self._prefill_out_dev0 = None
-        self.lib.cuda_vault_watcher_start(
-            self.vmb_host, self.vault_dev_idx, self.vault_stream)
+        self.lib.cuda_vault_watcher_start_id(
+            self.vault_id, self.vmb_host, self.vault_dev_idx, self.vault_stream)
         atexit.register(self.close)
         logger.info(
-            "HummingRemoteVault active on cuda:%d: %d/%d experts "
-            "(budget %.1f GiB, %d slots) (%s)", self.vault_dev_idx,
-            self.n_slots, total_cands,
-            self.max_vram_gib - _VAULT_RESERVE_GIB, self.n_slots,
+            "HummingRemoteVault[%d] active on cuda:%d: %d/%d experts "
+            "(budget %.1f GiB, %d slots) (%s)", self.vault_id,
+            self.vault_dev_idx, self.n_slots, total_cands,
+            self.max_vram_gib - self._reserve_gib, self.n_slots,
             "Zipfian" if used_hot else "round-robin")
 
     def _capture_graphs(self, template_fe: torch.Tensor) -> None:
@@ -787,9 +861,10 @@ class HummingRemoteVault:
                 with torch.cuda.graph(g, stream=ext_stream):
                     _step()
                 self._graphs[M] = g
-                self.lib.cuda_vault_register_exec(
-                    M, int(g.raw_cuda_graph_exec()))
-                self.lib.cuda_vault_register_prequeue_capable(M, 1)
+                self.lib.cuda_vault_register_exec_id(
+                    self.vault_id, M, int(g.raw_cuda_graph_exec()))
+                self.lib.cuda_vault_register_prequeue_capable_id(
+                    self.vault_id, M, 1)
 
     def register_swap_sources(
         self,
@@ -904,6 +979,14 @@ class HummingRemoteVault:
             1 if sync_dev0 else 0,
         )
 
+    def abort_prequeue(self, sync_dev0: bool = True) -> None:
+        """Abort any pre-queued decode graph on this vault cleanly."""
+        if self._closed or not getattr(self, "vmb_host", None):
+            return
+        if sync_dev0:
+            torch.cuda.current_stream(self.device0).synchronize()
+        self.lib.cuda_vault_abort_prequeue_id(self.vault_id, self.vmb_host)
+
     def launch_prefill_async(self, layer_idx: int, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
         import vllm.utils.humming as _hm
         from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
@@ -915,13 +998,12 @@ class HummingRemoteVault:
             and not getattr(self, "_swap_registered", False)
             and getattr(self, "vmb_host", None)
         ):
-            torch.cuda.current_stream(self.device0).synchronize()
-            self.lib.cuda_vault_abort_prequeue(self.vmb_host)
+            self.abort_prequeue(sync_dev0=True)
         base = layer_idx * self.num_experts
         lv0 = self.vault_slot_of_dev0[base:base + self.num_experts]
         valid = (topk_ids >= 0) & (topk_ids < self.num_experts)
         safe = topk_ids.clamp(0, self.num_experts - 1).long()
-        in_v = valid & (lv0[safe] >= 0)
+        in_v = valid & (lv0[safe] >= 0) & ((lv0[safe] & _VAULT_PEER_SLOT_FLAG) == 0)
         vt0 = torch.where(in_v, topk_ids, -1).to(torch.int32).contiguous()
         local_topk_ids = torch.where(in_v, -1, topk_ids)
     
@@ -1417,11 +1499,15 @@ class HummingRemoteVault:
         return local_topk_ids
 
     def _resolve_prefill_pipe_chunk(self) -> int:
-        raw = os.getenv("VLLM_HUMMING_VAULT_PREFILL_CHUNK", "2048").strip()
+        chunk_env = getattr(
+            self, "_prefill_chunk_env", "VLLM_HUMMING_VAULT_PREFILL_CHUNK"
+        )
+        chunk_default = int(getattr(self, "_prefill_chunk_default", 2048))
+        raw = os.getenv(chunk_env, str(chunk_default)).strip()
         try:
-            req = int(raw) if raw else 2048
+            req = int(raw) if raw else chunk_default
         except ValueError:
-            req = 2048
+            req = chunk_default
         req = max(256, min(4096, req))
         c_sz = torch.empty((), dtype=self._c_dtype).element_size()
         d_sz = torch.empty((), dtype=self._down_dtype).element_size()
@@ -1436,7 +1522,8 @@ class HummingRemoteVault:
             if need_b + (256 << 20) > free_b:
                 chosen = 1024
         logger.info(
-            "HummingRemoteVault prefill pipeline CHUNK=%d (requested=%d, %.1f MiB staging)",
+            "HummingRemoteVault[%d] prefill pipeline CHUNK=%d (requested=%d, %.1f MiB staging)",
+            getattr(self, "vault_id", 0),
             chosen,
             req,
             (chosen * bytes_per_tok) / (1024 * 1024),
@@ -1463,7 +1550,7 @@ class HummingRemoteVault:
             return
         self._closed = True
         try:
-            self.lib.cuda_vault_watcher_stop()
+            self.lib.cuda_vault_watcher_stop_id(self.vault_id)
         except Exception:
             pass
         self._graphs.clear()
@@ -1476,7 +1563,8 @@ class HummingRemoteVault:
             self.vault_stream = None
         if getattr(self, "vmb_host", None):
             try:
-                self.lib.cuda_vault_free_mailbox(self.vmb_host)
+                self.lib.cuda_vault_free_mailbox_id(
+                    self.vault_id, self.vmb_host)
             except Exception:
                 pass
             self.vmb_host = None

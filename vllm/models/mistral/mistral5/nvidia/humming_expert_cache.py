@@ -270,25 +270,31 @@ class HummingExpertCache:
                     for layer_idx, e in self._hot_order[:reserve_slots]
                 }
         self._remote_vault = None
+        self._remote_vault2 = None
         if (
             self._cpu_moe is not None
             and os.getenv("VLLM_HUMMING_REMOTE_VAULT", "0").strip().lower()
             in ("1", "true", "yes")
             and torch.cuda.device_count() >= 2
         ):
-            from .humming_remote_vault import HummingRemoteVault
+            from .humming_remote_vault import (
+                _VAULT_PEER_SLOT_FLAG,
+                HummingRemoteVault,
+            )
 
+            vault0_dev = int(os.getenv("VLLM_HUMMING_VAULT_DEVICE", "1"))
             self._remote_vault = HummingRemoteVault(
                 layers_data=layers_data,
                 template_fe=template_fe,
                 gpu0_slot_of_cpu=slot_of_cpu,
                 device0=device,
-                vault_dev_idx=int(os.getenv("VLLM_HUMMING_VAULT_DEVICE", "1")),
+                vault_dev_idx=vault0_dev,
                 max_vram_gib=float(
                     os.getenv("VLLM_HUMMING_VAULT_MAX_VRAM_GIB", "21.5")
                 ),
                 hot_order=self._hot_order,
                 reserved_keys=reserved_keys,
+                vault_id=0,
             )
             if self._remote_vault.vmb_host:
                 self._cpu_moe.set_vault_mailbox(self._remote_vault.vmb_host)
@@ -338,6 +344,89 @@ class HummingExpertCache:
                     s13_slot_bytes=self.s13_elems_u8,
                     s2_slot_bytes=self.s2_elems_u8,
                 )
+
+            vault2_env = os.getenv("VLLM_HUMMING_VAULT2_DEVICE", "").strip()
+            if vault2_env:
+                try:
+                    vault2_dev = int(vault2_env)
+                except ValueError:
+                    vault2_dev = -1
+                dev0_idx = (
+                    device.index
+                    if device.index is not None
+                    else torch.cuda.current_device()
+                )
+                if (
+                    0 <= vault2_dev < torch.cuda.device_count()
+                    and vault2_dev != vault0_dev
+                    and vault2_dev != dev0_idx
+                ):
+                    vault2_excluded = (
+                        set(reserved_keys) if reserved_keys else set()
+                    ) | self._remote_vault.resident_keys
+                    vault2 = HummingRemoteVault(
+                        layers_data=layers_data,
+                        template_fe=template_fe,
+                        gpu0_slot_of_cpu=slot_of_cpu,
+                        device0=device,
+                        vault_dev_idx=vault2_dev,
+                        max_vram_gib=float(
+                            os.getenv(
+                                "VLLM_HUMMING_VAULT2_MAX_VRAM_GIB", "12.0"
+                            )
+                        ),
+                        hot_order=self._hot_order,
+                        reserved_keys=vault2_excluded,
+                        vault_id=1,
+                        reserve_gib=float(
+                            os.getenv(
+                                "VLLM_HUMMING_VAULT2_RESERVE_GIB", "1.0"
+                            )
+                        ),
+                        prefill_chunk_env="VLLM_HUMMING_VAULT2_PREFILL_CHUNK",
+                        prefill_chunk_default=512,
+                    )
+                    if vault2.n_slots > 0:
+                        assert vault2.n_slots < _VAULT_PEER_SLOT_FLAG, (
+                            f"Vault1 n_slots={vault2.n_slots} exceeds "
+                            f"VAULT_PEER_SLOT_FLAG={_VAULT_PEER_SLOT_FLAG}"
+                        )
+                        v2_cpu = vault2.vault_slot_of_cpu
+                        v2_mask = v2_cpu >= 0
+                        merged_cpu = (
+                            self._remote_vault.vault_slot_of_dev0.cpu()
+                        )
+                        merged_cpu[v2_mask] = (
+                            v2_cpu[v2_mask] | _VAULT_PEER_SLOT_FLAG
+                        )
+                        self._remote_vault.vault_slot_of_dev0.copy_(merged_cpu)
+                        self._remote_vault.lib.cuda_vault_link_peer(
+                            self._remote_vault.vmb_dev0,
+                            vault2.vmb_dev0,
+                            vault2.vault_dev_seq.data_ptr(),
+                        )
+                        self._remote_vault2 = vault2
+                        logger.info(
+                            "Dual Remote Vault linked: Vault0(cuda:%d, %d slots) "
+                            "+ Vault1(cuda:%d, %d remnant slots, %.2f GiB weights)",
+                            vault0_dev,
+                            self._remote_vault.n_slots,
+                            vault2_dev,
+                            vault2.n_slots,
+                            (vault2.n_slots * vault2.bytes_per_expert)
+                            / 1024**3,
+                        )
+                    else:
+                        vault2.close()
+                else:
+                    logger.warning(
+                        "Ignoring VLLM_HUMMING_VAULT2_DEVICE=%r "
+                        "(device_count=%d, dev0=%d, vault0=%d)",
+                        vault2_env,
+                        torch.cuda.device_count(),
+                        dev0_idx,
+                        vault0_dev,
+                    )
 
         self._vault_prefill_enabled = os.getenv(
             "VLLM_HUMMING_VAULT_PREFILL", "1"
@@ -526,6 +615,13 @@ class HummingExpertCache:
         local_topk_ids = self._remote_vault.launch_prefill_async(
             layer_idx, hidden_states, topk_ids, topk_weights
         )
+        if (
+            self._remote_vault2 is not None
+            and self._remote_vault2.vault_n_slots > 0
+        ):
+            local_topk_ids = self._remote_vault2.launch_prefill_async(
+                layer_idx, hidden_states, local_topk_ids, topk_weights
+            )
         self.prepare_layer(layer_idx, local_topk_ids, defer_w2=defer_w2)
         return local_topk_ids
 
@@ -533,6 +629,11 @@ class HummingExpertCache:
         self, output: torch.Tensor, num_tokens: int
     ) -> None:
         self._remote_vault.finish_prefill_async(output, num_tokens)
+        if (
+            self._remote_vault2 is not None
+            and self._remote_vault2.vault_n_slots > 0
+        ):
+            self._remote_vault2.finish_prefill_async(output, num_tokens)
 
     @staticmethod
     def _parse_prefill_prefetch_min_tokens() -> int:
@@ -983,6 +1084,8 @@ class HummingExpertCache:
             if new_active > old_active:
                 if self._remote_vault is not None:
                     self._remote_vault.drain_swaps()
+                if self._remote_vault2 is not None:
+                    self._remote_vault2.abort_prequeue()
                 slot_list = self.slot_of.cpu().tolist()
                 owner_list = self.owner.cpu().tolist()
                 usage_list = self.usage.cpu().tolist()
@@ -1082,6 +1185,8 @@ class HummingExpertCache:
         self._sync_pending_prefetch()
         if self._remote_vault is not None:
             self._remote_vault.drain_swaps()
+        if self._remote_vault2 is not None:
+            self._remote_vault2.abort_prequeue()
         if self._vmm_pool is None or needed_bytes <= 0:
             return 0
         n_slabs = (
