@@ -514,8 +514,168 @@ def _fp8_paged_mqa_logits_packed_kernel(
     )
 
 
+@triton.jit
+def _fp8_paged_mqa_logits_packed_contig_kernel(
+    q_ptr,
+    k_u8_ptr,
+    k_scale_f32_ptr,
+    w_ptr,
+    block_table_ptr,
+    seq_lens_ptr,
+    out_ptr,
+    max_l,
+    next_n,
+    stride_q_row,
+    stride_k_block,
+    stride_w_row,
+    stride_bt_row,
+    stride_sl_row,
+    stride_sl_tok,
+    stride_out_row,
+    BLOCK_SIZE: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    BLKS_PER_CTA: tl.constexpr,
+    SKIP_TAIL_STORE: tl.constexpr,
+):
+    """Contiguous-block multi-step packed paged FP8 DSA indexer logits (W10-31).
+
+    Requires `BLOCK_SIZE % BLOCK_L == 0` (e.g. `BLOCK_SIZE=64` or `128`,
+    `BLOCK_L=64`) so every `BLOCK_L` tile lies inside a single physical KV
+    block: replaces 64/128 scattered `block_table` gathers and `div`/`rem` ops
+    with 1 scalar `block_id` load + contiguous 2D K-tile & 1D scale loads,
+    reuses `q_packed`/`w_packed` across `BLKS_PER_CTA` blocks, and cuts empty
+    tail CTAs under 1M-cap CUDA graphs by `BLKS_PER_CTA`x. Bit-exact vs
+    `_fp8_paged_mqa_logits_packed_kernel`. Zero host syncs; capture safe.
+    """
+    pid_bq = tl.program_id(0)
+    num_q_blks = tl.cdiv(next_n, BLOCK_Q)
+    b = pid_bq // num_q_blks
+    q_blk = pid_bq % num_q_blks
+    q_start = q_blk * BLOCK_Q
+    b64 = b.to(tl.int64)
+
+    offs_q = q_start + tl.arange(0, BLOCK_Q)
+    q_mask = offs_q < next_n
+    seq_lens_q = tl.load(
+        seq_lens_ptr + b64 * stride_sl_row + offs_q.to(tl.int64) * stride_sl_tok,
+        mask=q_mask,
+        other=0,
+    )
+    max_sl = tl.max(seq_lens_q, axis=0)
+
+    cta_l_start = tl.program_id(1) * (BLOCK_L * BLKS_PER_CTA)
+    if cta_l_start >= max_sl:
+        if not SKIP_TAIL_STORE:
+            rows = b64 * next_n + offs_q.to(tl.int64)
+            for s in tl.static_range(BLKS_PER_CTA):
+                bs = cta_l_start + s * BLOCK_L
+                ol = bs + tl.arange(0, BLOCK_L)
+                tl.store(
+                    out_ptr
+                    + rows[:, None] * stride_out_row
+                    + ol[None, :].to(tl.int64),
+                    tl.full((BLOCK_Q, BLOCK_L), float("-inf"), dtype=tl.float32),
+                    mask=q_mask[:, None] & (ol[None, :] < max_l),
+                )
+        return
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_qh = tl.arange(0, BLOCK_Q * NUM_HEADS)
+    q_row_idx = q_start + (offs_qh // NUM_HEADS)
+    q_head_idx = offs_qh % NUM_HEADS
+    qh_mask = q_row_idx < next_n
+    q_rows_global = b64 * next_n + q_row_idx.to(tl.int64)
+
+    q_packed = tl.load(
+        q_ptr
+        + q_rows_global[None, :] * stride_q_row
+        + q_head_idx[None, :].to(tl.int64) * HEAD_DIM
+        + offs_d[:, None],
+        mask=qh_mask[None, :],
+        other=0.0,
+    ).to(tl.float16)
+    w_packed = tl.load(
+        w_ptr + q_rows_global * stride_w_row + q_head_idx.to(tl.int64),
+        mask=qh_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    rows = b64 * next_n + offs_q.to(tl.int64)
+    sub_l = tl.arange(0, BLOCK_L)
+    limit_l = tl.minimum(max_l, max_sl)
+
+    for s in range(BLKS_PER_CTA):
+        block_start = cta_l_start + s * BLOCK_L
+        offs_l = block_start + sub_l
+        l_mask = offs_l < max_l
+        if block_start < limit_l:
+            active_mask = offs_l < limit_l
+            blk_idx = block_start // BLOCK_SIZE
+            in_blk = block_start % BLOCK_SIZE
+            block_id = tl.load(
+                block_table_ptr + b64 * stride_bt_row + blk_idx
+            ).to(tl.int64)
+            block_base = block_id * stride_k_block
+            k_ptrs = (
+                k_u8_ptr
+                + block_base
+                + (in_blk + sub_l)[:, None].to(tl.int64) * HEAD_DIM
+                + offs_d[None, :]
+            )
+            k_u8 = tl.load(
+                k_ptrs,
+                mask=active_mask[:, None],
+                other=0,
+                eviction_policy="evict_first",
+            )
+            k_fp16 = _e4m3fn_u8_to_fp16(k_u8)
+            scale_base = (block_base + BLOCK_SIZE * HEAD_DIM) // 4 + in_blk
+            scales = tl.load(
+                k_scale_f32_ptr + scale_base + sub_l.to(tl.int64),
+                mask=active_mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            scores = tl.dot(k_fp16, q_packed) * (scales[:, None] * 256.0)
+            scores = tl.maximum(scores, 0.0)
+            weighted = scores * w_packed[None, :]
+            logits_lq = tl.sum(
+                tl.reshape(weighted, (BLOCK_L, BLOCK_Q, NUM_HEADS)), axis=2
+            )
+            logits_lq = tl.where(
+                offs_l[:, None] < seq_lens_q[None, :], logits_lq, float("-inf")
+            )
+            tl.store(
+                out_ptr
+                + rows[:, None] * stride_out_row
+                + offs_l[None, :].to(tl.int64),
+                tl.trans(logits_lq),
+                mask=q_mask[:, None] & l_mask[None, :],
+            )
+        elif not SKIP_TAIL_STORE and block_start < max_l:
+            tl.store(
+                out_ptr
+                + rows[:, None] * stride_out_row
+                + offs_l[None, :].to(tl.int64),
+                tl.full((BLOCK_Q, BLOCK_L), float("-inf"), dtype=tl.float32),
+                mask=q_mask[:, None] & l_mask[None, :],
+            )
+
+
 def _use_packed_fp8_indexer() -> bool:
     return os.environ.get("VLLM_SM86_PACKED_INDEXER", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _use_contig_fp8_indexer() -> bool:
+    return os.environ.get("VLLM_SM86_INDEXER_CONTIG", "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -541,6 +701,7 @@ def triton_fp8_paged_mqa_logits(
     assert kv_3d.dtype == torch.uint8 and kv_3d.stride(-1) == 1
     assert kv_3d.shape[2] == head_dim + 4
     assert block_table.dtype == torch.int32 and seq_lens.dtype == torch.int32
+    assert max_active <= block_table.shape[1] * kv_3d.shape[1]
     q_flat = _contiguous(q_dec).view(num_rows, num_heads, head_dim)
     w_flat = _contiguous(weights_dec).reshape(num_rows, num_heads)
     bt = _contiguous(block_table)
@@ -559,8 +720,49 @@ def triton_fp8_paged_mqa_logits(
         min_bq = max(2, 16 // num_heads)
         max_bq = 64 // num_heads
         block_q = min(max_bq, max(min_bq, triton.next_power_of_2(next_n)))
-        block_l = 128 if block_q * num_heads >= 64 else 64
         num_q_blks = triton.cdiv(next_n, block_q)
+        kv_block_size = kv_3d.shape[1]
+        if (
+            _use_contig_fp8_indexer()
+            and kv_block_size >= 64
+            and kv_block_size % 64 == 0
+        ):
+            block_l = 64
+            blks_per_cta = 4
+            _fp8_paged_mqa_logits_packed_contig_kernel[
+                (
+                    batch_size * num_q_blks,
+                    triton.cdiv(max_active, block_l * blks_per_cta),
+                )
+            ](
+                q_flat,
+                kv_u8,
+                kv_f32,
+                w_flat,
+                bt,
+                sl,
+                logits,
+                max_active,
+                next_n,
+                q_flat.stride(0),
+                kv_u8.stride(0),
+                w_flat.stride(0),
+                bt.stride(0),
+                sl.stride(0),
+                sl_stride_tok,
+                logits.stride(0),
+                BLOCK_SIZE=kv_block_size,
+                NUM_HEADS=num_heads,
+                HEAD_DIM=head_dim,
+                BLOCK_Q=block_q,
+                BLOCK_L=block_l,
+                BLKS_PER_CTA=blks_per_cta,
+                SKIP_TAIL_STORE=skip_tail_store,
+                num_warps=4,
+                num_stages=2,
+            )
+            return logits
+        block_l = 128 if block_q * num_heads >= 64 else 64
         _fp8_paged_mqa_logits_packed_kernel[
             (batch_size * num_q_blks, triton.cdiv(max_active, block_l))
         ](

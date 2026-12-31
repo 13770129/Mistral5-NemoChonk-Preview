@@ -657,15 +657,66 @@ def _sparse_attn_indexer_bf16(
         existing = kv_flat.index_select(0, safe_slots)
         kv_flat.index_copy_(0, safe_slots, torch.where(valid_mask, k_act, existing))
 
-    if not skip_topk_buffer_clear:
-        topk_indices_buffer[: hidden_states.shape[0]] = -1
-
     prefill_metadata = attn_metadata_narrowed.prefill
     has_prefill = prefill_metadata is not None and bool(prefill_metadata.chunks)
+    has_decode = attn_metadata_narrowed.num_decodes > 0
+
+    # W10-31: Skip redundant -1 fill of topk_indices_buffer (9 launches/rd on
+    # decode and up to 256 MiB/chunk on prefill) when every row in
+    # [0, hidden_states.shape[0]) and every column in [0, topk_tokens) is
+    # guaranteed to be overwritten by top_k_per_row_prefill / get_indexer_topk.
+    full_overwrite = False
+    if (
+        not skip_topk_buffer_clear
+        and topk_indices_buffer.shape[1] == topk_tokens
+        and os.environ.get("VLLM_SM86_INDEXER_SKIP_CLEAR", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ):
+        n_hid = hidden_states.shape[0]
+        if not has_prefill and has_decode:
+            dec_md = attn_metadata_narrowed.decode
+            if dec_md is not None:
+                n_dec_tok = attn_metadata_narrowed.num_decode_tokens
+                bsz = dec_md.decode_lens.shape[0]
+                max_ctx_d = dec_md.block_table[:bsz].shape[1] * block_size
+                max_act_d = min(max_ctx_d, attn_metadata_narrowed.max_seq_len)
+                needs_pad_d = dec_md.requires_padding or (
+                    bsz <= 0 or (n_dec_tok % bsz != 0)
+                )
+                if (
+                    not needs_pad_d
+                    and n_dec_tok == n_hid
+                    and n_dec_tok > 0
+                    and max_act_d >= topk_tokens
+                ):
+                    full_overwrite = True
+        elif has_prefill and not has_decode and is_fp8_cache:
+            assert prefill_metadata is not None
+            cur_pos = 0
+            all_full = n_hid > 0
+            for ch in prefill_metadata.chunks:
+                if (
+                    ch.token_start != cur_pos
+                    or ch.token_end <= ch.token_start
+                    or ch.local_cu_seq_lens is None
+                    or ch.local_cu_seq_lens.shape[0] - 1 != 1
+                    or int(ch.local_total_seq_lens) < topk_tokens
+                ):
+                    all_full = False
+                    break
+                cur_pos = ch.token_end
+            if all_full and cur_pos == n_hid:
+                full_overwrite = True
+
+    if not skip_topk_buffer_clear and not full_overwrite:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
+
     if has_prefill:
         assert prefill_metadata is not None
 
-        def _sm86_prefill_topk(logits, row_lens_1d, k_eff, out_dst=None):
+        def _sm86_prefill_topk(
+            logits, row_lens_1d, k_eff, out_dst=None, rs_zeros=None
+        ):
             """SM86 prefill top-k via per-row topk kernel when available."""
             n_sub = logits.shape[0]
             use_kernel = (
@@ -674,7 +725,11 @@ def _sparse_attn_indexer_bf16(
                 and k_eff > 0
             )
             if use_kernel:
-                rs = torch.zeros(n_sub, dtype=torch.int32, device=logits.device)
+                rs = (
+                    rs_zeros[:n_sub]
+                    if (rs_zeros is not None and rs_zeros.numel() >= n_sub)
+                    else torch.zeros(n_sub, dtype=torch.int32, device=logits.device)
+                )
                 re = row_lens_1d.reshape(-1).to(torch.int32).clamp(
                     0, logits.shape[1]).contiguous()
                 direct = (
@@ -757,6 +812,15 @@ def _sparse_attn_indexer_bf16(
                         row_step = max(1 if slen > 262144 else 16,
                                        min(1024, (_max_mb * 1024 * 1024) // max(slen * 4, 1)))
                         all_row_lens = (cu_ke - cu_ks).to(torch.int32)
+                        rs_zeros = (
+                            torch.zeros(
+                                min(row_step, n_rows),
+                                dtype=torch.int32,
+                                device=q.device,
+                            )
+                            if use_topk_per_row
+                            else None
+                        )
                         for r0 in range(0, n_rows, row_step):
                             r1 = min(r0 + row_step, n_rows)
                             q_sub = q_slice[r0:r1].unsqueeze(0)
@@ -772,8 +836,11 @@ def _sparse_attn_indexer_bf16(
                                 skip_tail_store=use_topk_per_row,
                             )
                             _sm86_prefill_topk(
-                                logits, row_lens, k_eff,
+                                logits,
+                                row_lens,
+                                k_eff,
                                 out_slice[r0:r1, :k_eff],
+                                rs_zeros=rs_zeros,
                             )
                 else:
                     local_cu_list = local_cu.tolist()
