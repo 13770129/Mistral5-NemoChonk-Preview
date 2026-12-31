@@ -2717,10 +2717,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             use_exact_ze = bool(
                 getattr(self.rejection_sampler, "use_exact_ze", False)
             )
+            exact_ze_active = (
+                use_exact_ze
+                and getattr(
+                    self.rejection_sampler, "synthetic_conditional_rates", None
+                )
+                is None
+                and getattr(self.rejection_sampler, "fly_window_size", 0) == 0
+                and getattr(self.rejection_sampler, "watermark_key", None)
+                is None
+            )
             can_override_losslessly = (
                 draft_logits is None
                 or draft_logits.onehot is not None
-                or use_exact_ze
+                or exact_ze_active
             )
             propose_num_spec = num_spec_tokens
             if (
@@ -2730,7 +2740,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and self.adaptive_verification is None
                 and getattr(self.speculator, "early_exit", None) is None
                 and self.dp_size == 1
-                and not use_exact_ze
                 and can_override_losslessly
                 and hasattr(self.speculator, "prefill_cudagraph_manager")
                 and _all_drafts_grammar_forced(
@@ -2738,7 +2747,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             ):
                 # Every reachable verification outcome forces all K next draft
-                # tokens deterministically; run Step-0 only to keep MTP KV
+                # tokens deterministically; run Step-0 KV-only to keep MTP KV
                 # state exact and skip Steps 1..K-1 (apply_grammar_forced_drafts
                 # overwrites draft_tokens[:, :K] and sets onehot=True below).
                 propose_num_spec = 0
@@ -2771,7 +2780,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if (
                         draft_logits is not None
                         and draft_logits.onehot is not None
-                        and not use_exact_ze
+                        and not exact_ze_active
                     )
                     else None
                 )

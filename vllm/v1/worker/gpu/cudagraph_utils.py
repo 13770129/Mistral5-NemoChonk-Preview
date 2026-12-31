@@ -149,6 +149,24 @@ def has_compiled_submodule(model: nn.Module) -> bool:
 
 
 @contextmanager
+def capture_if_body(pred: torch.Tensor) -> Generator[None]:
+    """Captures the enclosed work as the body of a CUDA graph IF node.
+
+    The body runs once iff scalar CUDA boolean tensor `pred` is True.
+    """
+    graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+    graph.begin_capture_to_if_node(pred)
+    # PyTorch captures the body on a stream it makes current in C++, which the
+    # current_stream() that vLLM caches does not follow.
+    torch.cuda.set_stream(torch.cuda.current_stream())
+    try:
+        yield
+    finally:
+        graph.end_capture_to_conditional_node()
+        torch.cuda.set_stream(torch.cuda.current_stream())
+
+
+@contextmanager
 def capture_while_body(pred: torch.Tensor) -> Generator[None]:
     """Captures the enclosed work as the body of a CUDA graph WHILE node.
 

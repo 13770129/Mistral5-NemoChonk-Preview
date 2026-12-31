@@ -9,8 +9,12 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    capture_if_body,
+    prepare_inputs_to_capture,
+)
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
@@ -63,6 +67,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._unified_mtp_max_reqs = max(
             1, int(os.environ.get("VLLM_MTP_UNIFIED_GRAPH_MAX_REQS", "16"))
         )
+        # Conditional CUDA-graph IF-nodes allocate per-node capture streams in
+        # CUDA 13; restrict them to small batch sizes (default BS=1, where
+        # single-request suffix & grammar bypasses fire) to avoid multi-batch
+        # graph-pool VRAM bloat.
+        self._unified_mtp_conditional_max_reqs = max(
+            1, int(os.environ.get("VLLM_MTP_CONDITIONAL_MAX_REQS", "1"))
+        )
 
         self.inputs_embeds: torch.Tensor | None = None
 
@@ -82,6 +93,37 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             .strip()
             .lower()
             not in ("0", "false", "no")
+        )
+        # Conditional CUDA-graph predicates for dual-branch unified MTP graphs
+        # (full Step-0 + Steps 1..K-1 vs KV-only Step-0 bypass).
+        self._unified_run_full = torch.ones((), dtype=torch.bool, device=device)
+        self._unified_run_kv_only = torch.zeros(
+            (), dtype=torch.bool, device=device
+        )
+        self._unified_mtp_conditional_enabled = False
+        self._unified_conditional_keys: set[tuple[int, int]] = set()
+
+    def _wants_unified_conditional_kv_only(self) -> bool:
+        return os.getenv("VLLM_GRAMMAR_FORCED_MTP_BYPASS", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+    def on_kv_only_prefill_end(self, num_reqs: int) -> None:
+        del num_reqs
+
+    def _prepare_unified_graph_predicates(
+        self, num_reqs: int, num_speculative_tokens: int
+    ) -> None:
+        del num_reqs
+        if not self._unified_mtp_conditional_enabled:
+            return
+        _set_unified_const_preds_kernel[(1,)](
+            self._unified_run_full,
+            self._unified_run_kv_only,
+            RUN_FULL=(num_speculative_tokens != 0),
+            num_warps=1,
         )
 
     def _hidden_states_rows(self, cudagraph_max: int) -> int:
@@ -232,6 +274,46 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
         prefill_slot_buf = self._prefill_capture_slot_mappings()
 
+        parallel_config = getattr(
+            getattr(self, "vllm_config", None), "parallel_config", None
+        )
+        conditional_enabled = (
+            self._wants_unified_conditional_kv_only()
+            and getattr(parallel_config, "tensor_parallel_size", 1) == 1
+            and getattr(self, "dcp_size", 1) == 1
+            and not getattr(get_offloader(), "module_offloaders", None)
+            and getattr(self, "_mtp_prefill_row_bypass", False)
+            and getattr(self, "_mtp_prefill_row_bypass_graph", False)
+            and hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node")
+            and getattr(
+                getattr(self, "model", None),
+                "set_kv_only_last_token_indices",
+                None,
+            )
+            is not None
+            and getattr(
+                getattr(getattr(self, "model", None), "model", None),
+                "do_not_compile",
+                True,
+            )
+            and getattr(
+                getattr(getattr(self, "model", None), "config", None),
+                "num_hidden_layers",
+                None,
+            )
+            == 1
+        )
+        self._unified_mtp_conditional_enabled = conditional_enabled
+        conditional_max_reqs = getattr(
+            self, "_unified_mtp_conditional_max_reqs", 1
+        )
+        conditional_keys = (
+            {k for k in common_keys if k[0] <= conditional_max_reqs}
+            if conditional_enabled
+            else set()
+        )
+        self._unified_conditional_keys = conditional_keys
+
         def reset_state() -> None:
             self.last_token_indices.zero_()
             self.idx_mapping.fill_(-1)
@@ -240,6 +322,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
         def create_unified_fn(key: tuple[int, int]):
             num_reqs, uniform_token_count = key
+            key_is_conditional = key in conditional_keys
             num_prefill_tokens = num_reqs * uniform_token_count
             prefill_attn_metadata, prefill_slot_mappings = (
                 prepare_inputs_to_capture(
@@ -269,7 +352,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 )
             )
 
-            def unified_step(cg_mode: CUDAGraphMode) -> None:
+            def full_branch(cg_mode: CUDAGraphMode) -> None:
                 self.on_prefill_begin(num_reqs)
                 try:
                     self._prefill(
@@ -297,11 +380,47 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 finally:
                     self.on_multi_step_decode_end(num_reqs)
 
+            def kv_only_branch(cg_mode: CUDAGraphMode) -> None:
+                self.on_prefill_begin(num_reqs)
+                try:
+                    self._prefill(
+                        num_reqs,
+                        num_prefill_tokens,
+                        prefill_attn_metadata,
+                        prefill_slot_mappings,
+                        num_tokens_across_dp=None,
+                        cudagraph_runtime_mode=cg_mode,
+                        skip_sample=True,
+                        allow_kv_only_bypass=True,
+                    )
+                    self.draft_tokens[:num_reqs, :k_steps].zero_()
+                finally:
+                    self.on_kv_only_prefill_end(num_reqs)
+
+            def unified_step(cg_mode: CUDAGraphMode) -> None:
+                if not key_is_conditional:
+                    full_branch(cg_mode)
+                    return
+                if cg_mode != CUDAGraphMode.FULL:
+                    # Warm KV-only first (does not mutate input_buffers), then
+                    # full branch so every kernel is JIT-compiled pre-capture.
+                    kv_only_branch(cg_mode)
+                    full_branch(cg_mode)
+                    return
+                with capture_if_body(self._unified_run_full):
+                    full_branch(cg_mode)
+                with capture_if_body(self._unified_run_kv_only):
+                    kv_only_branch(cg_mode)
+
             return unified_step
 
         self.prefill_cudagraph_manager.capture_unified(
             common_keys, create_unified_fn, reset_state
         )
+        captured_keys = set(self.prefill_cudagraph_manager.unified_graphs.keys())
+        self._unified_conditional_keys &= captured_keys
+        if not self._unified_conditional_keys:
+            self._unified_mtp_conditional_enabled = False
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # Every draft logits write goes through sample_draft.
@@ -434,8 +553,19 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._prepare_eplb_forward(num_tokens)
 
         # 1-Graph Fused MTP fast path: replays Step-0 _prefill + compact +
-        # decode prep + block-table map + Steps 1..K-1 in a single CUDA graph.
+        # decode prep + block-table map + Steps 1..K-1 in a single CUDA graph
+        # (or the KV-only conditional branch on suffix/grammar-bypass steps).
         unified_k_steps = self.get_decode_capture_steps()
+        unified_key = (
+            (num_reqs, prefill_batch_desc.uniform_token_count)
+            if prefill_batch_desc.uniform_token_count is not None
+            else None
+        )
+        key_is_conditional = (
+            unified_key is not None
+            and unified_key in self._unified_conditional_keys
+        )
+        use_unified_kv_only = num_speculative_tokens == 0 and key_is_conditional
         if (
             self._unified_mtp_graph_enabled
             and self.can_reuse_target_attn_metadata
@@ -449,22 +579,33 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             and self.dp_size == 1
             and self.eplb_state is None
             and self.supports_decode_metadata_update
-            and num_speculative_tokens == unified_k_steps
-            and num_speculative_tokens > 1
+            and (
+                (
+                    num_speculative_tokens == unified_k_steps
+                    and num_speculative_tokens > 1
+                )
+                or use_unified_kv_only
+            )
             and prefill_batch_desc.cg_mode == CUDAGraphMode.FULL
             and prefill_batch_desc.num_reqs == num_reqs
-            and prefill_batch_desc.uniform_token_count is not None
+            and unified_key is not None
             and prefill_batch_desc.num_active_loras == 0
             and prefill_batch_desc.num_ubatches == 1
             and self.prefill_cudagraph_manager is not None
             and (
                 unified_graph := self.prefill_cudagraph_manager.unified_graphs.get(
-                    (num_reqs, prefill_batch_desc.uniform_token_count)
+                    unified_key
                 )
             )
             is not None
         ):
+            if key_is_conditional:
+                self._prepare_unified_graph_predicates(
+                    num_reqs, num_speculative_tokens
+                )
             unified_graph.replay()
+            if num_speculative_tokens == 0:
+                self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
 
         if not skip_attn_for_dummy_run:
@@ -607,12 +748,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         allow_kv_only_bypass: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
-        positions = self.input_buffers.positions[last_token_indices]
-        # The output hidden state at position P (= positions) and the token id
-        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
-        # position before the sampled token, so the net adjustment is +1.
-        sample_src_positions = positions + 1
-        idx_mapping = self.idx_mapping[:num_reqs]
         setter = getattr(
             getattr(self, "model", None),
             "set_kv_only_last_token_indices",
@@ -687,6 +822,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             # No drafts are needed; this pass only keeps the drafter KV in sync.
             return
 
+        positions = self.input_buffers.positions[last_token_indices]
+        # The output hidden state at position P (= positions) and the token id
+        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
+        # position before the sampled token, so the net adjustment is +1.
+        sample_src_positions = positions + 1
+        idx_mapping = self.idx_mapping[:num_reqs]
         if kv_only_bypass:
             sample_hidden_states = last_hidden_states
         else:
@@ -761,6 +902,16 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_speculative_steps,
             advance_draft_positions=self.advance_draft_positions,
         )
+
+
+@triton.jit
+def _set_unified_const_preds_kernel(
+    run_full_ptr,
+    run_kv_only_ptr,
+    RUN_FULL: tl.constexpr,
+):
+    tl.store(run_full_ptr, tl.full((), RUN_FULL, tl.int1))
+    tl.store(run_kv_only_ptr, tl.full((), not RUN_FULL, tl.int1))
 
 
 @triton.jit

@@ -214,7 +214,11 @@ class DraftModelSpeculator(BaseSpeculator):
         self.use_exact_ze = (
             os.getenv("VLLM_EXACT_ZE", "0").strip().lower()
             in ("1", "true", "yes")
-            and self.speculative_config.rejection_sample_method != "block"
+            and self.speculative_config.rejection_sample_method
+            not in ("block", "fly", "synthetic")
+            and getattr(self.speculative_config, "fly_window_size", None)
+            is None
+            and getattr(vllm_config, "watermark_config", None) is None
         )
         self.use_draft_min_p = os.getenv(
             "VLLM_MTP_DRAFT_MIN_P", "1"

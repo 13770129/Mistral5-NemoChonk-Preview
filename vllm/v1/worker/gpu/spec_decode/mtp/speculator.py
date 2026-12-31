@@ -21,6 +21,35 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 )
 
 
+@triton.jit
+def _set_suffix_mtp_bypass_preds_kernel(
+    match_lens_ptr,
+    num_valid_ptr,
+    run_full_ptr,
+    run_kv_only_ptr,
+    num_reqs,
+    threshold,
+    min_valid,
+    BLOCK_R: tl.constexpr,
+):
+    """Set mutually exclusive unified-MTP CUDA-graph predicates on GPU.
+
+    Triggers KV-only bypass iff every active request in the batch has a suffix
+    match >= `threshold` with at least `min_valid` valid continuation tokens,
+    guaranteeing that suffix unconditionally overwrites all MTP draft slots
+    [0, min_valid) with zero host-GPU sync and bit-exact draft tokens.
+    """
+    offs = tl.arange(0, BLOCK_R)
+    mask = offs < num_reqs
+    ml = tl.load(match_lens_ptr + offs, mask=mask, other=threshold)
+    nv = tl.load(num_valid_ptr + offs, mask=mask, other=min_valid)
+    covered = (ml >= threshold) & (nv >= min_valid)
+    all_covered = tl.min(tl.where(mask, covered.to(tl.int32), 1), axis=0) != 0
+    bypass = all_covered & (num_reqs > 0)
+    tl.store(run_full_ptr, (~bypass).to(tl.int1))
+    tl.store(run_kv_only_ptr, bypass.to(tl.int1))
+
+
 @triton.jit(do_not_specialize=["n_mtp"])
 def _mark_onehot_draft_rows_kernel(
     onehot_ptr,
@@ -271,6 +300,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
         self._suffix_valid_k_buf = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
+        self._suffix_mtp_bypass_enabled = os.environ.get(
+            "VLLM_MTP_SUFFIX_BYPASS", "1"
+        ).strip().lower() not in ("0", "false", "no")
+        self._suffix_bypass_eligible_for_step = False
         if os.environ.get("VLLM_MTP_SUFFIX_HYBRID") == "1":
             assert req_states is not None
             self.suffix_speculator = SuffixSpeculator(
@@ -279,6 +312,43 @@ class MTPSpeculator(TargetDependentARSpeculator):
             self.suffix_match_threshold = int(
                 os.environ.get("VLLM_MTP_SUFFIX_MIN_MATCH", "4")
             )
+
+    def _wants_unified_conditional_kv_only(self) -> bool:
+        return super()._wants_unified_conditional_kv_only() or (
+            self._suffix_mtp_bypass_enabled
+            and self.suffix_speculator is not None
+        )
+
+    def on_kv_only_prefill_end(self, num_reqs: int) -> None:
+        del num_reqs
+        self._is_step0_prefill = False
+
+    def _prepare_unified_graph_predicates(
+        self, num_reqs: int, num_speculative_tokens: int
+    ) -> None:
+        if not self._unified_mtp_conditional_enabled:
+            return
+        if (
+            num_speculative_tokens > 0
+            and self._suffix_bypass_eligible_for_step
+            and self.suffix_speculator is not None
+            and num_reqs > 0
+        ):
+            _set_suffix_mtp_bypass_preds_kernel[(1,)](
+                self.suffix_speculator.match_lens,
+                self.suffix_speculator.num_valid,
+                self._unified_run_full,
+                self._unified_run_kv_only,
+                num_reqs,
+                self.suffix_match_threshold,
+                num_speculative_tokens,
+                BLOCK_R=triton.next_power_of_2(max(1, num_reqs)),
+                num_warps=1,
+            )
+            return
+        super()._prepare_unified_graph_predicates(
+            num_reqs, num_speculative_tokens
+        )
 
     def supports_onehot_draft_logits(self) -> bool:
         return True
@@ -501,7 +571,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
         ):
             n_mtp = min(n_mtp, 1)
 
-        if suffix is not None and not dummy_run and not is_profile:
+        if suffix is not None and not dummy_run and not is_profile and n > 0:
             suffix.propose(
                 input_batch,
                 attn_metadata,
@@ -521,25 +591,44 @@ class MTPSpeculator(TargetDependentARSpeculator):
                 is_profile,
                 num_speculative_tokens,
             )
-        draft_tokens = super().propose(
-            input_batch,
-            attn_metadata,
-            slot_mappings,
-            last_hidden_states,
-            aux_hidden_states,
-            num_sampled,
-            num_rejected,
-            last_sampled,
-            next_prefill_tokens,
-            temperature,
-            seeds,
-            dp_sync_state,
-            dummy_run,
-            skip_attn_for_dummy_run,
-            mm_inputs,
-            is_profile,
-            n_mtp,
+        self._suffix_bypass_eligible_for_step = (
+            self._suffix_mtp_bypass_enabled
+            and suffix is not None
+            and not dummy_run
+            and not is_profile
+            and n > 0
+            and n_mtp > 1
+            and self.draft_watermarker is None
+            and not self.enable_adaptive_verification
+            and not self._early_exit_enabled
+            and (
+                self.draft_logits is None
+                or self.draft_logits.onehot is not None
+                or self.use_exact_ze
+            )
         )
+        try:
+            draft_tokens = super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync_state,
+                dummy_run,
+                skip_attn_for_dummy_run,
+                mm_inputs,
+                is_profile,
+                n_mtp,
+            )
+        finally:
+            self._suffix_bypass_eligible_for_step = False
         num_reqs = input_batch.num_reqs
         if n > 0 and n_mtp < n:
             # Fill MTP tail with valid token ID 0 (<unk>) even on warmup/dummy_run
