@@ -326,6 +326,7 @@ class ExtensibleKVCache:
             )
         else:
             self._prefill_large_headroom_bytes = 0
+        self._last_headroom_demand_time = -float("inf")
         self._elastic_expert_cache = expert_cache
 
     def should_reclaim_elastic_kv_cache(self) -> bool:
@@ -357,7 +358,10 @@ class ExtensibleKVCache:
             settle_s = float(os.getenv("VLLM_ELASTIC_REGROW_SETTLE_S", "5.0"))
         except ValueError:
             settle_s = 5.0
-        last_shrink = getattr(expert, "_last_shrink_time", -float("inf"))
+        last_shrink = max(
+            getattr(expert, "_last_shrink_time", -float("inf")),
+            getattr(self, "_last_headroom_demand_time", -float("inf")),
+        )
         if settle_s > 0.0 and (time.monotonic() - last_shrink) < settle_s:
             # Still inside active burst settle window: defer both regrow and
             # destructive full KV reclaim so back-to-back prefills do not thrash.
@@ -453,6 +457,7 @@ class ExtensibleKVCache:
         prefill_h = getattr(self, "_prefill_headroom_bytes", 0)
         if prefill_h <= 0:
             return 0
+        self._last_headroom_demand_time = time.monotonic()
         decode_h = getattr(self, "_elastic_headroom_bytes", 0)
         mid_toks = getattr(self, "_prefill_loan_mid_tokens", 2048)
         large_toks = getattr(self, "_prefill_loan_large_tokens", 6144)

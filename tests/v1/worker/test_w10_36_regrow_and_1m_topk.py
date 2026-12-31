@@ -62,9 +62,29 @@ def test_regrow_idle_without_reset_preserves_kv_and_restores_peak(
     assert expert.grow_calls[0] == ((256 << 20) + (512 << 20), 24 << 30)
     # KV mapping bitmap untouched
     assert kv._elastic_block_mapped == mapped_before
-    # Second call at peak is a fast no-op
+    # Recent headroom demand (e.g. back-to-back logprobs=True or prefill burst
+    # where cache is already shrunk and deficit<=0) must also defer regrow!
+    expert.active_slots = 4480
+    expert._last_shrink_time = 990.0
+    kv._last_headroom_demand_time = 1003.0
+    monkeypatch.setattr(
+        "vllm.v1.worker.extensible_kv_cache.time.monotonic", lambda: 1006.0
+    )
     assert kv.regrow_idle_without_reset() is True
     assert len(expert.grow_calls) == 1
+    assert expert.active_slots == 4480
+
+    # Once settle window (>= 5s) elapses after last demand too, regrow fires
+    monkeypatch.setattr(
+        "vllm.v1.worker.extensible_kv_cache.time.monotonic", lambda: 1008.5
+    )
+    assert kv.regrow_idle_without_reset() is True
+    assert expert.active_slots == 4928
+    assert len(expert.grow_calls) == 2
+
+    # Second call at peak is a fast no-op
+    assert kv.regrow_idle_without_reset() is True
+    assert len(expert.grow_calls) == 2
 
 
 def test_regrow_idle_without_reset_returns_false_when_kv_holds_vram(
