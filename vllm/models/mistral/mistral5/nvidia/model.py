@@ -1539,17 +1539,7 @@ class Mistral5ForCausalLM(
             )
 
             w_head = self.lm_head.weight.data
-            split_env_i4 = (
-                os.environ.get("VLLM_SPLIT_VOCAB_LM_HEAD", "").strip().lower()
-            )
-            is_split_i4 = (
-                os.environ.get("VLLM_DFLOAT11_LM_HEAD") == "1"
-                and split_env_i4 in ("1", "true", "yes")
-                and torch.accelerator.device_count() >= 2
-                and w_head.shape[0] % 2 == 0
-                and (w_head.shape[0] // 2) % 8192 == 0
-            )
-            max_int4 = w_head.shape[0] // 2 if is_split_i4 else w_head.shape[0]
+            max_int4 = w_head.shape[0]
             raw_cap = os.environ.get("VLLM_MTP_DRAFT_VOCAB_CAP", "").strip()
             cap_val = int(raw_cap) if raw_cap.isdigit() else 0
             default_cap = min(131072, w_head.shape[0] // 2)
@@ -1582,7 +1572,9 @@ class Mistral5ForCausalLM(
                     == "probabilistic"
                 )
                 ranked_ids: torch.Tensor | None = None
-                if use_ranked and (exact_ze_on or not draft_prob):
+                if use_ranked and n_int4 < w_head.shape[0] and (
+                    exact_ze_on or not draft_prob
+                ):
                     ranked_ids = build_tekken_ranked_vocab_ids(
                         self._tokenizer_dir or self._model_dir,
                         n_int4,
@@ -1600,7 +1592,7 @@ class Mistral5ForCausalLM(
                             self._tokenizer_dir or self._model_dir,
                             n_int4,
                         )
-                elif use_ranked:
+                elif use_ranked and n_int4 < w_head.shape[0]:
                     logger.warning(
                         "VLLM_MTP_DRAFT_RANKED_VOCAB=1 skipped because "
                         "probabilistic DraftLogitsCache is active without "

@@ -431,6 +431,48 @@ class HummingExpertCache:
         self._vault_prefill_enabled = os.getenv(
             "VLLM_HUMMING_VAULT_PREFILL", "1"
         ).strip().lower() not in ("0", "false", "no")
+
+        # W10-45: When the guaranteed non-shrinkable GPU0 floor (slot_of_cpu >= 0:
+        # base_slots under elastic VMM, or all n_init slots when non-elastic)
+        # plus Vault0 (+ Vault1) cover 100% of unique experts and vault promotion
+        # is off, cpu_moe misses are permanently 0, so skip the 28x/rd idle
+        # _promo_stream event/fetch/join graph nodes. On 2x 3090 or elastic VMM
+        # with uncovered elastic tail experts, max_promote stays active unchanged.
+        unique_gpu_keys: set[int] = set(
+            torch.nonzero(slot_of_cpu >= 0).reshape(-1).tolist()
+        )
+        if self._remote_vault is not None:
+            unique_gpu_keys |= self._remote_vault.resident_keys
+        if self._remote_vault2 is not None:
+            unique_gpu_keys |= self._remote_vault2.resident_keys
+        unique_gpu_experts = len(unique_gpu_keys)
+        try:
+            vault_promo_thresh = int(
+                os.getenv("VLLM_HUMMING_VAULT_PROMOTE_THRESH", "0")
+            )
+        except ValueError:
+            vault_promo_thresh = 0
+        auto_skip_promo = (
+            os.getenv("VLLM_HUMMING_AUTO_SKIP_IDLE_PROMO", "1").strip().lower()
+            not in ("0", "false", "no")
+        )
+        if (
+            auto_skip_promo
+            and self._cpu_moe is not None
+            and self._cpu_moe.max_promote > 0
+            and vault_promo_thresh <= 0
+            and (self._remote_vault is None or self._vault_prefill_enabled)
+            and unique_gpu_experts >= self.num_layers * self.num_experts
+        ):
+            self._cpu_moe.max_promote = 0
+            logger.info(
+                "HummingExpertCache: 100%% guaranteed GPU VRAM residency "
+                "(%d/%d experts, vault_promote_thresh=0); auto-disabling idle "
+                "_promo_stream launches (VLLM_HUMMING_AUTO_SKIP_IDLE_PROMO=0 "
+                "to override)",
+                unique_gpu_experts,
+                self.num_layers * self.num_experts,
+            )
         try:
             hybrid_chunk_raw = os.getenv(
                 "VLLM_HUMMING_HYBRID_CHUNK_MAX_M", "32"
@@ -472,7 +514,7 @@ class HummingExpertCache:
                 or None,
             )
         self._defer_promo_join = (
-            os.getenv("VLLM_HUMMING_DEFER_PROMO_JOIN", "0").strip().lower()
+            os.getenv("VLLM_HUMMING_DEFER_PROMO_JOIN", "1").strip().lower()
             in ("1", "true", "yes")
             and self._cpu_moe is not None
             and self._async_promo_enabled

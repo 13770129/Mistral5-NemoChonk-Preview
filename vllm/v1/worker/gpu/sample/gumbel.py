@@ -247,11 +247,10 @@ def gumbel_block_argmax(
 ):
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
     is_valid_req = req_state_idx >= 0
-    temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
-        tl.float32
-    )
-    if HAS_TEMP_SCALE:
-        temp = temp * TEMP_SCALE
+    orig_temp = tl.load(
+        temp_ptr + req_state_idx, mask=is_valid_req, other=0.0
+    ).to(tl.float32)
+    temp = orig_temp * TEMP_SCALE if HAS_TEMP_SCALE else orig_temp
     if logits_cache_ptr is not None:
         # Store the logits *before* temperature. Dividing first would produce a
         # value that is generally not representable in the cache's dtype, forcing
@@ -302,7 +301,9 @@ def gumbel_block_argmax(
                     r_max = (u ^ flip).to(tl.float32, bitcast=True)
                 else:
                     r_max = tl.load(row_max_ptr + token_idx).to(tl.float32)
-                thresh = r_max + temp * tl.log(tl.minimum(mp, 1.0))
+                # Use unscaled request temperature for min_p so draft_rheo_alpha
+                # does not over-tighten draft min_p relative to target min_p.
+                thresh = r_max + orig_temp * tl.log(tl.minimum(mp, 1.0))
                 below_thresh = logits < thresh
                 # NaN-safe survival check: ~(NaN < thresh) is True, matching
                 # tl.where(below_thresh, -inf, logits) bit-for-bit.
