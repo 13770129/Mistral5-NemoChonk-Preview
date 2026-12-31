@@ -1063,6 +1063,11 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             and self._expert_cache.can_vault_prefill(M)
         )
         fused_alignment = None
+        use_split_w2 = (
+            not use_hybrid_cpu
+            and self._expert_cache is not None
+            and self._expert_cache.should_split_w2_fetch(M)
+        )
         if use_hybrid_cpu:
             if self._pre_dispatched_hit_topk_ids is not None:
                 topk_ids = self._pre_dispatched_hit_topk_ids
@@ -1083,12 +1088,18 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             fused_alignment = self._expert_cache.take_fused_alignment()
         elif use_vault_prefill:
             topk_ids = self._expert_cache.prepare_layer_prefill_with_vault(
-                self._cache_layer_idx, hidden_states, topk_ids, topk_weights
+                self._cache_layer_idx,
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                defer_w2=use_split_w2,
             )
         else:
             self._pre_dispatched_hit_topk_ids = None
             if self._expert_cache is not None:
-                self._expert_cache.prepare_layer(self._cache_layer_idx, topk_ids)
+                self._expert_cache.prepare_layer(
+                    self._cache_layer_idx, topk_ids, defer_w2=use_split_w2
+                )
 
         if (
             not use_hybrid_cpu
@@ -1102,7 +1113,7 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             and M > 4096
         ):
             # Chunked prefill: reuse the 4096-token workspaces per block.
-            if self._expert_cache is not None:
+            if not use_split_w2 and self._expert_cache is not None:
                 self._expert_cache.maybe_prefetch_next_layer(
                     self._cache_layer_idx, M
                 )
@@ -1170,6 +1181,11 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
                     activation=activation,
                     scatter_idx=scatter_idx,
                 )
+                if s == 0 and use_split_w2 and self._expert_cache is not None:
+                    self._expert_cache.wait_w2_ready()
+                    self._expert_cache.maybe_prefetch_next_layer(
+                        self._cache_layer_idx, M
+                    )
                 self.humming_forward(
                     "w2",
                     inputs=inputs,
@@ -1229,7 +1245,11 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             w1 = self._expert_cache.pool_w13
             w2 = self._expert_cache.pool_w2
 
-        if not use_hybrid_cpu and self._expert_cache is not None:
+        if (
+            not use_split_w2
+            and not use_hybrid_cpu
+            and self._expert_cache is not None
+        ):
             self._expert_cache.maybe_prefetch_next_layer(
                 self._cache_layer_idx, M
             )
@@ -1279,6 +1299,11 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             activation=down_activation,
             scatter_idx=scatter_idx,
         )
+        if use_split_w2 and not use_hybrid_cpu and self._expert_cache is not None:
+            self._expert_cache.wait_w2_ready()
+            self._expert_cache.maybe_prefetch_next_layer(
+                self._cache_layer_idx, M
+            )
 
         down_output = buffers["down_output"].view(num_tokens, top_k, -1)
         w2_out = down_output.view(-1, hidden_states.size(-1))

@@ -412,6 +412,10 @@ class HummingExpertCache:
         self._prefetch_ev_start = torch.cuda.Event()
         self._prefetch_ev_done = torch.cuda.Event()
         self._prefetch_pending_layer: int = -1
+        self._w2_fetch_ev_start = torch.cuda.Event()
+        self._w2_fetch_ev_done = torch.cuda.Event()
+        self._w2_fetch_pending: bool = False
+        self._w2_fetch_grid = max(4, min(self.fetch_grid, 16))
         self._prefetch_active_buf = torch.zeros(
             (self.num_experts,), dtype=torch.int32, device=device
         )
@@ -457,7 +461,43 @@ class HummingExpertCache:
             return False
         return mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
 
+    @staticmethod
+    def _split_w2_fetch_enabled() -> bool:
+        return os.getenv("VLLM_HUMMING_SPLIT_W2_FETCH", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+
+    def should_split_w2_fetch(self, num_tokens: int) -> bool:
+        if (
+            not self._split_w2_fetch_enabled()
+            or num_tokens < 9
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        # When inter-layer prefill prefetch is active, _prefetch_stream must
+        # launch L+1 prefetch immediately BEFORE w13(s=0) rather than deferring
+        # w2 on the same stream (L is already prefetched with n_fetch == 0).
+        min_slots = 768 if self._remote_vault is not None else 1152
+        if (
+            self._prefill_prefetch_enabled
+            and num_tokens >= self._prefill_prefetch_min_tokens
+            and self.active_slots >= min_slots
+        ):
+            return False
+        return True
+
+    def wait_w2_ready(self) -> None:
+        if self._w2_fetch_pending:
+            torch.cuda.current_stream(self.device).wait_event(
+                self._w2_fetch_ev_done
+            )
+            self._w2_fetch_pending = False
+
     def _sync_pending_prefetch(self) -> None:
+        self.wait_w2_ready()
         if self._prefetch_pending_layer >= 0:
             torch.cuda.current_stream(self.device).wait_event(
                 self._prefetch_ev_done
@@ -479,11 +519,13 @@ class HummingExpertCache:
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        *,
+        defer_w2: bool = False,
     ) -> torch.Tensor:
         local_topk_ids = self._remote_vault.launch_prefill_async(
             layer_idx, hidden_states, topk_ids, topk_weights
         )
-        self.prepare_layer(layer_idx, local_topk_ids)
+        self.prepare_layer(layer_idx, local_topk_ids, defer_w2=defer_w2)
         return local_topk_ids
 
     def finish_layer_prefill_with_vault(
@@ -553,7 +595,13 @@ class HummingExpertCache:
             self._prefetch_ev_done.record(self._prefetch_stream)
         self._prefetch_pending_layer = next_l
 
-    def prepare_layer(self, layer_idx: int, topk_ids: torch.Tensor) -> None:
+    def prepare_layer(
+        self,
+        layer_idx: int,
+        topk_ids: torch.Tensor,
+        *,
+        defer_w2: bool = False,
+    ) -> None:
         self._sync_pending_prefetch()
         flat_ids = topk_ids.reshape(-1)
         num_routes = flat_ids.numel()
@@ -586,14 +634,41 @@ class HummingExpertCache:
             count_routes=(self.route_counts is not None),
             route_weight=(1 if demote else 8),
         )
-        _fetch_experts_kernel[(self.fetch_grid,)](
-            self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
-            self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
-            self.host_s13_u8[layer_idx], self.pool_s13_u8, self.s13_elems_u8,
-            self.host_s2_u8[layer_idx], self.pool_s2_u8, self.s2_elems_u8,
-            self.fetch_slots, self.fetch_experts, self.fetch_count,
-            BLOCK_W=1024, BLOCK_S=4096, num_warps=4,
-        )
+        if (
+            defer_w2
+            and self._split_w2_fetch_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            _fetch_experts_kernel[(self.fetch_grid,)](
+                self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
+                self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
+                self.host_s13_u8[layer_idx], self.pool_s13_u8, self.s13_elems_u8,
+                self.host_s2_u8[layer_idx], self.pool_s2_u8, self.s2_elems_u8,
+                self.fetch_slots, self.fetch_experts, self.fetch_count,
+                BLOCK_W=1024, BLOCK_S=4096, COPY_MODE=1, num_warps=4,
+            )
+            self._w2_fetch_ev_start.record(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(self._prefetch_stream):
+                self._prefetch_stream.wait_event(self._w2_fetch_ev_start)
+                _fetch_experts_kernel[(self._w2_fetch_grid,)](
+                    self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
+                    self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
+                    self.host_s13_u8[layer_idx], self.pool_s13_u8, self.s13_elems_u8,
+                    self.host_s2_u8[layer_idx], self.pool_s2_u8, self.s2_elems_u8,
+                    self.fetch_slots, self.fetch_experts, self.fetch_count,
+                    BLOCK_W=1024, BLOCK_S=4096, COPY_MODE=2, num_warps=4,
+                )
+                self._w2_fetch_ev_done.record(self._prefetch_stream)
+            self._w2_fetch_pending = True
+        else:
+            _fetch_experts_kernel[(self.fetch_grid,)](
+                self.host_w13_i32[layer_idx], self.pool_w13_i32, self.w13_elems_i32,
+                self.host_w2_i32[layer_idx], self.pool_w2_i32, self.w2_elems_i32,
+                self.host_s13_u8[layer_idx], self.pool_s13_u8, self.s13_elems_u8,
+                self.host_s2_u8[layer_idx], self.pool_s2_u8, self.s2_elems_u8,
+                self.fetch_slots, self.fetch_experts, self.fetch_count,
+                BLOCK_W=1024, BLOCK_S=4096, COPY_MODE=0, num_warps=4,
+            )
         if (self.route_counts is not None and demote
                 and not torch.cuda.is_current_stream_capturing()
                 and time.monotonic() - self._last_freq_dump >= 5.0):

@@ -317,17 +317,21 @@ def _fetch_experts_kernel(
     src_s2_ptr, dst_s2_ptr, s2_elems,
     fetch_slots_ptr, fetch_experts_ptr, fetch_count_ptr,
     BLOCK_W: tl.constexpr, BLOCK_S: tl.constexpr,
+    COPY_MODE: tl.constexpr = 0,
 ):
+    # COPY_MODE: 0 = all 4 tensors, 1 = w13+s13 only, 2 = w2+s2 only.
     n_fetch = tl.load(fetch_count_ptr)
     if n_fetch <= 0:
         return
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
-    chunks_w13 = tl.cdiv(w13_elems, BLOCK_W)
-    chunks_w2 = tl.cdiv(w2_elems, BLOCK_W)
-    chunks_s13 = tl.cdiv(s13_elems, BLOCK_S)
-    chunks_s2 = tl.cdiv(s2_elems, BLOCK_S)
+    chunks_w13 = tl.cdiv(w13_elems, BLOCK_W) if COPY_MODE != 2 else 0
+    chunks_w2 = tl.cdiv(w2_elems, BLOCK_W) if COPY_MODE != 1 else 0
+    chunks_s13 = tl.cdiv(s13_elems, BLOCK_S) if COPY_MODE != 2 else 0
+    chunks_s2 = tl.cdiv(s2_elems, BLOCK_S) if COPY_MODE != 1 else 0
     chunks_per_exp = chunks_w13 + chunks_w2 + chunks_s13 + chunks_s2
+    if chunks_per_exp <= 0:
+        return
     total_chunks = n_fetch * chunks_per_exp
     c = pid
     while c < total_chunks:
@@ -335,21 +339,21 @@ def _fetch_experts_kernel(
         rem = c % chunks_per_exp
         e = tl.load(fetch_experts_ptr + fi).to(tl.int64)
         sl = tl.load(fetch_slots_ptr + fi).to(tl.int64)
-        if rem < chunks_w13:
+        if COPY_MODE != 2 and rem < chunks_w13:
             offs1 = rem * BLOCK_W + tl.arange(0, BLOCK_W)
             m1 = offs1 < w13_elems
             tl.store(dst_w13_ptr + sl * w13_elems + offs1, tl.load(src_w13_ptr + e * w13_elems + offs1, mask=m1, eviction_policy="evict_first"), mask=m1, cache_modifier=".wt")
-        elif rem < chunks_w13 + chunks_w2:
+        elif COPY_MODE != 1 and rem < chunks_w13 + chunks_w2:
             r2 = rem - chunks_w13
             offs2 = r2 * BLOCK_W + tl.arange(0, BLOCK_W)
             m2 = offs2 < w2_elems
             tl.store(dst_w2_ptr + sl * w2_elems + offs2, tl.load(src_w2_ptr + e * w2_elems + offs2, mask=m2, eviction_policy="evict_first"), mask=m2, cache_modifier=".wt")
-        elif rem < chunks_w13 + chunks_w2 + chunks_s13:
+        elif COPY_MODE != 2 and rem < chunks_w13 + chunks_w2 + chunks_s13:
             r3 = rem - chunks_w13 - chunks_w2
             offs3 = r3 * BLOCK_S + tl.arange(0, BLOCK_S)
             m3 = offs3 < s13_elems
             tl.store(dst_s13_ptr + sl * s13_elems + offs3, tl.load(src_s13_ptr + e * s13_elems + offs3, mask=m3, eviction_policy="evict_first"), mask=m3, cache_modifier=".wt")
-        else:
+        elif COPY_MODE != 1:
             r4 = rem - chunks_w13 - chunks_w2 - chunks_s13
             offs4 = r4 * BLOCK_S + tl.arange(0, BLOCK_S)
             m4 = offs4 < s2_elems
