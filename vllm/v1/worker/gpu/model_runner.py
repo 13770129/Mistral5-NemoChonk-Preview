@@ -1652,8 +1652,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        is_padding[:num_tokens].fill_(False)
-        is_padding[num_tokens:].fill_(True)
+        pad_state = (num_tokens, num_tokens_after_padding)
+        if self.input_buffers._is_padding_state != pad_state:
+            is_padding[:num_tokens].fill_(False)
+            if num_tokens < num_tokens_after_padding:
+                is_padding[num_tokens:].fill_(True)
+            self.input_buffers._is_padding_state = pad_state
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
@@ -1898,6 +1902,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
             num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+            idx_mapping_np=input_batch.idx_mapping_np,
         )
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.

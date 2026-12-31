@@ -258,6 +258,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.min_p = torch.zeros(
             self.max_num_reqs, dtype=torch.float32, device=device
         )
+        self._synced_min_p_version: int = -1
         self.seeds = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.draft_tokens = torch.zeros(
             self.max_num_reqs,
@@ -829,7 +830,12 @@ class DraftModelSpeculator(BaseSpeculator):
         """Per-step work between verifying the last drafts and the next
         `propose`."""
         if self.use_draft_min_p:
-            self.min_p.copy_(sampler.sampling_states.min_p.gpu)
+            min_p_ver = getattr(sampler.sampling_states, "min_p_version", None)
+            if min_p_ver is None or min_p_ver != self._synced_min_p_version:
+                self.min_p.copy_(sampler.sampling_states.min_p.gpu)
+                self._synced_min_p_version = (
+                    -1 if min_p_ver is None else min_p_ver
+                )
         if self.early_exit is not None and input_batch.num_draft_tokens > 0:
             num_rejected = self.early_exit.graded_rejections(
                 num_rejected,

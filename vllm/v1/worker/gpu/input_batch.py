@@ -29,6 +29,7 @@ class InputBuffers:
         self.input_ids = torch.zeros(max_num_tokens, dtype=torch.int32, device=device)
         self.positions = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
         self.is_padding = torch.zeros(max_num_tokens, dtype=torch.bool, device=device)
+        self._is_padding_state: tuple[int, int] | None = None
         self.query_start_loc = torch.zeros(
             max_num_reqs + 1, dtype=torch.int32, device=device
         )
@@ -205,6 +206,7 @@ class InputBatch:
         positions = input_buffers.positions[:num_tokens_after_padding].zero_()
 
         input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
+        input_buffers._is_padding_state = None
         is_padding = input_buffers.is_padding[:num_tokens_after_padding]
 
         logits_indices = query_start_loc[1 : num_reqs + 1] - 1
@@ -319,6 +321,11 @@ def set_dummy_context(
             % num_kv_blocks
         )
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
+    if any(
+        t.data_ptr() == b.data_ptr()
+        for t, b in zip(input_block_tables, block_tables.input_block_tables)
+    ):
+        block_tables.mark_input_tables_dummy()
 
 
 @triton.jit

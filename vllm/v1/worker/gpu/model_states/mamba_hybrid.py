@@ -155,6 +155,7 @@ class MambaHybridModelState(DefaultModelState):
         self._mamba_confirmed_block_idx = np.full(
             self.max_num_reqs, -1, dtype=np.int32
         )
+        self._aligned_indices_cache_key: tuple[Any, ...] | None = None
         self._postprocess_skip_align_idx: torch.Tensor | None = None
         self._postprocess_skip_align_n: int = 0
         if self.prefix_caching or self._use_replayssm_trackers:
@@ -176,6 +177,7 @@ class MambaHybridModelState(DefaultModelState):
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
         self._mamba_confirmed_block_idx[req_index] = -1
+        self._aligned_indices_cache_key = None
         if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
@@ -199,6 +201,7 @@ class MambaHybridModelState(DefaultModelState):
             )
         )
         self._mamba_confirmed_block_idx.fill(-1)
+        self._aligned_indices_cache_key = None
         self._postprocess_skip_align_idx = None
         self._postprocess_skip_align_n = 0
         if self._md_reuse is not None:
@@ -414,10 +417,14 @@ class MambaHybridModelState(DefaultModelState):
                 num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             else:
                 num_accepted_tokens = accepted_batch[:num_reqs]
-                num_accepted_tokens[input_batch.num_reqs :].fill_(1)
-            num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
-                input_batch.idx_mapping
-            ]
+                if num_reqs > input_batch.num_reqs:
+                    num_accepted_tokens[input_batch.num_reqs :].fill_(1)
+            torch.index_select(
+                self.num_accepted_tokens_gpu,
+                0,
+                input_batch.idx_mapping,
+                out=num_accepted_tokens[: input_batch.num_reqs],
+            )
 
             # GDN uses >= 0 to select spec-decode rows, so non-decode rows
             # need the -1 sentinel. Decode rows without drafts stay spec rows:
@@ -449,10 +456,66 @@ class MambaHybridModelState(DefaultModelState):
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
-                all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs
-                )
                 assert ctx.aligned_state_indices is not None
+                aligned_key: tuple[Any, ...] | None = None
+                if (
+                    self._mamba_align_fast_skip
+                    and not for_capture
+                    and self._md_block_tables is not None
+                    and not getattr(
+                        self._md_block_tables, "_input_tables_are_dummy", False
+                    )
+                    and not input_batch.has_prefill
+                    and input_batch.pcp is None
+                    and getattr(input_batch, "num_admitted_draft_tokens", None)
+                    is None
+                    and input_batch.num_reqs > 0
+                ):
+                    block_size = ctx.block_size
+                    lag = self._mamba_async_lag()
+                    idx_np = input_batch.idx_mapping_np
+                    computed_np = input_batch.num_computed_tokens_np
+                    qsl_np = input_batch.query_start_loc_np
+                    slot_idxs: list[int] = []
+                    all_det = True
+                    for b in range(input_batch.num_reqs):
+                        req_idx = int(idx_np[b])
+                        qlen = int(qsl_np[b + 1] - qsl_np[b])
+                        if req_idx < 0 or qlen <= 0:
+                            all_det = False
+                            break
+                        c_cpu = int(computed_np[b])
+                        lo_idx = (c_cpu - lag + qlen - 1) // block_size
+                        hi_idx = (c_cpu + qlen - 1) // block_size
+                        if not (c_cpu > lag and lo_idx == hi_idx):
+                            all_det = False
+                            break
+                        slot_idxs.append(lo_idx)
+                    if all_det and not getattr(
+                        self._md_block_tables, "_num_blocks_dirty", False
+                    ):
+                        bt = self._md_block_tables
+                        versions = bt.md_group_versions
+                        aligned_key = (
+                            id(ctx),
+                            tuple(versions[g] for g in ctx.mamba_group_ids),
+                            getattr(bt, "_dummy_gen", 0),
+                            idx_np.dtype.str,
+                            idx_np.tobytes(),
+                            num_reqs,
+                            input_batch.num_reqs,
+                            tuple(slot_idxs),
+                        )
+                if (
+                    aligned_key is not None
+                    and aligned_key == self._aligned_indices_cache_key
+                ):
+                    all_group_indices = ctx.aligned_state_indices[:, :num_reqs]
+                else:
+                    all_group_indices = ctx.compute_aligned_state_indices(
+                        input_batch.seq_lens, num_reqs
+                    )
+                    self._aligned_indices_cache_key = aligned_key
                 for group_idx, builder in aligned_index_builders:
                     aligned = all_group_indices[group_idx]
                     builder.mamba_aligned_state_indices = aligned

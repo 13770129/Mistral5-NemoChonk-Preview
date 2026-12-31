@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Callable, Iterable, Sequence
+from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -107,12 +110,24 @@ class BlockTables:
             torch.zeros_like(b.gpu) for b in self.block_tables
         ]
         self._num_dirty_rows = 0
+        self._gather_cache_enabled = os.getenv(
+            "VLLM_BLOCK_TABLE_GATHER_CACHE", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
+        self._gather_cache_key: tuple[Any, ...] | None = None
+        self._dummy_gen = 0
+        self._staged_apply_gen = 0
+        self._input_tables_are_dummy = False
 
         self.slot_mappings = make_slot_mappings(
             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
         )
 
         self.init_block_table_layout_tensors()
+
+    def mark_input_tables_dummy(self) -> None:
+        self._dummy_gen += 1
+        self._gather_cache_key = None
+        self._input_tables_are_dummy = True
 
     def _make_ptr_tensor(self, x: Iterable[torch.Tensor]) -> torch.Tensor:
         # NOTE(woosuk): Use uint64 instead of int64 to cover all possible addresses.
@@ -139,6 +154,7 @@ class BlockTables:
             self._sliding_window_reach, dtype=torch.int32, device=self.device
         )
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
+        self._gather_cache_key = None
 
     def append_block_ids(
         self,
@@ -181,6 +197,8 @@ class BlockTables:
         if self._num_blocks_dirty:
             self.num_blocks.copy_to_uva()
             self._num_blocks_dirty = False
+            self._staged_apply_gen += 1
+            self._gather_cache_key = None
 
     def gather_block_tables(
         self,
@@ -189,6 +207,7 @@ class BlockTables:
         out: tuple[torch.Tensor, ...] | None = None,
         out_ptrs: torch.Tensor | None = None,
         num_computed_tokens: torch.Tensor | None = None,
+        idx_mapping_np: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Gather the batch's block-table rows into the forward-pass tables.
 
@@ -210,6 +229,29 @@ class BlockTables:
             num_computed_tokens = self.sliding_window_reach
         num_reqs = idx_mapping.shape[0]
         num_rows = num_reqs_padded
+        cache_eligible = (
+            self._gather_cache_enabled
+            and out is None
+            and not mask_sliding_window
+            and idx_mapping_np is not None
+            and idx_mapping_np.shape == (num_reqs,)
+            and not self._num_blocks_dirty
+        )
+        if cache_eligible:
+            assert idx_mapping_np is not None
+            key = (
+                tuple(self.md_group_versions),
+                self._staged_apply_gen,
+                self._dummy_gen,
+                idx_mapping_np.dtype.str,
+                idx_mapping_np.tobytes(),
+                num_reqs_padded,
+                self._num_dirty_rows,
+            )
+            if key == self._gather_cache_key:
+                return tuple(
+                    bt[:num_reqs_padded] for bt in self.input_block_tables
+                )
         if out is None:
             out = tuple(self.input_block_tables)
             out_ptrs = self.input_block_table_ptrs
@@ -233,6 +275,24 @@ class BlockTables:
             MASK_SLIDING_WINDOW=mask_sliding_window,
             BLOCK_SIZE=1024,
         )
+        if out is self.input_block_tables or (
+            len(out) == len(self.input_block_tables)
+            and all(a is b for a, b in zip(out, self.input_block_tables))
+        ):
+            self._input_tables_are_dummy = False
+            if cache_eligible:
+                assert idx_mapping_np is not None
+                self._gather_cache_key = (
+                    tuple(self.md_group_versions),
+                    self._staged_apply_gen,
+                    self._dummy_gen,
+                    idx_mapping_np.dtype.str,
+                    idx_mapping_np.tobytes(),
+                    num_reqs_padded,
+                    self._num_dirty_rows,
+                )
+            else:
+                self._gather_cache_key = None
         return tuple(bt[:num_reqs_padded] for bt in out)
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
@@ -249,6 +309,7 @@ class BlockTables:
             block_table[:num_rows].zero_()
         # Profiling may populate the returned rows with valid block IDs.
         self._num_dirty_rows = num_reqs
+        self.mark_input_tables_dummy()
         return tuple(block_table[:num_reqs] for block_table in self.input_block_tables)
 
     def compute_slot_mappings(

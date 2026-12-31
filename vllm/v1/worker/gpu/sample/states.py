@@ -42,6 +42,8 @@ class SamplingStates:
         self.top_k = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
         self.top_p = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
         self.min_p = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
+        self.min_p_version = 0
+        self._min_p_dirty = True
         self.seeds = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
         # Tracks whether `seed` was set explicitly by the user, so callers
         # can fall back from RNG paths that don't honor per-request seeds.
@@ -75,6 +77,7 @@ class SamplingStates:
             top_k = self.vocab_size
         self.top_k.np[req_idx] = top_k
         self.min_p.np[req_idx] = min_p
+        self._min_p_dirty = True
 
         seed = sampling_params.seed
         self.seeds_set[req_idx] = seed is not None
@@ -103,6 +106,9 @@ class SamplingStates:
         self.top_p.copy_to_uva()
         self.top_k.copy_to_uva()
         self.min_p.copy_to_uva()
+        if self._min_p_dirty:
+            self.min_p_version += 1
+            self._min_p_dirty = False
         self.seeds.copy_to_uva()
 
     def apply_temperature(
