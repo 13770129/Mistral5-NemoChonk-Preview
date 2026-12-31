@@ -754,6 +754,127 @@ __global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_2r_cs(
   }
 }
 
+// V3 2-rows/warp (__byte_perm + zero-escape fast path) sharing each x_row
+// load and BF16->FP32 conversion across row0/row1 (0 spills, 2x weight MLP,
+// bit-for-bit identical FMA order). Dispatched for BM=4 (N >= 65536) and
+// BM=8 (N >= 1536 with M >= 6, N >= 32768, or K <= 1536).
+template <int BM>
+__global__ void __launch_bounds__(128) sm86_df12_gemv_kernel_contig_v3_2r(
+    const __nv_bfloat16* __restrict__ x_bf16, const uint8_t* __restrict__ sm_u8,
+    const uint8_t* __restrict__ exp_nib, const int32_t* __restrict__ esc_row_ptr,
+    const uint16_t* __restrict__ esc_col_idx,
+    const uint8_t* __restrict__ esc_exp_u8,
+    __nv_bfloat16* __restrict__ out_bf16, int M, int N, int K, int base_exp) {
+  const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+  if (row0 >= N) {
+    return;
+  }
+  const int row1 = row0 + 1;
+  const bool has1 = (row1 < N);
+  const int lane = threadIdx.x & 31;
+  const uint32_t base_pair =
+      (static_cast<uint32_t>(base_exp) << 7) |
+      (static_cast<uint32_t>(base_exp) << 23);
+
+  float acc0[BM] = {0.0f};
+  float acc1[BM] = {0.0f};
+  const uint8_t* sm0 = sm_u8 + (int64_t)row0 * K;
+  const uint8_t* ex0 = exp_nib + (int64_t)row0 * (K >> 1);
+  const uint8_t* sm1 = has1 ? (sm_u8 + (int64_t)row1 * K) : sm0;
+  const uint8_t* ex1 = has1 ? (exp_nib + (int64_t)row1 * (K >> 1)) : ex0;
+
+  for (int c = lane * 16; c < K; c += 512) {
+    const uint4 s0 = ldcs_u4(sm0 + c);
+    const uint2 n0 = ldcs_u2(ex0 + (c >> 1));
+    const uint4 s1 = ldcs_u4(sm1 + c);
+    const uint2 n1 = ldcs_u2(ex1 + (c >> 1));
+
+    float2 wf0[8];
+    float2 wf1[8];
+    decode16_contig_f32_v3(s0, n0, base_pair, wf0);
+    decode16_contig_f32_v3(s1, n1, base_pair, wf1);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
+        const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+        const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+        const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
+                                ay.x, ay.y, ay.z, ay.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 f0 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
+          const float2 f1 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
+          acc0[m] += wf0[i].x * f0.x;
+          acc0[m] += wf0[4 + i].x * f1.x;
+          acc0[m] += wf0[i].y * f0.y;
+          acc0[m] += wf0[4 + i].y * f1.y;
+          acc1[m] += wf1[i].x * f0.x;
+          acc1[m] += wf1[4 + i].x * f1.x;
+          acc1[m] += wf1[i].y * f0.y;
+          acc1[m] += wf1[4 + i].y * f1.y;
+        }
+      }
+    }
+  }
+
+  const int esc0_lo = esc_row_ptr[row0];
+  const int esc0_hi = esc_row_ptr[row0 + 1];
+  for (int e = esc0_lo + lane; e < esc0_hi; e += 32) {
+    const int col = esc_col_idx[e];
+    const float w = df12_to_f32(__ldg(sm0 + col), esc_exp_u8[e]);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+        acc0[m] += w * __uint_as_float(
+                           (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                           << 16);
+      }
+    }
+  }
+  if (has1) {
+    const int esc1_lo = esc_row_ptr[row1];
+    const int esc1_hi = esc_row_ptr[row1 + 1];
+    for (int e = esc1_lo + lane; e < esc1_hi; e += 32) {
+      const int col = esc_col_idx[e];
+      const float w = df12_to_f32(__ldg(sm1 + col), esc_exp_u8[e]);
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+          const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+          acc1[m] += w * __uint_as_float(
+                             (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                             << 16);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < BM; ++m) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      acc0[m] += __shfl_down_sync(0xffffffff, acc0[m], off);
+      acc1[m] += __shfl_down_sync(0xffffffff, acc1[m], off);
+    }
+  }
+
+  if (lane == 0) {
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        out_bf16[(int64_t)m * N + row0] = __float2bfloat16(acc0[m]);
+        if (has1) {
+          out_bf16[(int64_t)m * N + row1] = __float2bfloat16(acc1[m]);
+        }
+      }
+    }
+  }
+}
+
 // V3 1-row/warp (__byte_perm + zero-escape fast path, 38-48 regs, 0 spills).
 // Bit-for-bit identical FMA accumulation order to sm86_df12_gemv_kernel_contig.
 template <int BM>
@@ -1046,19 +1167,29 @@ static int launch_gemv_tile(cudaStream_t st, int grid,
             x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
         return cudaGetLastError() == cudaSuccess ? 0 : -2;
       }
-      if constexpr (BM <= 4) {
+      if constexpr (BM <= 2) {
         sm86_df12_gemv_kernel_contig_v3_1r<BM><<<grid, 128, 0, st>>>(
             x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
         return cudaGetLastError() == cudaSuccess ? 0 : -2;
-      }
-      if (N >= 1536) {
-        const int grid2 = (N + 7) / 8;
-        sm86_df12_gemv_kernel_contig_2r_cs<BM><<<grid2, 128, 0, st>>>(
+      } else if constexpr (BM == 4) {
+        if (N >= 65536) {
+          const int grid2 = (N + 7) / 8;
+          sm86_df12_gemv_kernel_contig_v3_2r<4><<<grid2, 128, 0, st>>>(
+              x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
+          return cudaGetLastError() == cudaSuccess ? 0 : -2;
+        }
+        sm86_df12_gemv_kernel_contig_v3_1r<4><<<grid, 128, 0, st>>>(
             x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
-        return cudaGetLastError() == cudaSuccess ? 0 : -2;
+      } else {
+        if (N >= 1536 && (M >= 6 || N >= 32768 || K <= 1536)) {
+          const int grid2 = (N + 7) / 8;
+          sm86_df12_gemv_kernel_contig_v3_2r<BM><<<grid2, 128, 0, st>>>(
+              x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
+          return cudaGetLastError() == cudaSuccess ? 0 : -2;
+        }
+        sm86_df12_gemv_kernel_contig_v3_1r<BM><<<grid, 128, 0, st>>>(
+            x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
       }
-      sm86_df12_gemv_kernel_contig_v3_1r<BM><<<grid, 128, 0, st>>>(
-          x, sm, nib, esc_ptr, esc_col, esc_exp, out, M, N, K, exp_base);
     } else if (use_df12_fast_gemv()) {
       if constexpr (BM <= 8) {
         if (N >= 1536) {
@@ -1617,6 +1748,307 @@ __global__ void __launch_bounds__(128)
   }
 }
 
+// V3 2-rows/warp fused DF12 GEMV + ordered-int32 row_max (0 smem, 0 barriers,
+// halves x_row loads + atomicMax traffic and doubles weight MLP for M=3..8).
+// Uses decode16_contig_f32_v3 (0 spills, 72 regs @ BM=4 / 80 regs @ BM=8).
+template <int BM>
+__global__ void __launch_bounds__(128)
+    sm86_df12_gemv_kernel_contig_v3_2r_rowmax(
+        const __nv_bfloat16* __restrict__ x_bf16,
+        const uint8_t* __restrict__ sm_u8, const uint8_t* __restrict__ exp_nib,
+        const int32_t* __restrict__ esc_row_ptr,
+        const uint16_t* __restrict__ esc_col_idx,
+        const uint8_t* __restrict__ esc_exp_u8,
+        __nv_bfloat16* __restrict__ out_bf16, int32_t* __restrict__ row_max_i32,
+        int M, int N, int K, int base_exp) {
+  const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+  if (row0 >= N) {
+    return;
+  }
+  const int row1 = row0 + 1;
+  const bool has1 = (row1 < N);
+  const int lane = threadIdx.x & 31;
+  const uint32_t base_pair =
+      (static_cast<uint32_t>(base_exp) << 7) |
+      (static_cast<uint32_t>(base_exp) << 23);
+  float acc0[BM] = {0.0f};
+  float acc1[BM] = {0.0f};
+  const uint8_t* sm0 = sm_u8 + (int64_t)row0 * K;
+  const uint8_t* ex0 = exp_nib + (int64_t)row0 * (K >> 1);
+  const uint8_t* sm1 = has1 ? (sm_u8 + (int64_t)row1 * K) : sm0;
+  const uint8_t* ex1 = has1 ? (exp_nib + (int64_t)row1 * (K >> 1)) : ex0;
+
+  for (int c = lane * 16; c < K; c += 512) {
+    const uint4 s0 = ldcs_u4(sm0 + c);
+    const uint2 n0 = ldcs_u2(ex0 + (c >> 1));
+    const uint4 s1 = ldcs_u4(sm1 + c);
+    const uint2 n1 = ldcs_u2(ex1 + (c >> 1));
+    float2 wf0[8];
+    float2 wf1[8];
+    decode16_contig_f32_v3(s0, n0, base_pair, wf0);
+    decode16_contig_f32_v3(s1, n1, base_pair, wf1);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
+        const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+        const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+        const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
+                                ay.x, ay.y, ay.z, ay.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 f0 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
+          const float2 f1 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
+          acc0[m] += wf0[i].x * f0.x;
+          acc0[m] += wf0[4 + i].x * f1.x;
+          acc0[m] += wf0[i].y * f0.y;
+          acc0[m] += wf0[4 + i].y * f1.y;
+          acc1[m] += wf1[i].x * f0.x;
+          acc1[m] += wf1[4 + i].x * f1.x;
+          acc1[m] += wf1[i].y * f0.y;
+          acc1[m] += wf1[4 + i].y * f1.y;
+        }
+      }
+    }
+  }
+
+  const int esc0_lo = esc_row_ptr[row0];
+  const int esc0_hi = esc_row_ptr[row0 + 1];
+  for (int e = esc0_lo + lane; e < esc0_hi; e += 32) {
+    const int col = esc_col_idx[e];
+    const float w = df12_to_f32(__ldg(sm0 + col), esc_exp_u8[e]);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+        acc0[m] += w * __uint_as_float(
+                           (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                           << 16);
+      }
+    }
+  }
+  if (has1) {
+    const int esc1_lo = esc_row_ptr[row1];
+    const int esc1_hi = esc_row_ptr[row1 + 1];
+    for (int e = esc1_lo + lane; e < esc1_hi; e += 32) {
+      const int col = esc_col_idx[e];
+      const float w = df12_to_f32(__ldg(sm1 + col), esc_exp_u8[e]);
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+          const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+          acc1[m] += w * __uint_as_float(
+                             (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                             << 16);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < BM; ++m) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      acc0[m] += __shfl_down_sync(0xffffffff, acc0[m], off);
+      acc1[m] += __shfl_down_sync(0xffffffff, acc1[m], off);
+    }
+  }
+
+  if (lane == 0) {
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        bool has_ord = false;
+        int32_t best_ord = kOrderedNegInf;
+        const __nv_bfloat16 bf0 = __float2bfloat16(acc0[m]);
+        out_bf16[(int64_t)m * N + row0] = bf0;
+        const float vf0 = __bfloat162float(bf0);
+        if (vf0 == vf0) {
+          best_ord = float_to_ordered_int(vf0);
+          has_ord = true;
+        }
+        if (has1) {
+          const __nv_bfloat16 bf1 = __float2bfloat16(acc1[m]);
+          out_bf16[(int64_t)m * N + row1] = bf1;
+          const float vf1 = __bfloat162float(bf1);
+          if (vf1 == vf1) {
+            const int32_t o1 = float_to_ordered_int(vf1);
+            if (!has_ord || o1 > best_ord) {
+              best_ord = o1;
+              has_ord = true;
+            }
+          }
+        }
+        if (has_ord && best_ord > __ldcg(&row_max_i32[m])) {
+          atomicMax(&row_max_i32[m], best_ord);
+        }
+      }
+    }
+  }
+}
+
+// V3 2-rows/warp fused DF12 GEMV + exact-ZE Murmur3 Gumbel argmax (0 smem,
+// 0 barriers, ZERO logits HBM write; scores row0 on lanes 0..BM-1 and row1 on
+// lanes 8..8+BM-1 in parallel, reducing via __shfl_xor_sync(..., 8) before a
+// single dirty-read atomicMax).
+template <int BM>
+__global__ void __launch_bounds__(128)
+    sm86_df12_gemv_kernel_contig_v3_2r_ze_argmax(
+        const __nv_bfloat16* __restrict__ x_bf16,
+        const uint8_t* __restrict__ sm_u8, const uint8_t* __restrict__ exp_nib,
+        const int32_t* __restrict__ esc_row_ptr,
+        const uint16_t* __restrict__ esc_col_idx,
+        const uint8_t* __restrict__ esc_exp_u8,
+        const int32_t* __restrict__ exp_idx,
+        const float* __restrict__ temp_ptr,
+        const int64_t* __restrict__ seeds_ptr,
+        const int32_t* __restrict__ pos_ptr,
+        uint64_t* __restrict__ best_key_u64, int M, int N, int K, int base_exp,
+        uint32_t vocab_offset) {
+  static_assert(BM <= 8, "v3_2r_ze_argmax lane mapping assumes BM <= 8");
+  const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+  if (row0 >= N) {
+    return;
+  }
+  const int row1 = row0 + 1;
+  const bool has1 = (row1 < N);
+  const int lane = threadIdx.x & 31;
+  const uint32_t base_pair =
+      (static_cast<uint32_t>(base_exp) << 7) |
+      (static_cast<uint32_t>(base_exp) << 23);
+  float acc0[BM] = {0.0f};
+  float acc1[BM] = {0.0f};
+  const uint8_t* sm0 = sm_u8 + (int64_t)row0 * K;
+  const uint8_t* ex0 = exp_nib + (int64_t)row0 * (K >> 1);
+  const uint8_t* sm1 = has1 ? (sm_u8 + (int64_t)row1 * K) : sm0;
+  const uint8_t* ex1 = has1 ? (exp_nib + (int64_t)row1 * (K >> 1)) : ex0;
+
+  for (int c = lane * 16; c < K; c += 512) {
+    const uint4 s0 = ldcs_u4(sm0 + c);
+    const uint2 n0 = ldcs_u2(ex0 + (c >> 1));
+    const uint4 s1 = ldcs_u4(sm1 + c);
+    const uint2 n1 = ldcs_u2(ex1 + (c >> 1));
+    float2 wf0[8];
+    float2 wf1[8];
+    decode16_contig_f32_v3(s0, n0, base_pair, wf0);
+    decode16_contig_f32_v3(s1, n1, base_pair, wf1);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K + c;
+        const uint4 ax = __ldg(reinterpret_cast<const uint4*>(x_row));
+        const uint4 ay = __ldg(reinterpret_cast<const uint4*>(x_row + 8));
+        const uint32_t xv[8] = {ax.x, ax.y, ax.z, ax.w,
+                                ay.x, ay.y, ay.z, ay.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 f0 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[i]));
+          const float2 f1 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162*>(&xv[4 + i]));
+          acc0[m] += wf0[i].x * f0.x;
+          acc0[m] += wf0[4 + i].x * f1.x;
+          acc0[m] += wf0[i].y * f0.y;
+          acc0[m] += wf0[4 + i].y * f1.y;
+          acc1[m] += wf1[i].x * f0.x;
+          acc1[m] += wf1[4 + i].x * f1.x;
+          acc1[m] += wf1[i].y * f0.y;
+          acc1[m] += wf1[4 + i].y * f1.y;
+        }
+      }
+    }
+  }
+
+  const int esc0_lo = esc_row_ptr[row0];
+  const int esc0_hi = esc_row_ptr[row0 + 1];
+  for (int e = esc0_lo + lane; e < esc0_hi; e += 32) {
+    const int col = esc_col_idx[e];
+    const float w = df12_to_f32(__ldg(sm0 + col), esc_exp_u8[e]);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+      if (m < M) {
+        const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+        acc0[m] += w * __uint_as_float(
+                           (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                           << 16);
+      }
+    }
+  }
+  if (has1) {
+    const int esc1_lo = esc_row_ptr[row1];
+    const int esc1_hi = esc_row_ptr[row1 + 1];
+    for (int e = esc1_lo + lane; e < esc1_hi; e += 32) {
+      const int col = esc_col_idx[e];
+      const float w = df12_to_f32(__ldg(sm1 + col), esc_exp_u8[e]);
+#pragma unroll
+      for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+          const __nv_bfloat16* xp = x_bf16 + (int64_t)m * K + col;
+          acc1[m] += w * __uint_as_float(
+                             (uint32_t)(*reinterpret_cast<const uint16_t*>(xp))
+                             << 16);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < BM; ++m) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      acc0[m] += __shfl_down_sync(0xffffffff, acc0[m], off);
+      acc1[m] += __shfl_down_sync(0xffffffff, acc1[m], off);
+    }
+  }
+
+  float my_acc = 0.0f;
+#pragma unroll
+  for (int m = 0; m < BM; ++m) {
+    const float v0 = __shfl_sync(0xffffffff, acc0[m], 0);
+    if (lane == m) {
+      my_acc = v0;
+    }
+    const float v1 = __shfl_sync(0xffffffff, acc1[m], 0);
+    if (lane == 8 + m) {
+      my_acc = v1;
+    }
+  }
+
+  uint64_t my_key = 0ULL;
+  const int m_slot = lane & 7;
+  const bool is_r1 = (lane >= 8 && lane < 16);
+  const bool is_r0 = (lane < 8);
+  const bool lane_active = (m_slot < M) && (is_r0 || (is_r1 && has1));
+  if (lane_active) {
+    const uint32_t global_tok =
+        vocab_offset + static_cast<uint32_t>(is_r1 ? row1 : row0);
+    float logit = __bfloat162float(__float2bfloat16(my_acc));
+    const int32_t req_idx = exp_idx[m_slot];
+    const bool valid = (req_idx >= 0);
+    const float temp = valid ? temp_ptr[req_idx] : 0.0f;
+    float score = logit;
+    if (temp != 0.0f) {
+      if (temp != 1.0f) {
+        score = __fdividef(score, temp);
+      }
+      const int64_t seed = valid ? seeds_ptr[req_idx] : 0LL;
+      const int64_t pos = static_cast<int64_t>(pos_ptr[m_slot]);
+      score += murmur3_gumbel32(seed, pos, global_tok);
+    }
+    my_key = pack_score_tok_key(score, global_tok);
+  }
+  const uint64_t other_key = __shfl_xor_sync(0xffffffff, my_key, 8);
+  if (lane < M) {
+    const uint64_t win = (my_key >= other_key) ? my_key : other_key;
+    if (win > __ldcg(&best_key_u64[lane])) {
+      atomicMax(reinterpret_cast<unsigned long long*>(&best_key_u64[lane]),
+                static_cast<unsigned long long>(win));
+    }
+  }
+}
+
 // Fused grammar half-mask + ordered-int32 row_max update in a single pass.
 __global__ void __launch_bounds__(256) sm86_apply_mask_rowmax_i32_kernel(
     __nv_bfloat16* __restrict__ logits, int logits_stride,
@@ -1744,7 +2176,11 @@ __global__ void __launch_bounds__(256) sm86_ze_argmax_from_logits_kernel(
       logit = __fdividef(logit, temp);
     }
     if (use_min_p && logit < thresh) {
-      logit = -INFINITY;
+      // Exact skip: global max token t* always satisfies logit(t*) >= thresh
+      // whenever any finite unmasked token exists (log(min(mp, 1)) <= 0), and
+      // when all tokens are -inf/NaN, thresh == -inf so logit < thresh is
+      // false (combine_split_keys maps 0ULL -> (0, -inf) identically).
+      continue;
     }
     const uint32_t global_tok = vocab_offset + static_cast<uint32_t>(idx);
     float score = logit;
@@ -1866,11 +2302,27 @@ extern "C" int sm86_df12_gemv_rowmax(
       sm86_df12_gemv_kernel_contig_v3_rowmax<2><<<grid, 128, 0, st>>>(
           xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base);
     } else if (rem <= 4) {
-      sm86_df12_gemv_kernel_contig_v3_rowmax<4><<<grid, 128, 0, st>>>(
-          xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base);
+      if (N >= 65536) {
+        const int grid2 = (N + 7) / 8;
+        sm86_df12_gemv_kernel_contig_v3_2r_rowmax<4><<<grid2, 128, 0, st>>>(
+            xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K,
+            exp_base);
+      } else {
+        sm86_df12_gemv_kernel_contig_v3_rowmax<4><<<grid, 128, 0, st>>>(
+            xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K,
+            exp_base);
+      }
     } else {
-      sm86_df12_gemv_kernel_contig_v3_rowmax<8><<<grid, 128, 0, st>>>(
-          xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K, exp_base);
+      if (N >= 1536) {
+        const int grid2 = (N + 7) / 8;
+        sm86_df12_gemv_kernel_contig_v3_2r_rowmax<8>
+            <<<grid2, 128, 0, st>>>(xt, sm, nib, esc_ptr, esc_col, esc_exp, ot,
+                                    rt, tile, N, K, exp_base);
+      } else {
+        sm86_df12_gemv_kernel_contig_v3_rowmax<8><<<grid, 128, 0, st>>>(
+            xt, sm, nib, esc_ptr, esc_col, esc_exp, ot, rt, tile, N, K,
+            exp_base);
+      }
     }
     if (cudaGetLastError() != cudaSuccess) {
       return -2;
@@ -1979,13 +2431,28 @@ extern "C" int sm86_df12_gemv_ze_argmax(
           xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
           N, K, exp_base, vocab_offset);
     } else if (rem <= 4) {
-      sm86_df12_gemv_kernel_contig_v3_ze_argmax<4><<<grid, 128, 0, st>>>(
-          xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
-          N, K, exp_base, vocab_offset);
+      if (N >= 65536) {
+        const int grid2 = (N + 7) / 8;
+        sm86_df12_gemv_kernel_contig_v3_2r_ze_argmax<4><<<grid2, 128, 0, st>>>(
+            xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt,
+            tile, N, K, exp_base, vocab_offset);
+      } else {
+        sm86_df12_gemv_kernel_contig_v3_ze_argmax<4><<<grid, 128, 0, st>>>(
+            xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt,
+            tile, N, K, exp_base, vocab_offset);
+      }
     } else {
-      sm86_df12_gemv_kernel_contig_v3_ze_argmax<8><<<grid, 128, 0, st>>>(
-          xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt, tile,
-          N, K, exp_base, vocab_offset);
+      if (N >= 1536) {
+        const int grid2 = (N + 7) / 8;
+        sm86_df12_gemv_kernel_contig_v3_2r_ze_argmax<8>
+            <<<grid2, 128, 0, st>>>(xt, sm, nib, esc_ptr, esc_col, esc_exp, et,
+                                    tptr, sptr, pt, bt, tile, N, K, exp_base,
+                                    vocab_offset);
+      } else {
+        sm86_df12_gemv_kernel_contig_v3_ze_argmax<8><<<grid, 128, 0, st>>>(
+            xt, sm, nib, esc_ptr, esc_col, esc_exp, et, tptr, sptr, pt, bt,
+            tile, N, K, exp_base, vocab_offset);
+      }
     }
     if (cudaGetLastError() != cudaSuccess) {
       return -2;
