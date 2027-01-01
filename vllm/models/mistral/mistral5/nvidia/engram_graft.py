@@ -124,6 +124,39 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _parse_tau_override(raw: str | None) -> float | None:
+    """Parse the optional `VLLM_MISTRAL5_ENGRAM_TAU` runtime gate-threshold
+    override.
+
+    Unset / empty / <= 0 -> `None` (use the adapter metadata's calibrated
+    tau). A value in `(0.0, 1.0]` is used verbatim, clamped to
+    `[0.0, 1.0]`. Non-finite (inf / nan) or non-numeric values are ignored
+    with a warning so a typo can never poison the gate equation.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid VLLM_MISTRAL5_ENGRAM_TAU=%r (not a float); "
+            "using the adapter calibrated tau.",
+            text,
+        )
+        return None
+    if not math.isfinite(val):
+        logger.warning(
+            "Ignoring non-finite VLLM_MISTRAL5_ENGRAM_TAU=%r; using the "
+            "adapter calibrated tau.",
+            text,
+        )
+        return None
+    if val <= 0.0:
+        return None
+    return min(1.0, max(0.0, val))
+
+
 # ---------------------------------------------------------------------------
 # A. Config
 # ---------------------------------------------------------------------------
@@ -143,6 +176,10 @@ class EngramGraftConfig:
     tekken_path: str = ""
     alpha: float = 1.0
     norm_cap: float = 0.40
+    # Optional runtime override of the tau-gated Mode-V3 sigmoid threshold.
+    # `None` (unset / empty / <= 0 env value) keeps the adapter metadata's
+    # calibrated `calibrated_tau` (0.705).
+    tau_override: float | None = None
     alnum_gate: bool = True
     decode_enabled: bool = True
     decode_max_pos: int = 8
@@ -171,6 +208,7 @@ class EngramGraftConfig:
             tekken_path=tekken_path,
             alpha=max(0.0, _env_float("VLLM_MISTRAL5_ENGRAM_ALPHA", 1.0)),
             norm_cap=_env_float("VLLM_MISTRAL5_ENGRAM_NORM_CAP", 0.40),
+            tau_override=_parse_tau_override(os.getenv("VLLM_MISTRAL5_ENGRAM_TAU")),
             alnum_gate=_env_bool_default_on("VLLM_MISTRAL5_ENGRAM_ALNUM_GATE", "1"),
             decode_enabled=_env_bool_default_on("VLLM_MISTRAL5_ENGRAM_DECODE", "1"),
             decode_max_pos=max(1, _env_int("VLLM_MISTRAL5_ENGRAM_DECODE_MAX_POS", 8)),
@@ -754,6 +792,17 @@ class Mistral5EngramGraft(nn.Module):
             self.meta = meta
             self.target_stream = int(meta.get("mhc_target_stream", "2"))
             self.tau = float(meta.get("calibrated_tau", "0.705"))
+            if cfg.tau_override is not None:
+                # Runtime threshold override (W8-8): log the applied value
+                # on the graft startup info line so operators can audit the
+                # active gate threshold directly from the server log.
+                self.tau = float(cfg.tau_override)
+                logger.info(
+                    "W8-8 Engram graft startup: VLLM_MISTRAL5_ENGRAM_TAU="
+                    "%.6f overrides adapter calibrated_tau=%s",
+                    self.tau,
+                    meta.get("calibrated_tau", "0.705"),
+                )
             self.eps = float(meta.get("eps", "1e-5"))
             self.norm_cap = float(cfg.norm_cap)
 

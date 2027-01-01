@@ -116,6 +116,7 @@ def _cfg(**overrides: Any) -> EngramGraftConfig:
         "tekken_path": "",
         "alpha": 1.0,
         "norm_cap": 0.0,
+        "tau_override": None,
         "decode_max_pos": 8,
         "cache_rows": 1024,
         "io_threads": 4,
@@ -436,6 +437,96 @@ def test_w8_8_relative_norm_cap_clamps_spikes() -> None:
     ratio = float(d_normal_uncapped.float().norm() / h_normal.float().norm())
     assert 0.10 < ratio < 0.20
     assert torch.equal(d_normal_uncapped, d_normal_capped)
+
+
+# ---------------------------------------------------------------------------
+# 3b. `VLLM_MISTRAL5_ENGRAM_TAU` runtime gate-threshold override
+# ---------------------------------------------------------------------------
+@requires_adapter
+def test_w8_8_tau_env_override_gates(monkeypatch) -> None:
+    """W8-8: optional `VLLM_MISTRAL5_ENGRAM_TAU` runtime override.
+
+    Unset keeps the adapter metadata's calibrated tau (0.705); setting the
+    env var to `0.85` overrides `self.tau`, suppressing marginal gates
+    (`0.705 <= g_raw < 0.85`) to exact `0.0` while strong gates
+    (`g_raw >= 0.85`) still fire bit-identically.
+    """
+    for var in _ENGRAM_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Parse contract: unset / empty / <= 0 / non-finite -> None.
+    assert EngramGraftConfig.from_env(model_path=None).tau_override is None
+    for raw in ("", "0", "-0.5", "inf", "nan", "abc"):
+        monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_TAU", raw)
+        assert EngramGraftConfig.from_env(model_path=None).tau_override is None
+    monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_TAU", "1.5")
+    assert EngramGraftConfig.from_env(model_path=None).tau_override == 1.0
+    monkeypatch.delenv("VLLM_MISTRAL5_ENGRAM_TAU", raising=False)
+
+    # 2. Default unset: calibrated adapter tau, marginal gates alive.
+    graft_default = _make_graft(norm_cap=0.0)
+    assert graft_default.tau == pytest.approx(0.705)
+
+    # 3. Env override is parsed into the config and applied at graft init.
+    monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_TAU", "0.85")
+    cfg = EngramGraftConfig.from_env(model_path=None)
+    assert cfg.tau_override == pytest.approx(0.85)
+    graft = _make_graft(norm_cap=0.0, tau_override=cfg.tau_override)
+    assert graft.tau == pytest.approx(0.85)
+
+    # Craft exact-firing hidden states: with `h_n = norm_h ∘ rms_norm(h)`
+    # and `k_n` fixed by `e`, the gate logit is `z = (h_n · k_n) / sqrt(d)
+    # + bias`, i.e. linear in the unit-RMS direction `u = rms_norm(h)`
+    # projected onto `w = norm_h ∘ k_n`. Blend `w` with an orthogonal
+    # random direction to hit an exact target `g_raw`.
+    d_model, d_engram = graft.d_model, graft.d_engram
+    bias = float(graft.gate_bias.item())
+    torch.manual_seed(3)
+    e = torch.randn(1, d_engram, dtype=torch.float32)
+    va = torch.ones(1, dtype=torch.float32)
+    with torch.no_grad():
+        e_norm = graft._rms_norm(e, graft.norm_e, graft.eps).to(torch.bfloat16)
+        k = F.linear(e_norm, graft.w_key).float()
+        k_n = graft._rms_norm(k, graft.norm_k, graft.eps)
+        w = graft.norm_h * k_n
+        w_norm = float(w.norm())
+        assert w_norm > 0.0
+        w_rms = w * (math.sqrt(d_model) / w_norm)  # unit-RMS direction of w
+
+        def _h_for_gate(g_target: float) -> torch.Tensor:
+            z = math.log(g_target / (1.0 - g_target))
+            s = (z - bias) * math.sqrt(d_model)
+            cos_t = s / (math.sqrt(d_model) * w_norm)
+            assert 0.0 < cos_t < 1.0
+            r = torch.randn(1, d_model, dtype=torch.float32)
+            # Orthogonalize against w (Gram-Schmidt; note `w_rms` has L2
+            # norm `sqrt(d_model)`, so the projection needs the
+            # `||w_rms||^2` factor).
+            w_rms_sq = float(w_rms.pow(2).sum())
+            r = r - ((r @ w_rms.T) / w_rms_sq) * w_rms
+            r_rms = r * (math.sqrt(d_model) / float(r.norm()))
+            return cos_t * w_rms + math.sqrt(1.0 - cos_t**2) * r_rms
+
+    # Marginal hit: fires under calibrated tau 0.705, dies at 0.85.
+    h_marginal = _h_for_gate(0.78)
+    d_def, g_def = graft_default.compute_delta(h_marginal, e, va)
+    assert float(g_def[0]) == pytest.approx(0.78, abs=5e-3)
+    assert 0.705 <= float(g_def[0]) < 0.85
+    assert float(g_def[0]) > 0.0
+    assert float(d_def.norm()) > 0.0
+    d_ovr, g_ovr = graft.compute_delta(h_marginal, e, va)
+    # Exact `0.0` gate -> exact `0.0` (lossless) delta.
+    assert float(g_ovr.abs().max()) == 0.0
+    assert float(d_ovr.abs().max()) == 0.0
+
+    # Strong hit (g_raw >= 0.85): preserved bit-identically.
+    h_strong = _h_for_gate(0.95)
+    d_def_s, g_def_s = graft_default.compute_delta(h_strong, e, va)
+    d_ovr_s, g_ovr_s = graft.compute_delta(h_strong, e, va)
+    assert float(g_def_s[0]) >= 0.85
+    assert float(g_ovr_s[0]) > 0.0
+    assert torch.equal(g_def_s, g_ovr_s)
+    assert torch.equal(d_def_s, d_ovr_s)
 
 
 # ---------------------------------------------------------------------------
