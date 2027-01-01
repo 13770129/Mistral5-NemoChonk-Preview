@@ -852,12 +852,17 @@ class Mistral5EngramGraft(nn.Module):
         # still in flight (P0-2).
         self._e_cpu_ring = [
             torch.zeros(
-                (cap, self.d_engram), dtype=torch.float32, pin_memory=pin_memory
+                (cap, self.d_engram),
+                dtype=torch.float32,
+                device="cpu",
+                pin_memory=pin_memory,
             )
             for _ in range(_RING_DEPTH)
         ]
         self._va_cpu_ring = [
-            torch.zeros(cap, dtype=torch.float32, pin_memory=pin_memory)
+            torch.zeros(
+                cap, dtype=torch.float32, device="cpu", pin_memory=pin_memory
+            )
             for _ in range(_RING_DEPTH)
         ]
         self._ring_idx = 0
