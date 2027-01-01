@@ -18,7 +18,7 @@ linear-attention, MoE, and quantization stacks:
 
 import os
 from collections.abc import Callable, Iterable, Sequence
-from typing import ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import numpy as np
 import regex as re
@@ -113,6 +113,9 @@ from vllm.models.mistral.mistral5.nvidia.sp_residual import (
     sp_residual_ops,
     sp_shard,
 )
+
+if TYPE_CHECKING:
+    from vllm.models.mistral.mistral5.nvidia.loop_core import LoopCoreConfig
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -302,6 +305,7 @@ class Mistral5DecoderLayer(nn.Module):
         fuse_wide_ar: bool,
         moe_side_stream: torch.cuda.Stream | None = None,
         prefix: str,
+        loop_cfg: "LoopCoreConfig | None" = None,
     ) -> None:
         super().__init__()
         self.spec = spec
@@ -321,6 +325,7 @@ class Mistral5DecoderLayer(nn.Module):
         self._fw_all_zero_ref: list[bool] | None = None
         self.hidden_size = config.hidden_size
         self.fuse_wide_ar = fuse_wide_ar
+        self._tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.routed_moe_overlap: RoutedMoEOverlap | None = None
         num_streams = config.num_residual_streams
         max_forget = config.wide_residual_max_forget
@@ -343,7 +348,23 @@ class Mistral5DecoderLayer(nn.Module):
                     prefix=f"{prefix}.mlp",
                     reduce_results=not self.fuse_wide_ar,
                 )
-                if moe_side_stream is not None:
+                # W8-5 FIX 3 (TP > 1): on Core layers with Skip-GDP or
+                # compact-gather looping, Pass 2 can bypass the overlap join
+                # (`overlap = None` / `_forward_pass2_mlp_only`), which would
+                # skip the all-reduces the join performs — fatal with the
+                # nonlinear `routed_expert_norm` (it must see fully-reduced
+                # routed output). Keep the standard reduce paths instead:
+                # `self_attn`/`shared_experts.w2` `reduce_results=True`,
+                # `skip_final_all_reduce=False`. On TP = 1 the overlap stays
+                # 100% untouched (the bypass is a mathematical no-op there).
+                skip_overlap = (
+                    loop_cfg is not None
+                    and loop_cfg.enabled
+                    and (loop_cfg.skip_gdp or loop_cfg.pass2_compact_k > 0)
+                    and loop_cfg.start_layer <= layer_idx < loop_cfg.end_layer
+                    and self._tp_size > 1
+                )
+                if moe_side_stream is not None and not skip_overlap:
                     self.routed_moe_overlap = RoutedMoEOverlap.register(
                         self.mlp.experts,
                         moe_side_stream,
@@ -471,6 +492,40 @@ class Mistral5DecoderLayer(nn.Module):
                 local = None
         reduce_update = self.fuse_wide_ar and not sp_residual
         overlap = self.routed_moe_overlap
+        if (
+            overlap is not None
+            and self.mlp is not None
+            and getattr(self.mlp, "_loop_pass2_compact_idx", None) is not None
+        ):
+            # W8-5 Compact-Gather Pass-2 (Design C1): `routed_moe_overlap`
+            # forks ALL M tokens onto the side stream before attention,
+            # whereas compact-gather runs only the `k` selected tokens
+            # cleanly after attention — the two are mutually exclusive.
+            # Belt-and-suspenders: bypassing the join skips the all-reduces
+            # it performs (fatal before the nonlinear `routed_expert_norm`
+            # on TP > 1). The constructor never attaches the overlap on Core
+            # layers under this configuration, so this can only fire if the
+            # loop config was changed after construction.
+            assert not (self._tp_size > 1), (
+                "routed_moe_overlap bypass on TP > 1 would skip the "
+                "all-reduce before routed_expert_norm; overlap must not be "
+                "attached on Core layers with Skip-GDP/compact-gather looping"
+            )
+            overlap = None
+
+        # W8-5 Skip-GDP (opt-in Pass-2 looping): GDP sublayers never re-run on
+        # Pass 2, so the GDP attention sublayer is skipped entirely — no
+        # `self_attn` call, no conv_state/ssm_state mutation, no
+        # `attention_wide_residual` write. SparseMQA layers are unaffected.
+        skip_gdp_mixer = (
+            getattr(self, "_loop_pass2_skip_gdp", False)
+            and isinstance(self.self_attn, MistralGDPAttention)
+        )
+        if skip_gdp_mixer and self.mlp is None:
+            # GDP + None block (e.g. L16/L21): nothing runs on Pass 2. Return
+            # block_input=None so the next block re-reads cleanly from the
+            # unchanged residual streams.
+            return residual_streams, None
 
         def reads_for(reads: tuple[WideRead, ...]) -> tuple[WideRead, ...]:
             if gather is None:
@@ -480,6 +535,15 @@ class Mistral5DecoderLayer(nn.Module):
         def stored_normed(result: WideReadResult) -> torch.Tensor:
             assert result[0] is not None, "SP residual reads store the normed rows"
             return result[0]
+
+        # W8-5 FIX 4: Skip-GDP short-circuits BEFORE the input wide-read so we
+        # never pay the dead GDP `mixer_read` (`_forward_pass2_mlp_only`
+        # handles `block_input=None` and reads only what the MLP needs).
+        if skip_gdp_mixer:
+            assert not sp_residual, "skip_gdp applies to Pass-2 looping only"
+            return self._forward_pass2_mlp_only(
+                residual_streams, block_input, reduce_update
+            )
 
         if block_input is None:
             _, block_input = wide_reads(residual_streams, reads_for(self.input_reads()))
@@ -549,11 +613,15 @@ class Mistral5DecoderLayer(nn.Module):
                     layer_name,
                 )
 
+        # W8-5 Compact-Gather (Design C1): skip the early CPU doorbell when
+        # compact-gather is active — `early_routed` would hold all M rows
+        # instead of the `k` compact rows.
         early_routed: tuple[torch.Tensor, torch.Tensor] | None = None
         if (
             overlap is None
             and gather is None
             and isinstance(self.mlp, MistralLatentMoE)
+            and getattr(self.mlp, "_loop_pass2_compact_idx", None) is None
             and not in_piecewise_cudagraph()
             and not torch.compiler.is_compiling()
             and not BreakableCUDAGraphCapture.is_active()
@@ -788,6 +856,173 @@ class Mistral5DecoderLayer(nn.Module):
             reduce_update=reduce_update,
         )
 
+    def _forward_pass2_mlp_only(
+        self,
+        residual_streams: torch.Tensor,
+        block_input: tuple[WideReadResult, ...] | None,
+        reduce_update: bool,
+    ) -> tuple[torch.Tensor, tuple[WideReadResult, ...] | None]:
+        """W8-5 Skip-GDP Pass-2: run ONLY the MLP/MoE sublayer of a GDP block.
+
+        Bit-for-bit mirrors `forward`'s MLP sublayer (same FFN `WideRead`,
+        same routed-MoE early-doorbell conditions, same freeweights
+        invariant, same final write/read) with the GDP attention
+        contribution removed: the FFN inputs are read straight from the
+        *unchanged* incoming `residual_streams` (exactly what the precomputed
+        `block_input[1]` shortcut read holds), and the routed-MoE overlap
+        fork/join machinery is bypassed since there is no mixer work left to
+        overlap with. Never touches GDP `conv_state`/`ssm_state`.
+        """
+        assert self.mlp is not None
+        assert self.ffn_wide_residual is not None
+        assert self.post_attention_layernorm is not None
+        # W8-5 FIX 3 (belt-and-suspenders): this Pass-2 path bypasses the
+        # routed-MoE overlap join entirely. On TP > 1 the join's all-reduce
+        # (before the nonlinear `routed_expert_norm`) would be lost — the
+        # constructor never attaches `routed_moe_overlap` on Core layers
+        # under Skip-GDP/compact-gather looping, so fail loud if it ever is.
+        assert not (self.routed_moe_overlap is not None and self._tp_size > 1), (
+            "Skip-GDP Pass-2 bypasses routed_moe_overlap, whose join "
+            "all-reduce is required before routed_expert_norm on TP > 1"
+        )
+        # W8-5 FIX 4: never call `input_reads()` here — with Skip-GDP the GDP
+        # `mixer_read` is dead. Read only what the MLP sublayer consumes.
+        shortcut_pre: WideReadResult | None = None
+        if (
+            block_input is not None
+            and len(block_input) > 1
+            and block_input[1][0] is not None
+        ):
+            shortcut_pre = block_input[1]
+
+        # FFN read from the unchanged residual streams: identical `WideRead`
+        # to `forward`'s MLP sublayer, minus the preceding attention-update
+        # write (there is none — the attention sublayer never ran).
+        ffn_w1 = (
+            self.mlp.shared_experts.w1
+            if isinstance(self.mlp, MistralLatentMoE)
+            else self.mlp.w1
+        )
+        if isinstance(self.mlp, MistralLatentMoE) and shortcut_pre is None:
+            # MLP shortcut read not precomputed: fuse the FFN read AND the
+            # shortcut read into a SINGLE `wide_reads` kernel call.
+            assert self.mlp.shortcut_wide_residual is not None
+            assert self.mlp.shortcut_norm is not None
+            _, (ffn_result, shortcut_result) = wide_reads(
+                residual_streams,
+                (
+                    WideRead(
+                        self.ffn_wide_residual,
+                        self.post_attention_layernorm,
+                        ffn_w1,
+                        store_normed=False,
+                    ),
+                    WideRead(
+                        self.mlp.shortcut_wide_residual,
+                        self.mlp.shortcut_norm,
+                        self.mlp.routed_expert_down_proj,
+                    ),
+                ),
+            )
+            shortcut_opt, down_proj_input = shortcut_result
+        else:
+            _, (ffn_result,) = wide_reads(
+                residual_streams,
+                (
+                    WideRead(
+                        self.ffn_wide_residual,
+                        self.post_attention_layernorm,
+                        ffn_w1,
+                        store_normed=False,
+                    ),
+                ),
+            )
+        ffn_input: torch.Tensor | QuantizedActivation = ffn_result[1]
+        connection = self.ffn_wide_residual
+        extra_update: torch.Tensor | None = None
+        if isinstance(self.mlp, MistralLatentMoE):
+            assert self.mlp.shortcut_wide_residual is not None
+            assert self.mlp.shortcut_norm is not None
+            if shortcut_pre is not None:
+                shortcut_opt, down_proj_input = shortcut_pre
+            else:
+                # Fused path above already produced the shortcut read.
+                assert shortcut_opt is not None
+            assert shortcut_opt is not None, "The router reads the normed shortcut"
+            # W8-5 Compact-Gather (Design C1): skip the early CPU doorbell
+            # when compact-gather is active — `early_routed` would hold all
+            # M rows instead of the `k` compact rows.
+            early_routed: tuple[torch.Tensor, torch.Tensor] | None = None
+            if (
+                getattr(self.mlp, "_loop_pass2_compact_idx", None) is None
+                and not in_piecewise_cudagraph()
+                and not torch.compiler.is_compiling()
+                and not BreakableCUDAGraphCapture.is_active()
+            ):
+                early_routed = self.mlp.maybe_early_cpu_doorbell(
+                    shortcut_opt, down_proj_input
+                )
+            routed_output, shared_output = self.mlp(
+                ffn_input,
+                shortcut_opt,
+                down_proj_input,
+                early_routed=early_routed,
+            )
+            if reduce_update:
+                update, extra_update = shared_output, routed_output
+            else:
+                update, extra_update = routed_output, shared_output
+        else:
+            update = self.mlp(ffn_input)
+
+        if (
+            self._fw_basis is not None
+            and not getattr(self, "_loop_pass2_active", False)
+            and not self._can_skip_freeweights_eager(update.is_cuda)
+        ):
+            if (
+                self._fw_basis.device != update.device
+                or self._fw_basis.dtype != update.dtype
+            ):
+                self._fw_basis = (
+                    self._fw_basis.t()
+                    .to(device=update.device, dtype=update.dtype)
+                    .contiguous()
+                    .t()
+                )
+            if extra_update is not None:
+                update, extra_update = apply_freeweights_pair(
+                    update,
+                    extra_update,
+                    self._fw_basis,
+                    self._fw_strength,
+                    self._fw_mode,
+                    strength_buf=self._fw_strength_buf,
+                    inplace=True,
+                )
+            else:
+                update = apply_freeweights(
+                    update,
+                    self._fw_basis,
+                    self._fw_strength,
+                    self._fw_mode,
+                    strength_buf=self._fw_strength_buf,
+                    inplace=True,
+                )
+        if self.next_wide_reads is None:
+            if reduce_update:
+                update = tensor_model_parallel_all_reduce(update)
+            if extra_update is not None:
+                update = update + extra_update
+            return connection.write(residual_streams, update), None
+        return connection.write_and_read(
+            residual_streams,
+            update,
+            extra_update,
+            self.next_wide_reads(),
+            reduce_update=reduce_update,
+        )
+
 
 @support_torch_compile
 class Mistral5Model(nn.Module, EagleModelMixin):
@@ -844,6 +1079,13 @@ class Mistral5Model(nn.Module, EagleModelMixin):
             )
         moe_side_stream = make_routed_moe_stream(vllm_config)
 
+        from vllm.models.mistral.mistral5.nvidia.loop_core import LoopCoreConfig
+
+        # Parsed BEFORE layer construction so Core layers can opt out of the
+        # routed-MoE overlap when Skip-GDP/compact-gather looping would bypass
+        # its join all-reduce (see `Mistral5DecoderLayer.__init__`).
+        loop_cfg = LoopCoreConfig.from_env(len(self.layer_specs))
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs),
             lambda prefix: Mistral5DecoderLayer(
@@ -855,6 +1097,7 @@ class Mistral5Model(nn.Module, EagleModelMixin):
                 fuse_wide_ar=fuse_wide_ar,
                 moe_side_stream=moe_side_stream,
                 prefix=prefix,
+                loop_cfg=loop_cfg,
             ),
             prefix=maybe_prefix(prefix, "layers"),
         )
@@ -888,11 +1131,9 @@ class Mistral5Model(nn.Module, EagleModelMixin):
         self.sp_residual = make_sp_residual(vllm_config, self)
 
         from vllm.models.mistral.mistral5.nvidia.loop_core import (
-            LoopCoreConfig,
             Mistral5LoopCoreController,
         )
 
-        loop_cfg = LoopCoreConfig.from_env(len(self.layer_specs))
         if (
             loop_cfg.enabled
             and loop_cfg.start_layer >= self.start_layer
@@ -913,6 +1154,7 @@ class Mistral5Model(nn.Module, EagleModelMixin):
                 )
             )
             self._loop_core.preallocate_buffers(self.layers)
+            self._loop_core.attach_layers(self.layers)
         else:
             self._loop_core = None
 
@@ -995,7 +1237,12 @@ class Mistral5Model(nn.Module, EagleModelMixin):
             loop_active and getattr(loop_core, "_force_pass2_mode", None) == "pass1"
         )
         loop_entry_streams: torch.Tensor | None = None
-        loop_mid_streams: torch.Tensor | None = None
+        loop_saved_states: dict[int, torch.Tensor] = {}
+        loop_capture_indices = (
+            loop_core.capture_layer_indices
+            if (loop_active and not loop_pass1_only and loop_core is not None)
+            else frozenset()
+        )
         if loop_active and not loop_pass1_only:
             assert loop_core is not None
             loop_core.attach_pass1_topk_capture(self.layers, num_tokens)
@@ -1011,12 +1258,8 @@ class Mistral5Model(nn.Module, EagleModelMixin):
                 residual_streams, block_input = layer(
                     positions, residual_streams, block_input
                 )
-                if (
-                    loop_active
-                    and not loop_pass1_only
-                    and idx == loop_core.midpoint_layer
-                ):
-                    loop_mid_streams = residual_streams.clone()
+                if idx in loop_capture_indices:
+                    loop_saved_states[idx] = residual_streams.clone()
                 if loop_active and idx == loop_core.end_layer - 1:
                     if loop_pass1_only:
                         assert loop_core is not None
@@ -1031,7 +1274,7 @@ class Mistral5Model(nn.Module, EagleModelMixin):
                             loop_entry_streams,
                             residual_streams,
                             block_input,
-                            pass1_mid_streams=loop_mid_streams,
+                            pass1_saved_states=loop_saved_states,
                         )
                 elif (
                     loop_core is not None

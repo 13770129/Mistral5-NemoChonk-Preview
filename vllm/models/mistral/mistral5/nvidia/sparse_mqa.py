@@ -38,6 +38,7 @@ from transformers import PreTrainedConfig
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
@@ -830,6 +831,11 @@ class MistralSparseMQAAttention(nn.Module):
         self.attn.register_buffer(
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
+        # W8-5 Stage-2 `Foil` Pass-2-only SparseMQA Q/O LoRAs (`None` on
+        # Pass 1 -> zero overhead; set per-replay by the loop controller's
+        # `_set_pass2_flags`).
+        self._loop_pass2_q_lora: nn.Module | None = None
+        self._loop_pass2_o_lora: nn.Module | None = None
         self._kv_only_dsa_skip_enabled = (
             os.environ.get("VLLM_DSA_KV_ONLY_SKIP", "1").strip().lower()
             not in ("0", "false", "no")
@@ -847,6 +853,20 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+        # W8-5 Stage-2 `Foil` (arXiv:2609.35751): Pass-2-only Q LoRA on the
+        # normed BF16 attention input (`[M, hidden_size]`), bit-exact when
+        # unset (two attribute checks on Pass 1).
+        q_lora = self._loop_pass2_q_lora
+        if q_lora is not None:
+            if normed_hidden_states is not None:
+                q_in = normed_hidden_states
+            elif isinstance(hidden_states, QuantizedActivation):
+                raise RuntimeError(
+                    "Pass-2 q_lora requires unquantized normed_hidden_states"
+                )
+            else:
+                q_in = hidden_states
+            query = query + q_lora(q_in)
         indices = getattr(self, "_kv_only_final_rows", None)
         if indices is not None and indices.numel() == 0:
             if (
@@ -905,4 +925,17 @@ class MistralSparseMQAAttention(nn.Module):
         if indices is not None:
             attn_output = attn_output[indices]
         output, _ = call_row_parallel(self.o_proj, attn_output)
+        # W8-5 Stage-2 `Foil`: Pass-2-only O LoRA on the concatenated attention
+        # output (`[M, num_heads * v_head_dim]`), bit-exact when unset.
+        o_lora = self._loop_pass2_o_lora
+        if o_lora is not None:
+            o_delta = o_lora(attn_output)
+            # Defense-in-depth: if `o_proj` is configured to all-reduce its
+            # main output (TP > 1 without an outer fused reduce), the LoRA
+            # delta must be reduced identically or ranks diverge.
+            if getattr(self.o_proj, "reduce_results", False) and (
+                getattr(self.o_proj, "tp_size", 1) > 1
+            ):
+                o_delta = tensor_model_parallel_all_reduce(o_delta)
+            output = output + o_delta
         return output

@@ -145,8 +145,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        on_sampled_tokens: Callable[[list[str], list[list[int]]], None] | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
+        self.on_sampled_tokens = on_sampled_tokens
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
         # the one where the tensors were created.
@@ -233,6 +235,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
         for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
             del token_ids[num_tokens:]
         self.model_runner_output.sampled_token_ids = sampled_token_ids
+        if self.on_sampled_tokens is not None:
+            self.on_sampled_tokens(
+                self.model_runner_output.req_ids, sampled_token_ids
+            )
         if self.num_drafted_tokens_per_req_np is not None:
             assert self.num_verified_tokens_per_req_np is not None
             num_drafted = self.num_drafted_tokens_per_req_np.tolist()

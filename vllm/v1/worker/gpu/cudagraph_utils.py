@@ -987,10 +987,18 @@ class ModelCudaGraphManager(CudaGraphManager):
             return None
 
         loop_core = _find_loop_core(model)
+        # 2-graph capture also applies to THINK-only looping: with
+        # `think_only=True, conditional=False` the non-[THINK] rounds replay
+        # `graph_pass1` while [THINK] rounds replay `graph_pass2`, so BOTH
+        # graphs must be captured (Pass 2 otherwise never enters a graph
+        # because `_think_phase_active` is False during dummy capture).
         cond_loop = (
             loop_core is not None
             and getattr(getattr(loop_core, "cfg", None), "enabled", False)
-            and getattr(getattr(loop_core, "cfg", None), "conditional", False)
+            and (
+                getattr(getattr(loop_core, "cfg", None), "conditional", False)
+                or getattr(getattr(loop_core, "cfg", None), "think_only", False)
+            )
         )
         if cond_loop:
             assert loop_core is not None

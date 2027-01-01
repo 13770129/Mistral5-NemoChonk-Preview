@@ -94,6 +94,37 @@ class LoopCoreConfig:
     moe_spec_allow_vault: bool = False
     pass2_top_k: int | None = None
     weights_path: str = ""
+    # W8-5 Tier-1 & Tier-2 upgrades (all opt-in, default backward-compatible)
+    think_only: bool = False
+    think_start_token_id: int = 34  # Mistral Tekken [THINK]
+    think_end_token_id: int = 35  # Mistral Tekken [/THINK]
+    halt_mode: str = "learned"  # "learned" | "syndrome" | "hybrid"
+    loop_cd_omega: float = 0.0  # 0.0 = disabled; 0.10..0.15 for LoopCD-Hidden
+    input_gate_mode: str = "knowin"  # "knowin" | "rms_skip"
+    cross_pass_mode: str = "loop_res"  # "loop_res" | "depth_attn"
+    cross_pass_layers: tuple[int, ...] = ()
+    # W8-5 Skip-GDP: GDP sublayers never re-run on Pass 2 (skip the whole
+    # GDP attention sublayer + its conv/ssm snapshot & restore entirely).
+    skip_gdp: bool = False
+    # W8-5 Design C1 (`M_p2=k` Static Compact-Gather): on Skip-GDP Pass 2 all
+    # M decode tokens are mutually independent (GDP skipped, SparseMQA KV
+    # read-only), so only the top-`k` hardest tokens (by halt score) re-run
+    # the Core MoE layers while every other token keeps its 100% bit-exact
+    # Pass-1 streams. `0` = disabled (default).
+    pass2_compact_k: int = 0
+    # Restrict compact-gather candidate pool to the FIRST `win` tokens of the
+    # decode batch (`0` = all `num_tokens`, default). MTP draft tails (e.g.
+    # tokens `t3..t7` of an MTP-7 batch) can never steal Pass-2 slots when
+    # `window` is small, even if their halt scores are the largest.
+    pass2_compact_window: int = 0
+    # When True, even the selected `compact_k` token(s) revert to bit-exact
+    # Pass-1 at the Pass-2 exit if their halt score is `< halt_threshold`.
+    pass2_compact_gate: bool = True
+    # W8-5 Stage-2 `Foil` surgical untying (arXiv:2609.35751): Pass-2-only
+    # SparseMQA `Q` & `O` linear LoRA rank on Core SparseMQA layers. `0` =
+    # disabled (default); 0.0 ms on Pass 1, `<0.05 ms/rd` on Pass 2,
+    # bit-exact Step-0 identity (`w_up` zero-initialized).
+    attn_lora_rank: int = 0
 
     @classmethod
     def from_env(cls, num_layers: int) -> LoopCoreConfig:
@@ -127,6 +158,42 @@ class LoopCoreConfig:
                 ),
             ),
         )
+        halt_mode = os.getenv("VLLM_MISTRAL5_LOOP_HALT_MODE", "learned").strip().lower()
+        if halt_mode not in ("learned", "syndrome", "hybrid"):
+            halt_mode = "learned"
+        input_gate_mode = (
+            os.getenv("VLLM_MISTRAL5_LOOP_INPUT_GATE", "knowin").strip().lower()
+        )
+        if input_gate_mode not in ("knowin", "rms_skip"):
+            input_gate_mode = "knowin"
+        cross_pass_mode = (
+            os.getenv("VLLM_MISTRAL5_LOOP_CROSS_PASS", "loop_res").strip().lower()
+        )
+        if cross_pass_mode not in ("loop_res", "depth_attn"):
+            cross_pass_mode = "loop_res"
+        raw_cp_layers = os.getenv("VLLM_MISTRAL5_LOOP_CROSS_PASS_LAYERS", "").strip()
+        cp_layers: tuple[int, ...]
+        if raw_cp_layers:
+            parsed = []
+            for tok in raw_cp_layers.split(","):
+                tok = tok.strip()
+                if tok:
+                    try:
+                        li = int(tok)
+                        if start <= li < end:
+                            parsed.append(li)
+                    except ValueError:
+                        pass
+            cp_layers = tuple(sorted(set(parsed)))
+        elif cross_pass_mode == "depth_attn":
+            # Default SparseMQA layers inside L16..L25 on 40L Mistral-5-Nano
+            # are L17 and L22 (4:1 pattern, SparseMQA at idx % 5 == 2).
+            cp_layers = tuple(i for i in range(start, end) if i % 5 == 2) or (mid,)
+        else:
+            cp_layers = (mid,)
+        loop_cd_omega = max(
+            0.0, min(1.0, _env_float("VLLM_MISTRAL5_LOOP_CD_OMEGA", 0.0))
+        )
         return cls(
             enabled=True,
             mode=mode,
@@ -149,12 +216,151 @@ class LoopCoreConfig:
             moe_spec_allow_vault=_env_flag("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT", "0"),
             pass2_top_k=p2_topk_raw if p2_topk_raw > 0 else None,
             weights_path=os.getenv("VLLM_MISTRAL5_LOOP_WEIGHTS", "").strip(),
+            think_only=_env_flag("VLLM_MISTRAL5_LOOP_THINK_ONLY", "0"),
+            think_start_token_id=_env_int("VLLM_MISTRAL5_LOOP_THINK_START_ID", 34),
+            think_end_token_id=_env_int("VLLM_MISTRAL5_LOOP_THINK_END_ID", 35),
+            halt_mode=halt_mode,
+            loop_cd_omega=loop_cd_omega,
+            input_gate_mode=input_gate_mode,
+            cross_pass_mode=cross_pass_mode,
+            cross_pass_layers=cp_layers,
+            skip_gdp=_env_flag("VLLM_MISTRAL5_LOOP_SKIP_GDP", "0"),
+            pass2_compact_k=max(0, _env_int("VLLM_MISTRAL5_LOOP_PASS2_COMPACT_K", 0)),
+            pass2_compact_window=max(
+                0, _env_int("VLLM_MISTRAL5_LOOP_PASS2_COMPACT_WINDOW", 0)
+            ),
+            pass2_compact_gate=_env_flag("VLLM_MISTRAL5_LOOP_PASS2_COMPACT_GATE", "1"),
+            attn_lora_rank=max(0, _env_int("VLLM_MISTRAL5_LOOP_ATTN_LORA_RANK", 0)),
         )
+
+
+def _tp_world_size() -> int:
+    """Lazily-resolved TP world size; `1` when vLLM distributed is not
+    initialized (e.g. CPU unit tests without a process group)."""
+    try:
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        tp = get_tensor_model_parallel_world_size()
+        return int(tp) if tp else 1
+    except (ImportError, AssertionError):
+        return 1
 
 
 def _rms_norm_f32(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     xf = x.float()
     return xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+
+
+def _rms_match_f32(
+    x: torch.Tensor, ref: torch.Tensor, eps: float = 1e-6
+) -> torch.Tensor:
+    """Scale `x` per-token/per-stream so its RMS matches `ref`."""
+    xf = x.float()
+    rf = ref.float()
+    ref_rms = torch.sqrt(rf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    x_inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return xf * (x_inv_rms * ref_rms)
+
+
+def compute_wide_stream_syndrome(
+    exit_streams: torch.Tensor, num_streams: int, eps: float = 1e-8
+) -> torch.Tensor:
+    """Zero-parameter 3-stream Wide-Residual unit-vector divergence syndrome.
+
+    Adapted from `rapid-mlx` (4-stream HC syndrome) to Mistral-5-Nano's 3-stream
+    WideResidualConnection: returns per-token `s_3 in [0, 1]` where `0.0` is
+    perfect consensus across all residual streams and `1.0` is maximal conflict
+    (`3 * s_3` matches the `[0, 3]` scale). CUDA-graph safe, zero host sync.
+    """
+    xf = exit_streams.unflatten(-1, (num_streams, -1)).float()
+    u = xf * torch.rsqrt(xf.pow(2).sum(dim=-1, keepdim=True) + eps)
+    mean_u = u.mean(dim=-2)
+    return (1.0 - mean_u.pow(2).sum(dim=-1)).clamp(0.0, 1.0)
+
+
+class WideRMSInputGate(nn.Module):
+    """W8-5 full-rank per-stream RMS-matched skip-interpolation InputGate.
+
+    Fixes `WideKnowinInputGate`'s bottleneck and zero-x-zero step-0 saddle point
+    (`Loop4-HC v3.0` + `sliderforthewin`): `w_up` is initialized non-zero while
+    ONLY scalar per-stream gates `g_open` and `g_mix` start at `0.0`, giving
+    bit-exact step-0 identity (`out == a`) AND non-zero step-0 gradients.
+    """
+
+    def __init__(
+        self, hidden_size: int, num_streams: int = 3, rank: int = 136
+    ) -> None:
+        super().__init__()
+        self.w_down = nn.Linear(2 * hidden_size, rank, bias=True, dtype=torch.float32)
+        self.w_up = nn.Linear(rank, hidden_size, bias=False, dtype=torch.float32)
+        nn.init.normal_(self.w_down.weight, std=0.02)
+        nn.init.zeros_(self.w_down.bias)
+        nn.init.normal_(self.w_up.weight, std=1.0 / (rank**0.5))
+        self.g_open = nn.Parameter(torch.zeros(1, num_streams, 1, dtype=torch.float32))
+        self.g_mix = nn.Parameter(torch.zeros(1, num_streams, 1, dtype=torch.float32))
+
+    def forward(
+        self, a_streams: torch.Tensor, s_streams: torch.Tensor, num_streams: int
+    ) -> torch.Tensor:
+        orig_dtype = a_streams.dtype
+        a = a_streams.unflatten(-1, (num_streams, -1)).float()
+        s = s_streams.unflatten(-1, (num_streams, -1)).float()
+        a_norm = _rms_norm_f32(a)
+        s_norm = _rms_norm_f32(s)
+        a_rms = torch.sqrt(a.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        s_hat = s_norm * a_rms
+        mix_raw = self.w_up(F.silu(self.w_down(torch.cat([s_norm, a_norm], dim=-1))))
+        mix_hat = _rms_norm_f32(mix_raw) * a_rms
+        out = (
+            a
+            + torch.tanh(self.g_open) * (s_hat - a)
+            + torch.tanh(self.g_mix) * mix_hat
+        )
+        return out.flatten(-2).to(orig_dtype)
+
+
+class WideDepthAttnResMixer(nn.Module):
+    """W8-5 convex per-stream Depth-AttnRes cross-pass mixer (`Loop4-HC v3.0`).
+
+    Combines Pass-2 and Pass-1 wide residual streams at SparseMQA layers
+    (`L17`, `L22`) using convex attention weights + RMS-matched residual
+    interpolation gated by zero-initialized `g_attn` (bit-exact step-0 identity,
+    non-zero step-0 gradient, zero norm blowup).
+    """
+
+    def __init__(
+        self, hidden_size: int, num_streams: int = 3, rank: int = 64
+    ) -> None:
+        super().__init__()
+        self.q_proj = nn.Linear(hidden_size, rank, bias=False, dtype=torch.float32)
+        self.k_proj = nn.Linear(hidden_size, rank, bias=False, dtype=torch.float32)
+        nn.init.normal_(self.q_proj.weight, std=1.0 / (hidden_size**0.5))
+        nn.init.normal_(self.k_proj.weight, std=1.0 / (hidden_size**0.5))
+        self.scale = 1.0 / (rank**0.5)
+        self.g_attn = nn.Parameter(torch.zeros(1, num_streams, 1, dtype=torch.float32))
+
+    def forward(
+        self,
+        h_pass2_streams: torch.Tensor,
+        h_pass1_streams: torch.Tensor,
+        num_streams: int,
+    ) -> torch.Tensor:
+        orig_dtype = h_pass2_streams.dtype
+        h2 = h_pass2_streams.unflatten(-1, (num_streams, -1)).float()
+        h1 = h_pass1_streams.unflatten(-1, (num_streams, -1)).float()
+        h2_n = _rms_norm_f32(h2)
+        h1_n = _rms_norm_f32(h1)
+        q = self.q_proj(h2_n)  # [T, R, rank]
+        k1 = self.k_proj(h1_n)
+        k2 = self.k_proj(h2_n)
+        # Convex 2-way softmax attention weight on Pass-1 vs Pass-2 per stream.
+        s1 = (q * k1).sum(dim=-1, keepdim=True) * self.scale
+        s2 = (q * k2).sum(dim=-1, keepdim=True) * self.scale
+        w1 = torch.sigmoid(s1 - s2)
+        h1_hat = _rms_match_f32(h1, h2)
+        blended = (1.0 - w1) * h2 + w1 * h1_hat
+        out = h2 + torch.tanh(self.g_attn) * (blended - h2)
+        return out.flatten(-2).to(orig_dtype)
 
 
 class WideKnowinInputGate(nn.Module):
@@ -261,6 +467,29 @@ class WidePass2LayerAdapter(nn.Module):
         return (h.float() + delta).flatten(-2).to(orig_dtype)
 
 
+class Pass2LinearLoRA(nn.Module):
+    """W8-5 Stage-2 `Foil` Pass-2-only sparse linear LoRA (arXiv:2609.35751).
+
+    Standard low-rank linear residual (`y = x + w_up(w_down(x))`, no
+    activation) applied to SparseMQA `Q` & `O` projections on Core layers
+    ONLY during Pass 2 (Pass 1 cost: two `None` attribute checks = 0.0 ms).
+    `w_up` is zero-initialized so Step-0 output is bit-exact identity.
+    FP32 weights, CUDA-graph safe (static shapes, no host sync).
+    """
+
+    def __init__(self, in_features: int, out_features: int, rank: int) -> None:
+        super().__init__()
+        self.w_down = nn.Linear(
+            in_features, rank, bias=False, dtype=torch.float32
+        )
+        self.w_up = nn.Linear(rank, out_features, bias=False, dtype=torch.float32)
+        nn.init.normal_(self.w_down.weight, std=1.0 / (in_features**0.5))
+        nn.init.zeros_(self.w_up.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_up(self.w_down(x.float())).to(x.dtype)
+
+
 class WideLearnedHaltingRouter(nn.Module):
     """Lightweight `<0.2M`-param FP32 per-token halting router."""
 
@@ -300,10 +529,42 @@ class Mistral5LoopCoreController(nn.Module):
         self.num_residual_streams = num_residual_streams
         self.num_experts = max(1, int(num_experts))
 
-        self.input_gate = WideKnowinInputGate(
-            hidden_size, rank=cfg.input_gate_rank, eta=cfg.input_gate_eta
+        if cfg.input_gate_mode == "rms_skip":
+            self.input_gate: nn.Module = WideRMSInputGate(
+                hidden_size,
+                num_streams=num_residual_streams,
+                rank=cfg.input_gate_rank,
+            )
+        else:
+            self.input_gate = WideKnowinInputGate(
+                hidden_size, rank=cfg.input_gate_rank, eta=cfg.input_gate_eta
+            )
+        self.cross_pass_layers: tuple[int, ...] = (
+            cfg.cross_pass_layers
+            if cfg.cross_pass_layers
+            else (
+                tuple(i for i in range(cfg.start_layer, cfg.end_layer) if i % 5 == 2)
+                or (cfg.midpoint_layer,)
+                if cfg.cross_pass_mode == "depth_attn"
+                else (cfg.midpoint_layer,)
+            )
         )
-        self.loop_res = WideLoopResBridge(hidden_size, rank=cfg.loop_res_rank)
+        self.capture_layer_indices: frozenset[int] = frozenset(self.cross_pass_layers)
+        if cfg.cross_pass_mode == "depth_attn":
+            self.loop_res: nn.Module | None = None
+            self.depth_attn_mixers = nn.ModuleDict(
+                {
+                    str(idx): WideDepthAttnResMixer(
+                        hidden_size,
+                        num_streams=num_residual_streams,
+                        rank=cfg.loop_res_rank,
+                    )
+                    for idx in self.cross_pass_layers
+                }
+            )
+        else:
+            self.loop_res = WideLoopResBridge(hidden_size, rank=cfg.loop_res_rank)
+            self.depth_attn_mixers = nn.ModuleDict()
         self.output_gate = WideUpLoopOutputGate(
             hidden_size, rank=cfg.output_gate_rank
         )
@@ -316,6 +577,11 @@ class Mistral5LoopCoreController(nn.Module):
             else {}
         )
         self.router_biases = nn.ParameterDict()
+        # W8-5 Stage-2 `Foil` Pass-2-only SparseMQA Q/O LoRAs, keyed "17",
+        # "22", ... exactly like `router_biases`. Populated lazily in
+        # `attach_layers` / `register_attn_loras`.
+        self.attn_q_loras: nn.ModuleDict = nn.ModuleDict()
+        self.attn_o_loras: nn.ModuleDict = nn.ModuleDict()
         self.halting_router = WideLearnedHaltingRouter(
             hidden_size, hidden_dim=cfg.halting_hidden
         )
@@ -345,6 +611,9 @@ class Mistral5LoopCoreController(nn.Module):
         self._cond_active: bool = False
         self._cond_sticky_left: int = 0
         self._last_halt_prob: float = 0.0
+        # [THINK]-only phase gating state (CPU-only, zero GPU sync).
+        self._req_in_think: dict[str, bool] = {}
+        self._think_phase_active: bool = not cfg.think_only
         # Counters for live telemetry / diagnostics.
         self.total_decode_calls: int = 0
         self.total_pass2_runs: int = 0
@@ -354,20 +623,32 @@ class Mistral5LoopCoreController(nn.Module):
 
         logger.info(
             "Mistral5LoopCoreController enabled: mode=%s core=L%d..L%d "
-            "(mid=L%d) passes=%d decode_only=%s moe_spec=%s pass2_topk=%s "
-            "reuse_topk=%s conditional=%s adapter_rank=%d router_bias=%s",
+            "(cp=%s/%s) input_gate=%s passes=%d decode_only=%s moe_spec=%s "
+            "pass2_topk=%s reuse_topk=%s conditional=%s halt_mode=%s "
+            "think_only=%s cd_omega=%.2f adapter_rank=%d router_bias=%s "
+            "skip_gdp=%s compact_k=%d compact_win=%d compact_gate=%s attn_lora=%d",
             cfg.mode,
             cfg.start_layer,
             cfg.end_layer - 1,
-            cfg.midpoint_layer,
+            cfg.cross_pass_mode,
+            list(self.cross_pass_layers),
+            cfg.input_gate_mode,
             cfg.num_passes,
             cfg.decode_only,
             cfg.moe_spec_gpu_only,
             cfg.pass2_top_k,
             cfg.reuse_topk,
             cfg.conditional,
+            cfg.halt_mode,
+            cfg.think_only,
+            cfg.loop_cd_omega,
             cfg.adapter_rank,
             cfg.router_bias_enabled,
+            cfg.skip_gdp,
+            cfg.pass2_compact_k,
+            cfg.pass2_compact_window,
+            cfg.pass2_compact_gate,
+            cfg.attn_lora_rank,
         )
 
     def load_adapters(self, path: str) -> None:
@@ -440,12 +721,153 @@ class Mistral5LoopCoreController(nn.Module):
                         device=topk_buf.device,
                     )
 
+    def register_attn_loras(
+        self, layer_specs: dict[int, tuple[int, int, int]]
+    ) -> None:
+        """Register Pass-2 SparseMQA Q/O LoRAs without constructing full vLLM
+        layers (offline trainer path).
+
+        `layer_specs` maps Core layer index -> `(in_dim, q_dim, o_in_dim)`;
+        registration keys (`"17"`, `"22"`, ...) match `attach_layers` 100%.
+        """
+        if self.cfg.attn_lora_rank <= 0 or not layer_specs:
+            return
+        param_dev = next(self.parameters()).device
+        registered_new = False
+        for idx, (in_dim, q_dim, o_in_dim) in sorted(layer_specs.items()):
+            key = str(idx)
+            if key not in self.attn_q_loras:
+                self.attn_q_loras[key] = Pass2LinearLoRA(
+                    in_dim, q_dim, self.cfg.attn_lora_rank
+                ).to(param_dev)
+                registered_new = True
+            if key not in self.attn_o_loras:
+                self.attn_o_loras[key] = Pass2LinearLoRA(
+                    o_in_dim, in_dim, self.cfg.attn_lora_rank
+                ).to(param_dev)
+                registered_new = True
+        if registered_new and self.cfg.weights_path:
+            self.load_adapters(self.cfg.weights_path)
+
+    def attach_layers(self, layers: nn.ModuleList) -> None:
+        """Lazily register `Foil` Pass-2-only SparseMQA Q/O LoRAs on Core
+        SparseMQA layers (GDP layers are skipped entirely).
+
+        Q-LoRA: `hidden_size -> rank -> q_size` (matches the normed BF16
+        attention input). O-LoRA: `num_heads * v_head_dim -> rank ->
+        hidden_size` (matches the concatenated attention output).
+        """
+        if self.cfg.attn_lora_rank > 0 and _tp_world_size() > 1:
+            # Fail loud: the Q-LoRA runs on the full hidden_size input and the
+            # O-LoRA on the pre-all-reduce concatenated attention output, so
+            # both assume unsharded tensors. On TP > 1 ranks would silently
+            # diverge and the TP-sharded checkpoint would mismatch.
+            raise ValueError(
+                "VLLM_MISTRAL5_LOOP_ATTN_LORA_RANK > 0 currently requires TP=1"
+            )
+        if self.cfg.attn_lora_rank <= 0:
+            return
+        param_dev = next(self.parameters()).device
+        registered_new = False
+        for idx in range(self.start_layer, self.end_layer):
+            attn = getattr(layers[idx], "self_attn", None)
+            # SparseMQA-only: GDP layers have no `.attn`/`.q_size`/`.o_proj`.
+            if not (
+                attn is not None
+                and hasattr(attn, "attn")
+                and hasattr(attn, "q_size")
+                and hasattr(attn, "o_proj")
+            ):
+                continue
+            key = str(idx)
+            in_dim = self.hidden_size
+            q_dim = int(attn.q_size)
+            o_in_dim = int(
+                getattr(attn, "num_heads", 16) * getattr(attn, "v_head_dim", 256)
+            )
+            if key not in self.attn_q_loras:
+                self.attn_q_loras[key] = Pass2LinearLoRA(
+                    in_dim, q_dim, self.cfg.attn_lora_rank
+                ).to(param_dev)
+                registered_new = True
+            if key not in self.attn_o_loras:
+                self.attn_o_loras[key] = Pass2LinearLoRA(
+                    o_in_dim, in_dim, self.cfg.attn_lora_rank
+                ).to(param_dev)
+                registered_new = True
+        if registered_new and self.cfg.weights_path:
+            self.load_adapters(self.cfg.weights_path)
+
+    def _compute_halt_score(self, exit_streams: torch.Tensor) -> torch.Tensor:
+        """Compute per-token halt trigger score in `[0, 1]` per `halt_mode`."""
+        mode = self.cfg.halt_mode
+        if mode == "syndrome":
+            return compute_wide_stream_syndrome(
+                exit_streams, self.num_residual_streams
+            )
+        learned = self.halting_router(exit_streams, self.num_residual_streams)
+        if mode == "hybrid":
+            syn = compute_wide_stream_syndrome(
+                exit_streams, self.num_residual_streams
+            )
+            return 0.5 * (learned + syn)
+        return learned
+
     def record_halt_prob(self, exit_streams: torch.Tensor) -> None:
-        """CUDA-graph-safe halting router evaluation into `_halt_prob_gpu`."""
-        p_max = self.halting_router(
-            exit_streams, self.num_residual_streams
-        ).max()
+        """CUDA-graph-safe halting score evaluation into `_halt_prob_gpu`."""
+        p_max = self._compute_halt_score(exit_streams).max()
         self._halt_prob_gpu.copy_(p_max.reshape(1))
+
+    def init_new_req_think(
+        self, req_id: str, prompt_token_ids: list[int] | Any
+    ) -> None:
+        """Initialize `[THINK]` phase state from a new request's prompt tokens."""
+        if not self.cfg.think_only:
+            return
+        start_id = self.cfg.think_start_token_id
+        end_id = self.cfg.think_end_token_id
+        in_think = False
+        if prompt_token_ids is not None:
+            for tid in reversed(prompt_token_ids):
+                if tid == end_id:
+                    in_think = False
+                    break
+                if tid == start_id:
+                    in_think = True
+                    break
+        self._req_in_think[req_id] = in_think
+
+    def observe_sampled_tokens(
+        self, req_ids: list[str], sampled_token_ids: list[list[int]]
+    ) -> None:
+        """Update per-request `[THINK]` phase from verified CPU sampled tokens."""
+        if not self.cfg.think_only:
+            return
+        start_id = self.cfg.think_start_token_id
+        end_id = self.cfg.think_end_token_id
+        for rid, tids in zip(req_ids, sampled_token_ids):
+            state = self._req_in_think.get(rid, False)
+            for tid in tids:
+                if tid == start_id:
+                    state = True
+                elif tid == end_id:
+                    state = False
+            self._req_in_think[rid] = state
+
+    def on_finished_reqs(self, finished_req_ids: Any) -> None:
+        if not self.cfg.think_only or not finished_req_ids:
+            return
+        for rid in finished_req_ids:
+            self._req_in_think.pop(rid, None)
+
+    def sync_active_reqs(self, active_req_ids: list[str]) -> None:
+        """Set batch-level `_think_phase_active` before FULL graph replay."""
+        if not self.cfg.think_only:
+            self._think_phase_active = True
+            return
+        self._think_phase_active = any(
+            self._req_in_think.get(rid, False) for rid in active_req_ids
+        )
 
     def observe_prefill_exit(self, last_token_streams: torch.Tensor) -> None:
         """Seed conditional 2-graph dispatch from the final prefill token's L25
@@ -483,6 +905,15 @@ class Mistral5LoopCoreController(nn.Module):
                 self._halt_d2h_pending = False
                 self._update_hysteresis(prob)
         self.total_decode_calls += 1
+        if self.cfg.think_only and not self._think_phase_active:
+            self._cond_active = False
+            self._cond_sticky_left = 0
+            return False
+        if not self.cfg.conditional:
+            # Unconditional looping (e.g. `think_only=True, conditional=False`):
+            # [THINK] rounds always replay `graph_pass2` via 2-graph dispatch.
+            self.total_pass2_runs += 1
+            return True
         if self._cond_active:
             self.total_pass2_runs += 1
         return self._cond_active
@@ -620,11 +1051,15 @@ class Mistral5LoopCoreController(nn.Module):
             ssm_state.index_copy_(0, slots, saved_ssm)
 
     def _set_pass2_flags(
-        self, layers: nn.ModuleList, active: bool
+        self,
+        layers: nn.ModuleList,
+        active: bool,
+        compact_idx: torch.Tensor | None = None,
     ) -> None:
         for idx in range(self.start_layer, self.end_layer):
             layer = layers[idx]
             layer._loop_pass2_active = active
+            layer._loop_pass2_skip_gdp = active and self.cfg.skip_gdp
             attn = getattr(layer, "self_attn", None)
             if attn is not None and hasattr(attn, "attn") and hasattr(attn, "indexer"):
                 attn._loop_pass2_readonly_kv = active
@@ -640,12 +1075,30 @@ class Mistral5LoopCoreController(nn.Module):
                     )
                     else None
                 )
+                # W8-5 Stage-2 `Foil` Pass-2-only SparseMQA Q/O LoRAs:
+                # attached on Pass 2 (when registered), always reset to None
+                # in the `finally` (`active=False`) so Pass 1 is bit-exact.
+                key = str(idx)
+                attn._loop_pass2_q_lora = (
+                    self.attn_q_loras[key]
+                    if (active and key in self.attn_q_loras)
+                    else None
+                )
+                attn._loop_pass2_o_lora = (
+                    self.attn_o_loras[key]
+                    if (active and key in self.attn_o_loras)
+                    else None
+                )
             mlp = getattr(layer, "mlp", None)
             if mlp is not None and hasattr(mlp, "experts"):
                 mlp._loop_pass2_active = active
                 mlp._loop_pass2_moe_spec = active and self.cfg.moe_spec_gpu_only
                 mlp._loop_pass2_allow_vault = active and self.cfg.moe_spec_allow_vault
                 mlp._loop_pass2_top_k = self.cfg.pass2_top_k if active else None
+                # W8-5 Design C1 compact-gather: `None` whenever Pass-2 flags
+                # are cleared (`finally`), so GDP mixing is never contaminated
+                # and the lossless path never enters the compact MoE branch.
+                mlp._loop_pass2_compact_idx = compact_idx if active else None
                 key = str(idx)
                 mlp._loop_pass2_router_bias = (
                     self.router_biases[key]
@@ -683,6 +1136,7 @@ class Mistral5LoopCoreController(nn.Module):
         pass1_exit_streams: torch.Tensor,
         pass1_next_block_input: Any,
         pass1_mid_streams: torch.Tensor | None = None,
+        pass1_saved_states: dict[int, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, Any]:
         """Execute state-safe Pass-2 (..Pass-R) over `start_layer..end_layer-1`.
 
@@ -704,24 +1158,67 @@ class Mistral5LoopCoreController(nn.Module):
                 self.record_halt_prob(pass1_exit_streams)
         else:
             self.total_decode_calls += 1
+            # Eager [THINK]-phase gate (skipped during CUDA graph capture where
+            # 2-graph dispatch selects graph_pass1 vs graph_pass2 at replay
+            # time, exactly like the conditional halting gate right below).
+            if self.cfg.think_only and not self._think_phase_active and not (
+                pass1_exit_streams.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                return pass1_exit_streams, pass1_next_block_input
             # Eager conditional halting gate (skipped during CUDA graph capture
             # where 2-graph conditional dispatch selects graph_pass1 vs graph_pass2).
             if self.cfg.conditional and not (
                 pass1_exit_streams.is_cuda
                 and torch.cuda.is_current_stream_capturing()
             ):
-                probs = self.halting_router(
-                    pass1_exit_streams, self.num_residual_streams
-                )
+                probs = self._compute_halt_score(pass1_exit_streams)
                 prob_max = float(probs.max().item())
                 if not self._update_hysteresis(prob_max):
                     return pass1_exit_streams, pass1_next_block_input
             self.total_pass2_runs += 1
 
+        saved_map: dict[int, torch.Tensor] = (
+            dict(pass1_saved_states) if pass1_saved_states is not None else {}
+        )
+        if pass1_mid_streams is not None and self.midpoint_layer not in saved_map:
+            saved_map[self.midpoint_layer] = pass1_mid_streams
+
         cur_s = pass1_exit_streams
-        snaps = self._snapshot_core_gdp(layers)
+        # W8-5 Skip-GDP: GDP sublayers do not run on Pass 2, so there is
+        # nothing to snapshot/restore (drops the index_select/index_copy_
+        # state ops from the Pass-2 graph entirely).
+        snaps = [] if self.cfg.skip_gdp else self._snapshot_core_gdp(layers)
+        # W8-5 Design C1 (`M_p2=k` Static Compact-Gather): ONLY activate on
+        # Skip-GDP Pass 2 — GDP recurrent state is never re-run and Core
+        # SparseMQA layers are read-only KV, so all M tokens are mutually
+        # independent and the `k` selected tokens never contaminate GDP
+        # mixing. `num_tokens > k` keeps `torch.topk` valid and the returned
+        # `[k]` index tensor shape static (CUDA-graph safe, zero host sync).
+        compact_scores: torch.Tensor | None = None
+        compact_idx: torch.Tensor | None = None
+        # `win` narrows the top-k candidate pool to the first `win` tokens
+        # (default `num_tokens`); indices returned by `topk` stay in `[0, win)`.
+        win = (
+            min(num_tokens, self.cfg.pass2_compact_window)
+            if self.cfg.pass2_compact_window > 0
+            else num_tokens
+        )
+        if (
+            self.cfg.pass2_compact_k > 0
+            and self.cfg.skip_gdp
+            and num_tokens > self.cfg.pass2_compact_k
+            and win >= self.cfg.pass2_compact_k
+        ):
+            compact_scores = self._compute_halt_score(pass1_exit_streams)
+            compact_idx = torch.topk(
+                compact_scores[:win],
+                k=self.cfg.pass2_compact_k,
+                dim=0,
+                sorted=False,
+            ).indices
         try:
-            self._set_pass2_flags(layers, True)
+            self._set_pass2_flags(layers, True, compact_idx=compact_idx)
             for _ in range(1, self.cfg.num_passes):
                 if self.cfg.mode == "gated":
                     h = self.input_gate(
@@ -745,16 +1242,25 @@ class Mistral5LoopCoreController(nn.Module):
                             )
                             # Recompute next layer's input_reads from adapted h.
                             loop_block_input = None
-                    if (
-                        self.cfg.mode == "gated"
-                        and idx == self.midpoint_layer
-                        and pass1_mid_streams is not None
-                    ):
-                        h = self.loop_res(
-                            h, pass1_mid_streams, self.num_residual_streams
-                        )
-                        # Recompute L21's input_reads from updated h.
-                        loop_block_input = None
+                        if (
+                            self.cfg.cross_pass_mode == "depth_attn"
+                            and key in self.depth_attn_mixers
+                            and idx in saved_map
+                        ):
+                            h = self.depth_attn_mixers[key](
+                                h, saved_map[idx], self.num_residual_streams
+                            )
+                            loop_block_input = None
+                        elif (
+                            self.loop_res is not None
+                            and idx == self.midpoint_layer
+                            and idx in saved_map
+                        ):
+                            h = self.loop_res(
+                                h, saved_map[idx], self.num_residual_streams
+                            )
+                            # Recompute L21's input_reads from updated h.
+                            loop_block_input = None
                 cur_s = h
         finally:
             self._set_pass2_flags(layers, False)
@@ -764,6 +1270,17 @@ class Mistral5LoopCoreController(nn.Module):
             merged = self.output_gate(
                 pass1_exit_streams, cur_s, self.num_residual_streams
             )
+            if self.cfg.loop_cd_omega > 0.0:
+                m_f = merged.unflatten(-1, (self.num_residual_streams, -1)).float()
+                p1_f = pass1_exit_streams.unflatten(
+                    -1, (self.num_residual_streams, -1)
+                ).float()
+                cd = m_f + self.cfg.loop_cd_omega * (m_f - p1_f)
+                merged = (
+                    _rms_match_f32(cd, m_f)
+                    .flatten(-2)
+                    .to(pass1_exit_streams.dtype)
+                )
         else:
             alpha = self.cfg.rys_alpha
             if alpha <= 0.0:
@@ -775,6 +1292,18 @@ class Mistral5LoopCoreController(nn.Module):
                     (1.0 - alpha) * pass1_exit_streams.float()
                     + alpha * cur_s.float()
                 ).to(pass1_exit_streams.dtype)
+
+        if compact_idx is not None:
+            # W8-5 Compact-Gather merge: the `k` selected tokens keep their
+            # fresh Pass-2 streams (reverted to bit-exact Pass-1 when gated
+            # off by `pass2_compact_gate`); every other token keeps its
+            # 100% bit-exact Pass-1 streams. `record_halt_prob` (when
+            # `cfg.conditional`) has already run above on `pass1_exit_streams`.
+            keep = torch.zeros(num_tokens, dtype=torch.bool, device=merged.device)
+            keep.scatter_(0, compact_idx, True)
+            if self.cfg.pass2_compact_gate and compact_scores is not None:
+                keep = keep & (compact_scores >= self.cfg.halt_threshold)
+            merged = torch.where(keep.unsqueeze(-1), merged, pass1_exit_streams)
 
         # Reset block_input=None so Coda's first layer (L26) recomputes its
         # wide-residual readout from the merged Pass-2 residual streams.

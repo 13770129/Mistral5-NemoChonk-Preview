@@ -271,6 +271,65 @@ def _latent_down(
     return out
 
 
+def _is_row_selectable_activation(
+    x: torch.Tensor | QuantizedActivation,
+) -> bool:
+    """Whether `x` can be safely row-gathered via `index_select`.
+
+    Plain tensors are always row-selectable. `QuantizedActivation` is only
+    safe when its scale travels with the rows: either a per-tensor scalar
+    scale, or a row-major `[M, ...]` scale on a non-MXFP8 layout. Swizzled
+    (1D 128-row-padded) MXFP8 scales emitted by the fused wide-read kernel
+    cannot be row-selected — gathering them would pair token `i`'s FP8 data
+    with the wrong row's exponents.
+    """
+    if not isinstance(x, QuantizedActivation):
+        return True
+    scale = x.scale
+    if scale.dim() == 0:
+        return True
+    return (
+        x.scale_layout is None
+        and scale.dim() >= 1
+        and scale.shape[0] == x.data.shape[0]
+        and x.quant_key != kMxfp8Dynamic
+    )
+
+
+def _select_activation_rows(
+    x: torch.Tensor | QuantizedActivation, idx: torch.Tensor
+) -> torch.Tensor | QuantizedActivation:
+    """Row-gather activations for the W8-5 Pass-2 compact-gather path
+    (only the `k` selected tokens of an `M`-token decode batch), preserving
+    `QuantizedActivation` metadata (per-row scales gather with the data).
+    Swizzled/non-row-major scales (e.g. 1D-padded `kMxfp8Dynamic` scales from
+    the fused wide-read kernel) cannot be gathered row-safely and raise."""
+    if isinstance(x, QuantizedActivation):
+        scale = x.scale
+        if scale.dim() == 0:
+            pass
+        elif (
+            x.scale_layout is None
+            and scale.shape[0] == x.data.shape[0]
+            and x.quant_key != kMxfp8Dynamic
+        ):
+            scale = scale.index_select(0, idx)
+        else:
+            raise ValueError(
+                "Cannot row-select QuantizedActivation with "
+                "non-row-major/swizzled scale"
+            )
+        return QuantizedActivation(
+            data=x.data.index_select(0, idx),
+            scale=scale,
+            orig_dtype=x.orig_dtype,
+            orig_shape=torch.Size((idx.shape[0], *x.orig_shape[1:])),
+            quant_key=x.quant_key,
+            scale_layout=x.scale_layout,
+        )
+    return x.index_select(0, idx)
+
+
 def _latent_up(lin: nn.Module, x: torch.Tensor) -> torch.Tensor:
     df12 = getattr(lin, "_df12_weight", None)
     if df12 is not None:
@@ -362,6 +421,9 @@ class MistralLatentMoE(nn.Module):
         self._loop_pass2_moe_spec: bool = False
         self._loop_pass2_allow_vault: bool = False
         self._loop_pass2_top_k: int | None = None
+        # W8-5 Design C1 compact-gather: set by the loop core only on
+        # Skip-GDP Pass 2 (see `Mistral5LoopCoreController._set_pass2_flags`).
+        self._loop_pass2_compact_idx: torch.Tensor | None = None
         if scoring_func == "sigmoid":
             score_bias = None
             base_routing = partial(
@@ -790,6 +852,65 @@ class MistralLatentMoE(nn.Module):
         routed_output = self.routed_expert_norm(routed_output)
         return _latent_up(self.routed_expert_up_proj, routed_output)
 
+    def _forward_plain(
+        self,
+        ffn_input: torch.Tensor | QuantizedActivation,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+        scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Plain (non-early, non-SP) routed+shared forward on the given rows."""
+        if down_proj_input is router_input and self._can_sm86_prologue(router_input):
+            fused = self._sm86_prologue(router_input)
+            if fused is not None:
+                routed_input, router_logits = fused
+            else:
+                router_logits = _router_logits(self.gate, router_input)
+                routed_input = _latent_down(self.routed_expert_down_proj, router_input)
+        else:
+            router_logits = _router_logits(self.gate, router_input)
+            routed_input = _latent_down(self.routed_expert_down_proj, down_proj_input)
+        if getattr(self, "_loop_pass2_active", False):
+            from vllm.models.mistral.mistral5.nvidia.loop_core import (
+                apply_loop_pass2_moe_spec,
+            )
+
+            router_logits = apply_loop_pass2_moe_spec(router_logits, self)
+        routed_output = self.experts(routed_input, router_logits)
+        routed_output = self._apply_routed_epilogue(routed_output, scatter)
+        shared_output = self._run_shared_experts(ffn_input)
+        return routed_output, shared_output
+
+    def _forward_compact_gather(
+        self,
+        ffn_input: torch.Tensor | QuantizedActivation,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+        compact_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """W8-5 Design C1 (`M_p2=k` Static Compact-Gather): run the routed
+        AND shared experts on ONLY the `k` selected Pass-2 tokens, scattering
+        their outputs back into zero-filled `[M, H]` tensors. Unselected rows
+        stay exactly zero — `run_pass2` reverts those tokens to their
+        bit-exact Pass-1 streams at the merge, so the MoE streams only the
+        experts the `k` rows actually hit (~2.5x-3.5x less MoE HBM bandwidth
+        at `k in {1, 2}` on M=4 MTP-3 decode). All ops are shape-static and
+        host-sync-free (CUDA-graph capture safe)."""
+        orig_m = router_input.shape[0]
+        router_c = router_input.index_select(0, compact_idx)
+        down_c = (
+            router_c
+            if down_proj_input is router_input
+            else _select_activation_rows(down_proj_input, compact_idx)
+        )
+        ffn_c = _select_activation_rows(ffn_input, compact_idx)
+        routed_c, shared_c = self._forward_plain(ffn_c, router_c, down_c)
+        routed_out = routed_c.new_zeros((orig_m, *routed_c.shape[1:]))
+        shared_out = shared_c.new_zeros((orig_m, *shared_c.shape[1:]))
+        routed_out.index_copy_(0, compact_idx, routed_c)
+        shared_out.index_copy_(0, compact_idx, shared_c)
+        return routed_out, shared_out
+
     def forward(
         self,
         ffn_input: torch.Tensor | QuantizedActivation,
@@ -800,6 +921,25 @@ class MistralLatentMoE(nn.Module):
         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # W8-5 Design C1 compact-gather: check `_loop_pass2_active` FIRST so
+        # the lossless Pass-1 path never even touches `_loop_pass2_compact_idx`.
+        if getattr(self, "_loop_pass2_active", False):
+            compact_idx = getattr(self, "_loop_pass2_compact_idx", None)
+            if (
+                compact_idx is not None
+                and early_routed is None
+                and scatter is None
+                and gather_routed is None
+                and router_input.shape[0] > compact_idx.shape[0]
+                # Swizzled/non-row-major scales cannot be row-gathered safely;
+                # fall back to the plain (full-M) path rather than pairing token
+                # `i`'s FP8 data with the wrong row's exponents.
+                and _is_row_selectable_activation(ffn_input)
+                and _is_row_selectable_activation(down_proj_input)
+            ):
+                return self._forward_compact_gather(
+                    ffn_input, router_input, down_proj_input, compact_idx
+                )
         if early_routed is not None:
             shared_output = self._run_shared_experts(ffn_input)
             routed_input, router_logits = early_routed
@@ -813,30 +953,14 @@ class MistralLatentMoE(nn.Module):
             router_logits = local_router_logits(self.gate, router_input)
             routed_input = _latent_down(self.routed_expert_down_proj, down_proj_input)
             routed_input = gather_routed(routed_input)
-        else:
-            if down_proj_input is router_input and self._can_sm86_prologue(
-                router_input
-            ):
-                fused = self._sm86_prologue(router_input)
-                if fused is not None:
-                    routed_input, router_logits = fused
-                else:
-                    router_logits = _router_logits(self.gate, router_input)
-                    routed_input = _latent_down(
-                        self.routed_expert_down_proj, router_input
-                    )
-            else:
-                router_logits = _router_logits(self.gate, router_input)
-                routed_input = _latent_down(
-                    self.routed_expert_down_proj, down_proj_input
+            if getattr(self, "_loop_pass2_active", False):
+                from vllm.models.mistral.mistral5.nvidia.loop_core import (
+                    apply_loop_pass2_moe_spec,
                 )
-        if getattr(self, "_loop_pass2_active", False):
-            from vllm.models.mistral.mistral5.nvidia.loop_core import (
-                apply_loop_pass2_moe_spec,
-            )
 
-            router_logits = apply_loop_pass2_moe_spec(router_logits, self)
-        routed_output = self.experts(routed_input, router_logits)
-        routed_output = self._apply_routed_epilogue(routed_output, scatter)
-        shared_output = self._run_shared_experts(ffn_input)
-        return routed_output, shared_output
+                router_logits = apply_loop_pass2_moe_spec(router_logits, self)
+            routed_output = self.experts(routed_input, router_logits)
+            routed_output = self._apply_routed_epilogue(routed_output, scatter)
+            shared_output = self._run_shared_experts(ffn_input)
+            return routed_output, shared_output
+        return self._forward_plain(ffn_input, router_input, down_proj_input, scatter)

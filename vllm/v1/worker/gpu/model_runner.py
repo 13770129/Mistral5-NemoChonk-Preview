@@ -1448,6 +1448,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # from the slot index.
         for req_id in sorted(finished_req_ids):
             self._remove_request(req_id)
+        lc = self._get_loop_core_think_ref()
+        if lc is not None and finished_req_ids:
+            lc.on_finished_reqs(finished_req_ids)
+
+    def _get_loop_core_think_ref(self):
+        ref = getattr(self, "_loop_core_think_ref", False)
+        if ref is not False:
+            return ref
+        model = getattr(self, "model", None)
+        if model is None:
+            return None
+        lm = getattr(model, "language_model", None)
+        lc = None
+        for obj in (
+            model,
+            getattr(model, "model", None),
+            lm,
+            getattr(lm, "model", None),
+        ):
+            cand = getattr(obj, "_loop_core", None)
+            if cand is not None:
+                lc = cand
+                break
+        if lc is not None and getattr(getattr(lc, "cfg", None), "think_only", False):
+            self._loop_core_think_ref = lc
+            return lc
+        self._loop_core_think_ref = None
+        return None
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None:
@@ -1483,6 +1511,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
+            lc = self._get_loop_core_think_ref()
+            if lc is not None:
+                lc.init_new_req_think(req_id, new_req_data.prefill_token_ids)
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
 
@@ -2461,6 +2492,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
+        lc_think = self._get_loop_core_think_ref()
+        if lc_think is not None:
+            lc_think.sync_active_reqs(input_batch.req_ids)
+
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2679,6 +2714,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
             self._get_num_drafted_and_verified(input_batch)
         )
+        lc_think = self._get_loop_core_think_ref()
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2691,6 +2727,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            on_sampled_tokens=(
+                lc_think.observe_sampled_tokens if lc_think is not None else None
+            ),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
