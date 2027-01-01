@@ -362,10 +362,27 @@ class Mistral5MTPModel(nn.Module):
             }
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
+        # W8-5 Feature B: `WideMTPInputBridge` + its GPU scalar active flag,
+        # attached by `Mistral5LoopCoreController.attach_mtp_model`. Both stay
+        # None when looping is disabled -> single `is not None` check per
+        # forward (zero overhead when LOOP_CORE=0 or mtp_bridge_rank=0).
+        # W8-6 P1-3: non-owning references (`object.__setattr__`) so the
+        # bridge never lands in `_modules` / `state_dict()`.
+        object.__setattr__(self, "_loop_mtp_bridge", None)
+        object.__setattr__(self, "_loop_mtp_bridge_flag", None)
+        # W8-6 P1-2: the bridge applies to draft step 0 (`_prefill`) ONLY.
+        # `on_prefill_begin` arms it, `on_prefill_end` /
+        # `on_kv_only_prefill_end` disarm it so autoregressive draft steps
+        # 1..K-1 stay bit-exact (bridge op completely absent).
+        self._loop_mtp_bridge_step0_active: bool = True
 
     def set_skip_topk(self, skip: bool) -> None:
         for layer in self.layers.values():
             layer.self_attn.skip_topk = skip
+
+    def set_loop_mtp_bridge_step0(self, active: bool) -> None:
+        """Scope the `WideMTPInputBridge` to draft step 0 only."""
+        self._loop_mtp_bridge_step0_active = bool(active)
 
     def set_kv_only_last_token_indices(
         self, indices: torch.Tensor | None
@@ -407,6 +424,15 @@ class Mistral5MTPModel(nn.Module):
         del positions
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
+        # W8-5 Feature B: bridge the target hidden states into the draft with
+        # a low-rank FP32 delta, gated by the GPU scalar flag (exact 0.0 on
+        # Pass 1 -> bit-exact identity, CUDA-graph safe in a single graph).
+        # W8-6 P1-2: only on draft step 0 (`_prefill`) — steps 1..K-1 take
+        # the bit-exact passthrough (no bridge op at all).
+        if self._loop_mtp_bridge is not None and self._loop_mtp_bridge_step0_active:
+            hidden_states = self._loop_mtp_bridge(
+                hidden_states, self._loop_mtp_bridge_flag
+            )
         if self.norm_e is not None:
             assert self.norm_h is not None
             inputs_embeds = self.norm_e(inputs_embeds)
@@ -572,6 +598,10 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         self, indices: torch.Tensor | None
     ) -> None:
         self.model.set_kv_only_last_token_indices(indices)
+
+    def set_loop_mtp_bridge_step0(self, active: bool) -> None:
+        """Forward the step-0-only bridge scope to the inner model."""
+        self.model.set_loop_mtp_bridge_step0(active)
 
     def _int4_draft_expected_n(self, int4_w) -> int | None:
         """Return `expected_n` iff `int4_w` can legally serve draft logits.

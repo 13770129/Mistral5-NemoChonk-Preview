@@ -125,6 +125,22 @@ class LoopCoreConfig:
     # disabled (default); 0.0 ms on Pass 1, `<0.05 ms/rd` on Pass 2,
     # bit-exact Step-0 identity (`w_up` zero-initialized).
     attn_lora_rank: int = 0
+    # W8-5 Feature A (#3): per-request loop served-alias opt-in. Comma-separated
+    # request-model aliases (`VLLM_MISTRAL5_LOOP_MODEL_NAMES`) that opt in to
+    # Pass-2 looping via `extra_args["loop_core_enabled"]`. Empty tuple = the
+    # legacy unconditional behavior (every request loops when the core runs).
+    loop_model_names: tuple[str, ...] = ()
+    # W8-5 Feature B (#2): `WideMTPInputBridge` rank (`r=32`, `<1M` FP32
+    # params, bit-exact Step-0 identity). `0` = disabled (default).
+    mtp_bridge_rank: int = 0
+    # W8-5 Feature B (#2): `DLoop` (arXiv:2610.07659) MTP-confidence predictive
+    # dispatch threshold in `[0.0, 1.0]`; `0.0` = disabled (default).
+    dloop_tau: float = 0.0
+
+    @property
+    def per_request_opt_in(self) -> bool:
+        """True when per-request loop served aliases are configured."""
+        return bool(self.loop_model_names)
 
     @classmethod
     def from_env(cls, num_layers: int) -> LoopCoreConfig:
@@ -194,6 +210,14 @@ class LoopCoreConfig:
         loop_cd_omega = max(
             0.0, min(1.0, _env_float("VLLM_MISTRAL5_LOOP_CD_OMEGA", 0.0))
         )
+        raw_loop_names = os.getenv("VLLM_MISTRAL5_LOOP_MODEL_NAMES", "").strip()
+        loop_model_names = tuple(
+            name.strip() for name in raw_loop_names.split(",") if name.strip()
+        )
+        mtp_bridge_rank = max(0, _env_int("VLLM_MISTRAL5_LOOP_MTP_BRIDGE_RANK", 0))
+        dloop_tau = max(
+            0.0, min(1.0, _env_float("VLLM_MISTRAL5_LOOP_DLOOP_TAU", 0.0))
+        )
         return cls(
             enabled=True,
             mode=mode,
@@ -231,6 +255,9 @@ class LoopCoreConfig:
             ),
             pass2_compact_gate=_env_flag("VLLM_MISTRAL5_LOOP_PASS2_COMPACT_GATE", "1"),
             attn_lora_rank=max(0, _env_int("VLLM_MISTRAL5_LOOP_ATTN_LORA_RANK", 0)),
+            loop_model_names=loop_model_names,
+            mtp_bridge_rank=mtp_bridge_rank,
+            dloop_tau=dloop_tau,
         )
 
 
@@ -276,6 +303,35 @@ def compute_wide_stream_syndrome(
     u = xf * torch.rsqrt(xf.pow(2).sum(dim=-1, keepdim=True) + eps)
     mean_u = u.mean(dim=-2)
     return (1.0 - mean_u.pow(2).sum(dim=-1)).clamp(0.0, 1.0)
+
+
+class WideMTPInputBridge(nn.Module):
+    """W8-5 Feature B: low-rank FP32 `WideMTPInputBridge` (`r=32`, `<1M` params).
+
+    Learns a residual delta on the MTP draft model's input hidden states,
+    active only on Pass-2 rounds via a GPU scalar `active_flag`:
+
+    - `w_up` is zero-initialized -> bit-exact Step-0 identity.
+    - `active_flag` (shape `[1]`, GPU tensor) multiplies the delta so a
+      SINGLE captured MTP CUDA graph stays 100% graph-safe on Pass 1
+      (exact `0.0` delta) and Pass 2 (active) with NO second MTP graph.
+    """
+
+    def __init__(self, hidden_size: int, rank: int = 32) -> None:
+        super().__init__()
+        self.w_down = nn.Linear(hidden_size, rank, bias=True, dtype=torch.float32)
+        self.w_up = nn.Linear(rank, hidden_size, bias=False, dtype=torch.float32)
+        nn.init.normal_(self.w_down.weight, std=0.02)
+        nn.init.zeros_(self.w_down.bias)
+        nn.init.zeros_(self.w_up.weight)
+
+    def forward(
+        self, hidden_states: torch.Tensor, active_flag: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        delta = self.w_up(F.silu(self.w_down(_rms_norm_f32(hidden_states))))
+        if active_flag is not None:
+            delta = delta * active_flag.to(delta.dtype)
+        return (hidden_states.float() + delta).to(hidden_states.dtype)
 
 
 class WideRMSInputGate(nn.Module):
@@ -585,6 +641,14 @@ class Mistral5LoopCoreController(nn.Module):
         self.halting_router = WideLearnedHaltingRouter(
             hidden_size, hidden_dim=cfg.halting_hidden
         )
+        # W8-5 Feature B: `WideMTPInputBridge` (`r=32`, `<1M` FP32 params).
+        # Saved/loaded automatically by `save_adapters`/`load_adapters`; the
+        # zero-init `w_up` keeps the Step-0 draft bit-exact.
+        self.mtp_bridge: WideMTPInputBridge | None = None
+        if cfg.mtp_bridge_rank > 0:
+            self.mtp_bridge = WideMTPInputBridge(
+                hidden_size, rank=cfg.mtp_bridge_rank
+            )
         if device is not None:
             self.to(device)
 
@@ -614,6 +678,24 @@ class Mistral5LoopCoreController(nn.Module):
         # [THINK]-only phase gating state (CPU-only, zero GPU sync).
         self._req_in_think: dict[str, bool] = {}
         self._think_phase_active: bool = not cfg.think_only
+        # W8-5 Feature A: per-request loop opt-in state (CPU-only bookkeeping;
+        # `_req_loop_active` gates Pass 2 for the WHOLE batch).
+        self._req_loop_enabled: dict[str, bool] = {}
+        self._req_loop_active: bool = not cfg.per_request_opt_in
+        self._last_replay_was_pass2: bool = False
+        # W8-5 Feature B: last async MTP step-0 confidence (`DLoop` dispatch).
+        self._last_mtp_conf: float = 1.0
+        # W8-5 Feature B: non-persistent GPU scalar gating the MTP bridge
+        # delta (0.0 = Pass 1 -> exact 0.0 delta; 1.0 = Pass 2 -> active).
+        # 100% CUDA-graph safe inside a single MTP graph, zero host sync.
+        if self.mtp_bridge is not None:
+            self.register_buffer(
+                "_mtp_bridge_flag",
+                torch.zeros(1, dtype=torch.float32, device=param_dev),
+                persistent=False,
+            )
+        else:
+            self._mtp_bridge_flag = None
         # Counters for live telemetry / diagnostics.
         self.total_decode_calls: int = 0
         self.total_pass2_runs: int = 0
@@ -626,7 +708,8 @@ class Mistral5LoopCoreController(nn.Module):
             "(cp=%s/%s) input_gate=%s passes=%d decode_only=%s moe_spec=%s "
             "pass2_topk=%s reuse_topk=%s conditional=%s halt_mode=%s "
             "think_only=%s cd_omega=%.2f adapter_rank=%d router_bias=%s "
-            "skip_gdp=%s compact_k=%d compact_win=%d compact_gate=%s attn_lora=%d",
+            "skip_gdp=%s compact_k=%d compact_win=%d compact_gate=%s attn_lora=%d "
+            "loop_models=%s mtp_bridge_rank=%d dloop_tau=%.2f",
             cfg.mode,
             cfg.start_layer,
             cfg.end_layer - 1,
@@ -649,6 +732,9 @@ class Mistral5LoopCoreController(nn.Module):
             cfg.pass2_compact_window,
             cfg.pass2_compact_gate,
             cfg.attn_lora_rank,
+            list(cfg.loop_model_names),
+            cfg.mtp_bridge_rank,
+            cfg.dloop_tau,
         )
 
     def load_adapters(self, path: str) -> None:
@@ -818,6 +904,48 @@ class Mistral5LoopCoreController(nn.Module):
         p_max = self._compute_halt_score(exit_streams).max()
         self._halt_prob_gpu.copy_(p_max.reshape(1))
 
+    def observe_mtp_confidence(self, conf: float) -> None:
+        """`DLoop`: store the latest async MTP step-0 confidence in `[0, 1]`."""
+        self._last_mtp_conf = max(0.0, min(1.0, float(conf)))
+
+    def set_mtp_bridge_active(self, active: bool) -> None:
+        """Update the CUDA-graph-safe GPU scalar bridge flag.
+
+        No-op when the bridge is disabled; never mutates the flag inside a
+        CUDA-graph capture stream (host-side `fill_` only runs at eager /
+        replay time — the captured graph reads whatever the persistent
+        4-byte buffer holds when it is replayed).
+        """
+        if self.mtp_bridge is None or self._mtp_bridge_flag is None:
+            return
+        if (
+            self._mtp_bridge_flag.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        self._mtp_bridge_flag.fill_(1.0 if active else 0.0)
+
+    def attach_mtp_model(self, mtp_model: nn.Module | None) -> None:
+        """Attach the bridge + flag onto `Mistral5MTPModel` (idempotent)."""
+        if self.mtp_bridge is None or mtp_model is None:
+            return
+        inner = getattr(mtp_model, "model", None)
+        if inner is None:
+            return
+        # Idempotent on BOTH attributes: a re-attach after `ctrl` moved or
+        # `_mtp_bridge_flag` was (re)allocated must refresh the flag ref.
+        if (
+            getattr(inner, "_loop_mtp_bridge", None) is self.mtp_bridge
+            and getattr(inner, "_loop_mtp_bridge_flag", None)
+            is self._mtp_bridge_flag
+        ):
+            return
+        # `object.__setattr__` keeps the bridge OUT of `inner._modules` so it
+        # never shows up in `named_modules()` / `named_parameters()` /
+        # `state_dict()` (non-owning, shared-with-controller reference).
+        object.__setattr__(inner, "_loop_mtp_bridge", self.mtp_bridge)
+        object.__setattr__(inner, "_loop_mtp_bridge_flag", self._mtp_bridge_flag)
+
     def init_new_req_think(
         self, req_id: str, prompt_token_ids: list[int] | Any
     ) -> None:
@@ -837,6 +965,33 @@ class Mistral5LoopCoreController(nn.Module):
                     break
         self._req_in_think[req_id] = in_think
 
+    def init_new_req(
+        self,
+        req_id: str,
+        prompt_token_ids: list[int] | Any,
+        extra_args: dict[str, Any] | None = None,
+    ) -> None:
+        """Track per-request loop opt-in + `[THINK]` init for a new request.
+
+        Backward compatible: when `per_request_opt_in` is off (default) every
+        request loops unless an explicit `loop_core_enabled=False` override
+        is present in `extra_args`.
+        """
+        if self.cfg.per_request_opt_in:
+            enabled = (
+                bool(extra_args.get("loop_core_enabled", False))
+                if isinstance(extra_args, dict)
+                else False
+            )
+        else:
+            enabled = (
+                bool(extra_args.get("loop_core_enabled", True))
+                if isinstance(extra_args, dict)
+                else True
+            )
+        self._req_loop_enabled[req_id] = enabled
+        self.init_new_req_think(req_id, prompt_token_ids)
+
     def observe_sampled_tokens(
         self, req_ids: list[str], sampled_token_ids: list[list[int]]
     ) -> None:
@@ -855,19 +1010,33 @@ class Mistral5LoopCoreController(nn.Module):
             self._req_in_think[rid] = state
 
     def on_finished_reqs(self, finished_req_ids: Any) -> None:
-        if not self.cfg.think_only or not finished_req_ids:
+        if not finished_req_ids:
             return
         for rid in finished_req_ids:
             self._req_in_think.pop(rid, None)
+            self._req_loop_enabled.pop(rid, None)
 
     def sync_active_reqs(self, active_req_ids: list[str]) -> None:
         """Set batch-level `_think_phase_active` before FULL graph replay."""
-        if not self.cfg.think_only:
-            self._think_phase_active = True
-            return
-        self._think_phase_active = any(
-            self._req_in_think.get(rid, False) for rid in active_req_ids
-        )
+        # Only loop-enabled requests may ever drive Pass 2: a lossless
+        # request stuck in `[THINK]` NEVER triggers a replay. Unconditional
+        # so an explicit `extra_args={"loop_core_enabled": False}` override
+        # is honored in EVERY mode (conditional-only and unconditional too).
+        loop_rids = [
+            rid
+            for rid in active_req_ids
+            if self._req_loop_enabled.get(rid, not self.cfg.per_request_opt_in)
+        ]
+        if self.cfg.per_request_opt_in:
+            self._req_loop_active = bool(loop_rids)
+        else:
+            self._req_loop_active = bool(loop_rids) if active_req_ids else True
+        if self.cfg.think_only:
+            self._think_phase_active = any(
+                self._req_in_think.get(rid, False) for rid in loop_rids
+            )
+        else:
+            self._think_phase_active = self._req_loop_active
 
     def observe_prefill_exit(self, last_token_streams: torch.Tensor) -> None:
         """Seed conditional 2-graph dispatch from the final prefill token's L25
@@ -905,17 +1074,44 @@ class Mistral5LoopCoreController(nn.Module):
                 self._halt_d2h_pending = False
                 self._update_hysteresis(prob)
         self.total_decode_calls += 1
+        # W8-5 Feature A: per-request opt-in gate (BEFORE conditional / think
+        # checks) — with zero loop-enabled requests in the batch, Pass 2 must
+        # never replay, and a lossless request in `[THINK]` never triggers it.
+        if not self._req_loop_active:
+            self._cond_active = False
+            self._cond_sticky_left = 0
+            self._last_replay_was_pass2 = False
+            self.set_mtp_bridge_active(False)
+            return False
         if self.cfg.think_only and not self._think_phase_active:
             self._cond_active = False
             self._cond_sticky_left = 0
+            self._last_replay_was_pass2 = False
+            self.set_mtp_bridge_active(False)
             return False
+        # W8-5 Feature B `DLoop` (arXiv:2610.07659) predictive dispatch: a low
+        # async MTP step-0 confidence predicts a bad draft, so proactively arm
+        # Pass 2 for this round — zero extra GPU kernels, zero host sync.
+        if (
+            self.cfg.conditional
+            and self.cfg.dloop_tau > 0.0
+            and (1.0 - self._last_mtp_conf) >= self.cfg.dloop_tau
+        ):
+            self._cond_active = True
+            self._cond_sticky_left = max(
+                self._cond_sticky_left, self.cfg.min_loop_rounds
+            )
         if not self.cfg.conditional:
             # Unconditional looping (e.g. `think_only=True, conditional=False`):
             # [THINK] rounds always replay `graph_pass2` via 2-graph dispatch.
             self.total_pass2_runs += 1
+            self._last_replay_was_pass2 = True
+            self.set_mtp_bridge_active(True)
             return True
         if self._cond_active:
             self.total_pass2_runs += 1
+        self._last_replay_was_pass2 = self._cond_active
+        self.set_mtp_bridge_active(self._last_replay_was_pass2)
         return self._cond_active
 
     def enqueue_halt_d2h(self, *, force: bool = False) -> None:
@@ -1145,12 +1341,14 @@ class Mistral5LoopCoreController(nn.Module):
         """
         num_tokens = positions.shape[-1]
         if not self.should_loop_batch(num_tokens):
+            self.set_mtp_bridge_active(False)
             return pass1_exit_streams, pass1_next_block_input
 
         # 2-graph conditional dispatch modes (used during FULL graph capture).
         if self._force_pass2_mode == "pass1":
             if self.cfg.conditional:
                 self.record_halt_prob(pass1_exit_streams)
+            self.set_mtp_bridge_active(False)
             return pass1_exit_streams, pass1_next_block_input
 
         if self._force_pass2_mode == "pass2":
@@ -1158,13 +1356,25 @@ class Mistral5LoopCoreController(nn.Module):
                 self.record_halt_prob(pass1_exit_streams)
         else:
             self.total_decode_calls += 1
+            capturing = (
+                pass1_exit_streams.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+            )
+            # Eager per-request opt-in gate: a batch with zero loop-enabled
+            # requests never re-runs the Core (skipped during CUDA graph
+            # capture where 2-graph replay dispatch decides instead).
+            if not self._req_loop_active and not capturing:
+                self.set_mtp_bridge_active(False)
+                return pass1_exit_streams, pass1_next_block_input
             # Eager [THINK]-phase gate (skipped during CUDA graph capture where
             # 2-graph dispatch selects graph_pass1 vs graph_pass2 at replay
             # time, exactly like the conditional halting gate right below).
-            if self.cfg.think_only and not self._think_phase_active and not (
-                pass1_exit_streams.is_cuda
-                and torch.cuda.is_current_stream_capturing()
+            if (
+                self.cfg.think_only
+                and not self._think_phase_active
+                and not capturing
             ):
+                self.set_mtp_bridge_active(False)
                 return pass1_exit_streams, pass1_next_block_input
             # Eager conditional halting gate (skipped during CUDA graph capture
             # where 2-graph conditional dispatch selects graph_pass1 vs graph_pass2).
@@ -1175,9 +1385,14 @@ class Mistral5LoopCoreController(nn.Module):
                 probs = self._compute_halt_score(pass1_exit_streams)
                 prob_max = float(probs.max().item())
                 if not self._update_hysteresis(prob_max):
+                    self.set_mtp_bridge_active(False)
                     return pass1_exit_streams, pass1_next_block_input
             self.total_pass2_runs += 1
 
+        # Pass 2 actually executes from here on: arm the MTP bridge flag so
+        # the next draft step-0 applies the learned delta (no-op during CUDA
+        # graph capture — the graph reads the buffer at replay time).
+        self.set_mtp_bridge_active(True)
         saved_map: dict[int, torch.Tensor] = (
             dict(pass1_saved_states) if pass1_saved_states is not None else {}
         )

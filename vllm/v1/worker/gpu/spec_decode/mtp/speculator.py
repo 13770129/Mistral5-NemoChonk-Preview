@@ -262,10 +262,28 @@ class MTPSpeculator(TargetDependentARSpeculator):
         self._ema_last_k: int = self._cur_mtp_steps
         self._is_step0_prefill = False
         self._step0_conf_ema = 1.0
+        # W8-5 Feature B (`DLoop`): the async step-0 confidence ring is ONLY
+        # allocated when loop-core DLoop predictive dispatch is active (i.e.
+        # `VLLM_MISTRAL5_LOOP_CORE=1` AND `VLLM_MISTRAL5_LOOP_DLOOP_TAU > 0`),
+        # so the lossless production default (`LOOP_CORE=0`) pays ZERO extra
+        # D2H stream / ring buffers / copy kernels.
+        try:
+            _dloop_tau = float(
+                os.environ.get("VLLM_MISTRAL5_LOOP_DLOOP_TAU", "0") or 0.0
+            )
+        except ValueError:
+            _dloop_tau = 0.0
+        self._dloop_conf_enabled = (
+            os.environ.get("VLLM_MISTRAL5_LOOP_CORE", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            and _dloop_tau > 0.0
+        )
+        self._last_step0_conf: float = 1.0
         self._early_exit_enabled = self.early_exit_tau > 0.0
         if (
             (self.adaptive_mtp and self.mtp_max_steps > self.mtp_min_steps)
             or self._early_exit_enabled
+            or self._dloop_conf_enabled
         ):
             self._d2h_stream = new_d2h_stream(device)
             self._acc_ring_gpu = [
@@ -320,8 +338,18 @@ class MTPSpeculator(TargetDependentARSpeculator):
         )
 
     def on_kv_only_prefill_end(self, num_reqs: int) -> None:
-        del num_reqs
         self._is_step0_prefill = False
+        # W8-6 P1-2: disarm the loop-core MTP input bridge — the kv-only
+        # prefill ran as draft step 0; autoregressive steps 1..K-1 (when the
+        # unified graph falls back to `full_branch`) must stay bridge-free.
+        if hasattr(self.model, "set_loop_mtp_bridge_step0"):
+            self.model.set_loop_mtp_bridge_step0(False)
+        # W8-6 P2-1: the suffix MTP bypass skips `sample_draft` (and with it
+        # the `step0_max_prob` update), so a stale LOW confidence from an
+        # earlier round could spuriously trigger `DLoop` Pass-2. An exact
+        # suffix match IS a perfect draft -> confidence exactly 1.0.
+        if self._dloop_conf_enabled and self.step0_max_prob is not None:
+            self.step0_max_prob[:num_reqs].fill_(1.0)
 
     def _prepare_unified_graph_predicates(
         self, num_reqs: int, num_speculative_tokens: int
@@ -404,6 +432,11 @@ class MTPSpeculator(TargetDependentARSpeculator):
 
     def on_prefill_begin(self, num_reqs: int) -> None:
         self._is_step0_prefill = True
+        # W8-6 P1-2: arm the loop-core MTP input bridge for draft step 0
+        # (host-side bool, CUDA-graph capture safe — the bridge op is baked
+        # into the captured `_prefill` region only).
+        if hasattr(self.model, "set_loop_mtp_bridge_step0"):
+            self.model.set_loop_mtp_bridge_step0(True)
         # Step 0 computes its own top-k. Unconditional, so a step that died
         # midway cannot leave reuse mode on.
         if self.share_mtp_topk_indices:
@@ -411,6 +444,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
 
     def on_prefill_end(self, num_reqs: int) -> None:
         self._is_step0_prefill = False
+        # W8-6 P1-2: disarm the bridge BEFORE autoregressive draft steps
+        # 1..K-1 (eager AND captured) so those steps never run the bridge op.
+        if hasattr(self.model, "set_loop_mtp_bridge_step0"):
+            self.model.set_loop_mtp_bridge_step0(False)
         # Step 0 (prefill) wrote topk indices for every query token in the
         # multi-token batch. Compact them down to each request's last token so
         # steps 1+ can reuse them from the shared buffer.
@@ -443,9 +480,13 @@ class MTPSpeculator(TargetDependentARSpeculator):
             return
         idx = self._acc_ring_idx
         if self._acc_ring_pending[idx] and self._acc_ring_events[idx].query():
-            if self._early_exit_enabled:
+            if self._early_exit_enabled or self._dloop_conf_enabled:
                 c = float(self._conf_ring_cpu[idx][0].item())
-                self._step0_conf_ema = 0.7 * self._step0_conf_ema + 0.3 * c
+                # `DLoop` reads the RAW latest confidence; early-exit keeps
+                # its own EMA smoothing on top.
+                self._last_step0_conf = c
+                if self._early_exit_enabled:
+                    self._step0_conf_ema = 0.7 * self._step0_conf_ema + 0.3 * c
             if self.adaptive_mtp and self.mtp_max_steps > self.mtp_min_steps:
                 acc = int(self._acc_ring_cpu[idx][0].item())
                 drafted = int(self._acc_ring_cpu[idx][1].item())
@@ -462,7 +503,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
             self._acc_ring_cpu[idx].copy_(
                 self._acc_ring_gpu[idx], non_blocking=True
             )
-            if self._early_exit_enabled:
+            if self._early_exit_enabled or self._dloop_conf_enabled:
                 conf = self.step0_max_prob[: input_batch.num_reqs].mean()
                 self._conf_ring_gpu[idx][0] = conf
                 self._conf_ring_cpu[idx].copy_(
@@ -528,6 +569,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
     def reset_state(self):
         super().reset_state()
         self._step0_conf_ema = 1.0
+        self._last_step0_conf = 1.0
         self._ema_last_ts = None
         if self.suffix_speculator is not None:
             self.suffix_speculator.reset_state()

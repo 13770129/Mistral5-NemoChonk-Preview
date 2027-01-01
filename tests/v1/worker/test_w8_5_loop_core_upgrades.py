@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import inspect
+import os
 import re
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -24,6 +26,7 @@ from vllm.models.mistral.mistral5.nvidia.loop_core import (
     Mistral5LoopCoreController,
     Pass2LinearLoRA,
     WideDepthAttnResMixer,
+    WideMTPInputBridge,
     WideRMSInputGate,
     compute_wide_stream_syndrome,
 )
@@ -40,6 +43,7 @@ from vllm.models.mistral.mistral5.nvidia.wide_residual import (
 from vllm.models.mistral.mistral5.nvidia.wide_residual import (
     wide_reads as _raw_wide_reads,
 )
+from vllm.sampling_params import BeamSearchParams, SamplingParams
 
 
 class _DummyLayer(nn.Module):
@@ -703,6 +707,7 @@ def _cudagraph_cond_loop_flag(loop_core) -> bool:
         and (
             getattr(getattr(loop_core, "cfg", None), "conditional", False)
             or getattr(getattr(loop_core, "cfg", None), "think_only", False)
+            or getattr(getattr(loop_core, "cfg", None), "per_request_opt_in", False)
         )
     )
 
@@ -1436,3 +1441,1208 @@ def test_w8_5_pass2_compact_window_restricts_candidates() -> None:
     assert layers_tiny[16].mlp.seen_rows == [4]
     assert layers_tiny[16].mlp.seen_compact_idx == [None]
     assert torch.isfinite(merged_tiny).all()
+
+
+# ---------------------------------------------------------------------------
+# W8-5 Feature A (#3): per-request loop served alias
+# (`VLLM_MISTRAL5_LOOP_MODEL_NAMES`) + comma-separated freeweights base aliases
+# ---------------------------------------------------------------------------
+
+
+def test_w8_5_freeweights_base_model_names_parsing(monkeypatch) -> None:
+    from vllm.models.mistral.mistral5.nvidia.freeweights import (
+        get_freeweights_base_model_name,
+        get_freeweights_base_model_names,
+    )
+
+    monkeypatch.setenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "mistral-5-nano")
+    # Legacy single-name getter intact.
+    assert get_freeweights_base_model_name() == "mistral-5-nano"
+    assert get_freeweights_base_model_names() == ("mistral-5-nano",)
+
+    monkeypatch.setenv(
+        "VLLM_FREEWEIGHTS_BASE_MODEL_NAME",
+        " mistral-5-nano , mistral-5-nano-loop ,,",
+    )
+    assert get_freeweights_base_model_names() == (
+        "mistral-5-nano",
+        "mistral-5-nano-loop",
+    )
+    # Legacy getter returns the raw (stripped) env for the multi-alias case.
+    assert get_freeweights_base_model_name() == (
+        "mistral-5-nano , mistral-5-nano-loop ,,"
+    )
+
+    monkeypatch.setenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "")
+    assert get_freeweights_base_model_names() == ()
+    monkeypatch.setenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", " , , ")
+    assert get_freeweights_base_model_names() == ()
+
+
+def test_w8_5_freeweights_routing_multi_alias(monkeypatch) -> None:
+    serving_mod = pytest.importorskip("vllm.entrypoints.serve.engine.serving")
+    base_serving = serving_mod.BaseServing
+    monkeypatch.setenv(
+        "VLLM_FREEWEIGHTS_BASE_MODEL_NAME",
+        "mistral-5-nano,mistral-5-nano-loop",
+    )
+    # BOTH base aliases route to strength-0.0 freeweights + cache salt.
+    for alias in ("mistral-5-nano", "mistral-5-nano-loop"):
+        sp = SamplingParams(max_tokens=4)
+        engine_input: dict = {"cache_salt": "pre"}
+        base_serving._apply_freeweights_model_routing(
+            None, alias, engine_input, sp
+        )
+        assert sp.extra_args["freeweights_strength"] == 0.0
+        assert engine_input["cache_salt"] == "pre|__fw_base__"
+
+    # Uncensored aliases keep their own (uncensored) freeweights: no
+    # strength-0.0 override and no cache-salt isolation.
+    for alias in ("mistral-5-nano-uncensored", "mistral-5-nano-uncensored-loop"):
+        sp = SamplingParams(max_tokens=4)
+        engine_input = {"cache_salt": "pre"}
+        base_serving._apply_freeweights_model_routing(
+            None, alias, engine_input, sp
+        )
+        assert "freeweights_strength" not in (sp.extra_args or {})
+        assert engine_input["cache_salt"] == "pre"
+
+    # Single-name env preserved EXACT legacy behavior (incl. no-salt seed).
+    monkeypatch.setenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "mistral-5-nano")
+    sp = SamplingParams(max_tokens=4)
+    engine_input = {}
+    base_serving._apply_freeweights_model_routing(
+        None, "mistral-5-nano", engine_input, sp
+    )
+    assert engine_input["cache_salt"] == "__fw_base__"
+    sp = SamplingParams(max_tokens=4)
+    engine_input = {}
+    base_serving._apply_freeweights_model_routing(
+        None, "mistral-5-nano-loop", engine_input, sp
+    )
+    assert "freeweights_strength" not in (sp.extra_args or {})
+    assert "cache_salt" not in engine_input
+
+
+def test_w8_5_loop_core_model_routing(monkeypatch) -> None:
+    serving_mod = pytest.importorskip("vllm.entrypoints.serve.engine.serving")
+    base_serving = serving_mod.BaseServing
+    routing = base_serving._apply_loop_core_model_routing
+
+    # Feature off (default): SamplingParams untouched, nothing added.
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_MODEL_NAMES", raising=False)
+    sp = SamplingParams(max_tokens=4)
+    routing(None, "mistral-5-nano-loop", sp)
+    assert sp.extra_args is None
+
+    monkeypatch.setenv(
+        "VLLM_MISTRAL5_LOOP_MODEL_NAMES",
+        " mistral-5-nano-loop , mistral-5-nano-uncensored-loop ",
+    )
+    # Loop alias -> opt-in True.
+    sp = SamplingParams(max_tokens=4)
+    routing(None, "mistral-5-nano-loop", sp)
+    assert sp.extra_args["loop_core_enabled"] is True
+    # Lossless base alias -> opt-in False.
+    sp = SamplingParams(max_tokens=4)
+    routing(None, "mistral-5-nano", sp)
+    assert sp.extra_args["loop_core_enabled"] is False
+    # Uncensored lossless alias -> opt-in False as well.
+    sp = SamplingParams(max_tokens=4)
+    routing(None, "mistral-5-nano-uncensored", sp)
+    assert sp.extra_args["loop_core_enabled"] is False
+    # Uncensored LOOP alias -> opt-in True.
+    sp = SamplingParams(max_tokens=4)
+    routing(None, "mistral-5-nano-uncensored-loop", sp)
+    assert sp.extra_args["loop_core_enabled"] is True
+
+    # Explicit caller override in extra_args is ALWAYS respected.
+    sp = SamplingParams(max_tokens=4, extra_args={"loop_core_enabled": True})
+    routing(None, "mistral-5-nano", sp)
+    assert sp.extra_args["loop_core_enabled"] is True
+    sp = SamplingParams(max_tokens=4, extra_args={"loop_core_enabled": False})
+    routing(None, "mistral-5-nano-loop", sp)
+    assert sp.extra_args["loop_core_enabled"] is False
+
+    # Beam search params (non-SamplingParams) pass through untouched.
+    beam = BeamSearchParams(beam_width=1, max_tokens=4)
+    routing(None, "mistral-5-nano-loop", beam)
+    assert not hasattr(beam, "extra_args") or getattr(beam, "extra_args", None) is None
+
+    # NO cache_salt is ever added by loop routing: prefill KV cache stays
+    # 100% bit-exact shared between looped and unlooped aliases.
+    import inspect as _inspect
+
+    routing_src = _inspect.getsource(routing)
+    routing_code = routing_src.split('"""')[-1]
+    assert "cache_salt" not in routing_code
+    assert "engine_input" not in _inspect.signature(routing).parameters
+
+
+# ---------------------------------------------------------------------------
+# W8-5 Feature A/B: LoopCoreConfig parsing for the three new env vars
+# ---------------------------------------------------------------------------
+
+
+def test_w8_5_loop_core_config_new_env_parsing(monkeypatch) -> None:
+    new_vars = (
+        "VLLM_MISTRAL5_LOOP_MODEL_NAMES",
+        "VLLM_MISTRAL5_LOOP_MTP_BRIDGE_RANK",
+        "VLLM_MISTRAL5_LOOP_DLOOP_TAU",
+    )
+    for var in new_vars:
+        monkeypatch.delenv(var, raising=False)
+
+    # LOOP_CORE=0 -> all defaults regardless.
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_CORE", "0")
+    cfg_off = LoopCoreConfig.from_env(40)
+    assert cfg_off.enabled is False
+    assert cfg_off.loop_model_names == ()
+    assert cfg_off.mtp_bridge_rank == 0
+    assert cfg_off.dloop_tau == 0.0
+    assert cfg_off.per_request_opt_in is False
+
+    # LOOP_CORE=1 with nothing set -> defaults (feature off).
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_CORE", "1")
+    cfg = LoopCoreConfig.from_env(40)
+    assert cfg.enabled is True
+    assert cfg.loop_model_names == () and cfg.per_request_opt_in is False
+    assert cfg.mtp_bridge_rank == 0 and cfg.dloop_tau == 0.0
+
+    # Comma-separated, stripped, empty tokens ignored.
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MODEL_NAMES", " a-loop , b-loop ,, ")
+    assert LoopCoreConfig.from_env(40).loop_model_names == ("a-loop", "b-loop")
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MODEL_NAMES", "x-loop")
+    assert LoopCoreConfig.from_env(40).per_request_opt_in is True
+
+    # Bridge rank: int >= 0, negatives & garbage clamp to 0.
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MTP_BRIDGE_RANK", "32")
+    assert LoopCoreConfig.from_env(40).mtp_bridge_rank == 32
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MTP_BRIDGE_RANK", "-3")
+    assert LoopCoreConfig.from_env(40).mtp_bridge_rank == 0
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MTP_BRIDGE_RANK", "notanint")
+    assert LoopCoreConfig.from_env(40).mtp_bridge_rank == 0
+
+    # DLoop tau: clamped into [0, 1]; garbage -> 0.0 (disabled).
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_DLOOP_TAU", "0.45")
+    assert LoopCoreConfig.from_env(40).dloop_tau == pytest.approx(0.45)
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_DLOOP_TAU", "1.5")
+    assert LoopCoreConfig.from_env(40).dloop_tau == 1.0
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_DLOOP_TAU", "-0.2")
+    assert LoopCoreConfig.from_env(40).dloop_tau == 0.0
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_DLOOP_TAU", "garbage")
+    assert LoopCoreConfig.from_env(40).dloop_tau == 0.0
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_DLOOP_TAU", "")
+    assert LoopCoreConfig.from_env(40).dloop_tau == 0.0
+
+
+# ---------------------------------------------------------------------------
+# W8-5 Feature A: per-request opt-in request lifecycle
+# ---------------------------------------------------------------------------
+
+
+def _make_optin_controller(
+    *,
+    think_only: bool = True,
+    conditional: bool = True,
+    mtp_bridge_rank: int = 8,
+    dloop_tau: float = 0.0,
+) -> Mistral5LoopCoreController:
+    cfg = LoopCoreConfig(
+        enabled=True,
+        mode="gated",
+        start_layer=16,
+        end_layer=20,
+        midpoint_layer=18,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        input_gate_mode="rms_skip",
+        decode_only=True,
+        max_decode_tokens=8,
+        conditional=conditional,
+        think_only=think_only,
+        loop_model_names=("mistral-5-nano-loop",),
+        mtp_bridge_rank=mtp_bridge_rank,
+        dloop_tau=dloop_tau,
+        halt_threshold=0.9,
+        halt_threshold_off=0.8,
+        min_loop_rounds=2,
+    )
+    return Mistral5LoopCoreController(cfg, hidden_size=32, num_residual_streams=3)
+
+
+def test_w8_5_per_request_opt_in_lifecycle_mixed_batch() -> None:
+    """Mixed batch: a LOSSLESS request stuck in `[THINK]` must NEVER trigger
+    Pass 2; only a loop-enabled request in `[THINK]` may."""
+    ctrl = _make_optin_controller()
+    assert ctrl.cfg.per_request_opt_in is True
+    assert ctrl._req_loop_active is False
+    assert float(ctrl._mtp_bridge_flag[0]) == 0.0
+
+    # Lossless req whose prompt ends INSIDE an unclosed [THINK]; loop req
+    # with a plain prompt.
+    ctrl.init_new_req("loss", [1, 34, 2], {"loop_core_enabled": False})
+    ctrl.init_new_req("loop", [1, 2], {"loop_core_enabled": True})
+    assert ctrl._req_loop_enabled == {"loss": False, "loop": True}
+    assert ctrl._req_in_think == {"loss": True, "loop": False}
+
+    # (a) Mixed batch, loop req OUTSIDE [THINK] -> Pass 2 NEVER replays,
+    #     even though the lossless req is in [THINK] and the halting router
+    #     is fully armed.
+    ctrl._cond_active = True
+    ctrl._cond_sticky_left = 2
+    ctrl.sync_active_reqs(["loss", "loop"])
+    assert ctrl._req_loop_active is True
+    assert ctrl._think_phase_active is False
+    assert ctrl.decide_next_pass2() is False
+    assert float(ctrl._mtp_bridge_flag[0]) == 0.0
+
+    # (b) Loop req enters [THINK] -> Pass 2 replays + bridge flag flips on.
+    ctrl._cond_active = True
+    ctrl._cond_sticky_left = 2
+    ctrl.observe_sampled_tokens(["loop"], [[10, 34, 20]])
+    ctrl.sync_active_reqs(["loss", "loop"])
+    assert ctrl._think_phase_active is True
+    assert ctrl.decide_next_pass2() is True
+    assert ctrl._last_replay_was_pass2 is True
+    assert float(ctrl._mtp_bridge_flag[0]) == 1.0
+
+    # (c) Lossless-only batch -> always False, gate fully reset.
+    ctrl.on_finished_reqs({"loop"})
+    assert "loop" not in ctrl._req_loop_enabled
+    assert "loop" not in ctrl._req_in_think
+    ctrl.sync_active_reqs(["loss"])
+    assert ctrl._req_loop_active is False
+    ctrl._cond_active = True
+    ctrl._cond_sticky_left = 2
+    assert ctrl.decide_next_pass2() is False
+    assert ctrl._cond_active is False and ctrl._cond_sticky_left == 0
+    assert ctrl._last_replay_was_pass2 is False
+    assert float(ctrl._mtp_bridge_flag[0]) == 0.0
+
+    # (d) Batch fully drained -> gate stays closed until sync says otherwise.
+    ctrl.on_finished_reqs({"loss"})
+    assert ctrl._req_loop_enabled == {}
+    ctrl.sync_active_reqs([])
+    assert ctrl._req_loop_active is False
+
+
+def test_w8_5_per_request_opt_in_run_pass2_gate() -> None:
+    """Eager `run_pass2` returns 100% bit-exact Pass-1 streams for a
+    lossless-only batch and re-runs the Core once a loop req is active."""
+    ctrl = _make_optin_controller(think_only=False, conditional=False)
+    with torch.no_grad():
+        ctrl.output_gate.w_up.weight.fill_(0.05)
+    layers = nn.ModuleList([_DummyLayer() for _ in range(20)])
+    positions = torch.arange(2, dtype=torch.long)
+    entry = torch.randn(2, 3 * 32, dtype=torch.bfloat16)
+    exit_p1 = torch.randn(2, 3 * 32, dtype=torch.bfloat16)
+
+    # Lossless-only batch: gate closed -> bit-exact Pass-1 passthrough.
+    ctrl.init_new_req("loss", [1], None)
+    ctrl.sync_active_reqs(["loss"])
+    assert ctrl._req_loop_active is False
+    merged, next_in = ctrl.run_pass2(layers, positions, entry, exit_p1, None)
+    assert torch.equal(merged, exit_p1)
+    assert next_in is None
+
+    # One loop-enabled req in the batch -> the Core actually re-runs.
+    ctrl.init_new_req("loop", [1], {"loop_core_enabled": True})
+    ctrl.sync_active_reqs(["loss", "loop"])
+    assert ctrl._req_loop_active is True
+    merged2, _ = ctrl.run_pass2(layers, positions, entry, exit_p1, None)
+    assert not torch.equal(merged2, exit_p1)
+    assert torch.isfinite(merged2).all()
+
+
+def test_w8_5_init_new_req_backward_compat_defaults() -> None:
+    """Without `loop_model_names`, `init_new_req` keeps the legacy behavior:
+    every request loops unless explicitly overridden via extra_args."""
+    cfg = LoopCoreConfig(
+        enabled=True,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        input_gate_mode="rms_skip",
+    )
+    assert cfg.per_request_opt_in is False
+    ctrl = Mistral5LoopCoreController(cfg, hidden_size=32, num_residual_streams=3)
+    assert ctrl._req_loop_active is True
+
+    # No extra_args -> loop enabled (legacy default).
+    ctrl.init_new_req("a", [1], None)
+    assert ctrl._req_loop_enabled["a"] is True
+    # Explicit override respected even in legacy mode.
+    ctrl.init_new_req("b", [1], {"loop_core_enabled": False})
+    assert ctrl._req_loop_enabled["b"] is False
+    ctrl.init_new_req("c", [1], {"loop_core_enabled": True})
+    assert ctrl._req_loop_enabled["c"] is True
+
+    # Empty sync keeps legacy `True` semantics (never gates an empty engine).
+    ctrl.sync_active_reqs([])
+    assert ctrl._req_loop_active is True
+    assert ctrl._think_phase_active is True
+    # Unconditional looping still replays every round.
+    assert ctrl.decide_next_pass2() is True
+
+    # `init_new_req` keeps the backward-compatible signature and delegates
+    # [THINK] init to `init_new_req_think`.
+    sig = inspect.signature(Mistral5LoopCoreController.init_new_req)
+    assert list(sig.parameters) == [
+        "self",
+        "req_id",
+        "prompt_token_ids",
+        "extra_args",
+    ]
+    assert sig.parameters["extra_args"].default is None
+    think_cfg = LoopCoreConfig(
+        enabled=True,
+        think_only=True,
+        adapter_rank=0,
+        router_bias_enabled=False,
+    )
+    think_ctrl = Mistral5LoopCoreController(
+        think_cfg, hidden_size=32, num_residual_streams=3
+    )
+    think_ctrl.init_new_req("t", [1, 34], None)
+    assert think_ctrl._req_in_think["t"] is True
+    assert think_ctrl._req_loop_enabled["t"] is True
+
+
+# ---------------------------------------------------------------------------
+# W8-5 Feature B: `WideMTPInputBridge` (r=32, <1M params)
+# ---------------------------------------------------------------------------
+
+
+def test_w8_5_wide_mtp_bridge_identity_grad_and_flag_gate() -> None:
+    torch.manual_seed(7)
+    bridge = WideMTPInputBridge(hidden_size=32, rank=8)
+    assert bridge.w_down.weight.shape == (8, 32)
+    assert bridge.w_up.weight.shape == (32, 8)
+    assert bridge.w_down.weight.dtype == torch.float32
+    assert bridge.w_up.weight.dtype == torch.float32
+    # Step-0: w_down random, w_up EXACTLY zero -> bit-exact identity.
+    assert bridge.w_down.weight.abs().sum() > 0
+    assert torch.equal(bridge.w_up.weight, torch.zeros_like(bridge.w_up.weight))
+    h = torch.randn(4, 32, dtype=torch.bfloat16)
+    assert torch.equal(bridge(h, torch.zeros(1)), h)
+    assert torch.equal(bridge(h, None), h)
+
+    # Non-zero Step-0 gradient flows through w_up (w_down gets exactly zero).
+    hf = torch.randn(4, 32, dtype=torch.float32).requires_grad_(True)
+    bridge(hf, torch.ones(1)).sum().backward()
+    assert bridge.w_up.weight.grad is not None
+    assert bridge.w_up.weight.grad.abs().sum() > 0
+    assert bridge.w_down.weight.grad is not None
+    assert torch.equal(
+        bridge.w_down.weight.grad, torch.zeros_like(bridge.w_down.weight.grad)
+    )
+
+    # Opened weights + active_flag=0.0 -> STILL bit-exact input (the flag
+    # multiplies the delta to exactly 0.0 -> CUDA-graph safe Pass 1).
+    with torch.no_grad():
+        bridge.w_up.weight.normal_(std=0.05)
+        bridge.w_down.weight.normal_(std=0.02)
+    out0 = bridge(h, torch.zeros(1))
+    assert torch.equal(out0, h)
+
+    # active_flag=1.0 -> learned delta applied; identical to flag=None.
+    out1 = bridge(h, torch.ones(1))
+    assert not torch.equal(out1, h)
+    assert torch.equal(out1, bridge(h, None))
+    assert out1.dtype == h.dtype
+
+    # Exotic flag shapes ([1] GPU-style scalar) broadcast cleanly.
+    assert torch.equal(bridge(h, torch.tensor([1.0])), out1)
+
+
+class _InnerMTPStub(nn.Module):
+    """`Mistral5MTPModel`-like stand-in exposing the bridge slots."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._loop_mtp_bridge: nn.Module | None = None
+        self._loop_mtp_bridge_flag: torch.Tensor | None = None
+
+
+def test_w8_5_mtp_bridge_attach_and_adapter_roundtrip(tmp_path) -> None:
+    cfg = LoopCoreConfig(
+        enabled=True,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        mtp_bridge_rank=16,
+    )
+    ctrl = Mistral5LoopCoreController(cfg, hidden_size=32, num_residual_streams=3)
+    assert isinstance(ctrl.mtp_bridge, WideMTPInputBridge)
+    assert ctrl.mtp_bridge.w_up.weight.shape == (32, 16)
+    # Bridge weights ARE persisted; the runtime flag buffer is NOT.
+    state_keys = set(ctrl.state_dict().keys())
+    assert any("mtp_bridge" in k for k in state_keys)
+    assert not any("mtp_bridge_flag" in k for k in state_keys)
+
+    inner = _InnerMTPStub()
+    mtp_model = SimpleNamespace(model=inner)
+    ctrl.attach_mtp_model(mtp_model)
+    assert inner._loop_mtp_bridge is ctrl.mtp_bridge
+    assert inner._loop_mtp_bridge_flag is ctrl._mtp_bridge_flag
+    # Idempotent re-attach.
+    ctrl.attach_mtp_model(mtp_model)
+    assert inner._loop_mtp_bridge is ctrl.mtp_bridge
+    # Guards: None model / missing `.model` attr are clean no-ops.
+    ctrl.attach_mtp_model(None)
+    ctrl.attach_mtp_model(SimpleNamespace())
+    assert inner._loop_mtp_bridge is ctrl.mtp_bridge
+
+    # Runtime flag updates (never during capture — host-side only).
+    ctrl.set_mtp_bridge_active(True)
+    assert float(ctrl._mtp_bridge_flag[0]) == 1.0
+    ctrl.set_mtp_bridge_active(False)
+    assert float(ctrl._mtp_bridge_flag[0]) == 0.0
+
+    # Disabled bridge: `set_mtp_bridge_active` must be a no-op, and the
+    # flag attribute stays absent.
+    off_cfg = LoopCoreConfig(
+        enabled=True, adapter_rank=0, router_bias_enabled=False
+    )
+    off_ctrl = Mistral5LoopCoreController(
+        off_cfg, hidden_size=32, num_residual_streams=3
+    )
+    assert off_ctrl.mtp_bridge is None
+    off_ctrl.set_mtp_bridge_active(True)  # must not raise
+    assert off_ctrl._mtp_bridge_flag is None
+
+    # save_adapters / load_adapters round-trip: missing=0, unexpected=0.
+    out_path = tmp_path / "mtp_bridge.safetensors"
+    ctrl.save_adapters(str(out_path))
+    from safetensors.torch import load_file
+
+    state = load_file(str(out_path))
+    assert any("mtp_bridge" in k for k in state)
+    ctrl2 = Mistral5LoopCoreController(cfg, hidden_size=32, num_residual_streams=3)
+    missing, unexpected = ctrl2.load_state_dict(state, strict=False)
+    assert len(missing) == 0
+    assert len(unexpected) == 0
+    for key in ctrl.state_dict():
+        assert torch.equal(ctrl.state_dict()[key], ctrl2.state_dict()[key])
+    # The reloaded bridge is still a distinct module with identical weights.
+    assert ctrl2.mtp_bridge is not None
+    assert torch.equal(
+        ctrl2.mtp_bridge.w_up.weight, ctrl.mtp_bridge.w_up.weight
+    )
+
+
+def test_w8_5_mtp_forward_bridge_hook_source() -> None:
+    """`Mistral5MTPModel.forward` must bridge hidden states BEFORE `norm_e`,
+    with a single `is not None` check (zero overhead when disabled)."""
+    mtp_mod = pytest.importorskip("vllm.models.mistral.mistral5.nvidia.mtp")
+    cls_src = inspect.getsource(mtp_mod.Mistral5MTPModel)
+    assert "_loop_mtp_bridge" in cls_src
+    assert "_loop_mtp_bridge_flag" in cls_src
+    fwd_src = inspect.getsource(mtp_mod.Mistral5MTPModel.forward)
+    guard = (
+        "if self._loop_mtp_bridge is not None "
+        "and self._loop_mtp_bridge_step0_active:"
+    )
+    if guard not in fwd_src:
+        # `forward` may itself be wrapped by a decorator -> fall back to the
+        # full class source for the ordering check.
+        fwd_src = cls_src
+    # W8-6 P1-2: the bridge guard ALSO checks the step-0-only scope flag.
+    assert guard in fwd_src
+    assert (
+        fwd_src.index("_loop_mtp_bridge")
+        < fwd_src.index("self.norm_e is not None")
+    ), "bridge must run BEFORE the norm_e block"
+
+
+# ---------------------------------------------------------------------------
+# W8-5 Feature B: `DLoop` MTP-confidence predictive dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_w8_5_dloop_predictive_dispatch() -> None:
+    def _make_cfg(tau: float) -> LoopCoreConfig:
+        return LoopCoreConfig(
+            enabled=True,
+            conditional=True,
+            dloop_tau=tau,
+            halt_threshold=0.9,
+            halt_threshold_off=0.8,
+            min_loop_rounds=2,
+            adapter_rank=0,
+            router_bias_enabled=False,
+            input_gate_mode="rms_skip",
+        )
+
+    ctrl = Mistral5LoopCoreController(
+        _make_cfg(0.45), hidden_size=32, num_residual_streams=3
+    )
+    assert ctrl._last_mtp_conf == 1.0
+
+    # High confidence 0.80 -> u_mtp = 0.20 < 0.45 -> NO trigger.
+    ctrl.observe_mtp_confidence(0.80)
+    assert ctrl._last_mtp_conf == pytest.approx(0.80)
+    assert ctrl.decide_next_pass2() is False
+    assert ctrl._cond_active is False
+
+    # Low confidence 0.40 -> u_mtp = 0.60 >= 0.45 -> IMMEDIATE Pass 2 with
+    # zero lag (no waiting for a halting score round trip).
+    ctrl.observe_mtp_confidence(0.40)
+    assert ctrl.decide_next_pass2() is True
+    assert ctrl._cond_active is True
+    assert ctrl._cond_sticky_left >= 2  # armed for >= min_loop_rounds
+    assert ctrl.total_pass2_runs == 1
+    # Stickiness keeps Pass 2 armed for the next rounds even at conf 1.0.
+    ctrl.observe_mtp_confidence(1.0)
+    assert ctrl.decide_next_pass2() is True
+
+    # Default dloop_tau=0.0 -> feature fully disabled: even conf 0.0 never
+    # proactively triggers.
+    ctrl_off = Mistral5LoopCoreController(
+        _make_cfg(0.0), hidden_size=32, num_residual_streams=3
+    )
+    ctrl_off.observe_mtp_confidence(0.10)
+    assert ctrl_off._last_mtp_conf == pytest.approx(0.10)
+    assert ctrl_off.decide_next_pass2() is False
+    assert ctrl_off._cond_active is False
+
+    # Confidence clamped into [0, 1].
+    ctrl.observe_mtp_confidence(5.0)
+    assert ctrl._last_mtp_conf == 1.0
+    ctrl.observe_mtp_confidence(-1.0)
+    assert ctrl._last_mtp_conf == 0.0
+
+    # `dloop_tau == 1.0` only fires on an (almost) zero-confidence draft.
+    ctrl_max = Mistral5LoopCoreController(
+        _make_cfg(1.0), hidden_size=32, num_residual_streams=3
+    )
+    ctrl_max.observe_mtp_confidence(0.01)
+    assert ctrl_max.decide_next_pass2() is False  # u=0.99 < 1.0
+    ctrl_max.observe_mtp_confidence(0.0)
+    assert ctrl_max.decide_next_pass2() is True  # u=1.0 >= 1.0
+
+
+# ---------------------------------------------------------------------------
+# W8-5 Feature A/B: integration wiring (cudagraph gate, runner refs, DLoop
+# speculator plumbing)
+# ---------------------------------------------------------------------------
+
+
+def test_w8_5_per_request_opt_in_cond_loop_capture_flag() -> None:
+    """`per_request_opt_in` triggers 2-graph capture; legacy configs and the
+    LOOP_CORE=0 path stay unchanged."""
+    cfg = LoopCoreConfig(
+        enabled=True,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        loop_model_names=("mistral-5-nano-loop",),
+    )
+    optin_ctrl = Mistral5LoopCoreController(
+        cfg, hidden_size=32, num_residual_streams=3
+    )
+    assert _cudagraph_cond_loop_flag(optin_ctrl) is True
+
+    legacy_cfg = LoopCoreConfig(
+        enabled=True, adapter_rank=0, router_bias_enabled=False
+    )
+    legacy_ctrl = Mistral5LoopCoreController(
+        legacy_cfg, hidden_size=32, num_residual_streams=3
+    )
+    assert _cudagraph_cond_loop_flag(legacy_ctrl) is False
+    assert _cudagraph_cond_loop_flag(None) is False
+
+    # The live cudagraph_utils gate must consider per-request opt-in too.
+    cudagraph_utils = pytest.importorskip("vllm.v1.worker.gpu.cudagraph_utils")
+    src = inspect.getsource(cudagraph_utils)
+    assert '"per_request_opt_in"' in src
+
+
+def test_w8_5_loop_core_think_ref_enabled_gate() -> None:
+    """`_get_loop_core_think_ref` returns ANY enabled loop core (per-request
+    opt-in AND think-only) and stays None when disabled -> zero overhead at
+    LOOP_CORE=0."""
+    mr_mod = pytest.importorskip("vllm.v1.worker.gpu.model_runner")
+
+    def _make_runner(loop_core) -> Any:
+        runner = object.__new__(mr_mod.GPUModelRunner)
+        runner._loop_core_think_ref = False  # unresolved sentinel
+        model = SimpleNamespace(_loop_core=loop_core)
+        runner.model = model
+        runner.speculator = None
+        return runner
+
+    enabled_cfg = LoopCoreConfig(
+        enabled=True,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        think_only=True,
+    )
+    lc = Mistral5LoopCoreController(
+        enabled_cfg, hidden_size=32, num_residual_streams=3
+    )
+    runner = _make_runner(lc)
+    assert runner._get_loop_core_think_ref() is lc
+
+    # Opt-in (non-think-only) enabled controller ALSO resolves now.
+    optin_cfg = LoopCoreConfig(
+        enabled=True,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        loop_model_names=("x-loop",),
+    )
+    lc2 = Mistral5LoopCoreController(
+        optin_cfg, hidden_size=32, num_residual_streams=3
+    )
+    runner2 = _make_runner(lc2)
+    assert runner2._get_loop_core_think_ref() is lc2
+
+    # Disabled core -> None (zero overhead on the lossless production path).
+    disabled = Mistral5LoopCoreController(
+        LoopCoreConfig(enabled=False), hidden_size=32, num_residual_streams=3
+    )
+    runner3 = _make_runner(disabled)
+    assert runner3._get_loop_core_think_ref() is None
+    # No loop core at all -> None.
+    runner4 = _make_runner(None)
+    assert runner4._get_loop_core_think_ref() is None
+
+
+def test_w8_5_runner_mtp_bridge_attach_fallback() -> None:
+    """The runner attaches the bridge lazily once the speculator model exists
+    (idempotent, deferred while `speculator.model` is still None)."""
+    mr_mod = pytest.importorskip("vllm.v1.worker.gpu.model_runner")
+    runner = object.__new__(mr_mod.GPUModelRunner)
+    cfg = LoopCoreConfig(
+        enabled=True,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        mtp_bridge_rank=8,
+    )
+    lc = Mistral5LoopCoreController(cfg, hidden_size=32, num_residual_streams=3)
+    runner._loop_core_think_ref = lc
+    inner = _InnerMTPStub()
+    runner.speculator = SimpleNamespace(model=SimpleNamespace(model=inner))
+
+    # Speculator not yet loaded -> deferred, no crash.
+    runner.speculator = SimpleNamespace(model=None)
+    runner._maybe_attach_loop_mtp_bridge(lc)
+    assert inner._loop_mtp_bridge is None
+    # Disabled bridge -> immediate no-op.
+    lc_off = Mistral5LoopCoreController(
+        LoopCoreConfig(enabled=True, adapter_rank=0, router_bias_enabled=False),
+        hidden_size=32,
+        num_residual_streams=3,
+    )
+    runner._maybe_attach_loop_mtp_bridge(lc_off)
+    # Loaded speculator -> attached exactly once.
+    runner.speculator = SimpleNamespace(model=SimpleNamespace(model=inner))
+    runner._maybe_attach_loop_mtp_bridge(lc)
+    assert inner._loop_mtp_bridge is lc.mtp_bridge
+    assert inner._loop_mtp_bridge_flag is lc._mtp_bridge_flag
+    assert lc._mtp_bridge_attached is True
+    # Re-resolution (cached ref path) does not re-attach.
+    runner._get_loop_core_think_ref()
+    assert inner._loop_mtp_bridge is lc.mtp_bridge
+
+
+def test_w8_5_speculator_and_runner_dloop_wiring_source(monkeypatch) -> None:
+    """DLoop plumbing exists AND is fully gated off at LOOP_CORE=0."""
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_CORE", "0")
+    spec_mod = pytest.importorskip(
+        "vllm.v1.worker.gpu.spec_decode.mtp.speculator"
+    )
+    init_src = inspect.getsource(spec_mod.MTPSpeculator.__init__)
+    # `_dloop_conf_enabled` must require BOTH LOOP_CORE=1 AND DLOOP_TAU>0,
+    # so the lossless production default allocates ZERO extra D2H state.
+    assert "_dloop_conf_enabled" in init_src
+    assert '"VLLM_MISTRAL5_LOOP_CORE"' in init_src
+    assert '"VLLM_MISTRAL5_LOOP_DLOOP_TAU"' in init_src
+    assert "_last_step0_conf" in init_src
+
+    # The async conf ring allocation + D2H copy honor the DLoop flag.
+    prep_src = inspect.getsource(spec_mod.MTPSpeculator.prepare_propose)
+    assert "self._dloop_conf_enabled" in prep_src
+    assert "self._last_step0_conf" in prep_src
+
+    # model_runner observes MTP confidence before `sync_active_reqs` and
+    # feeds `extra_args` into `init_new_req`.
+    import vllm.v1.worker.gpu.model_runner as mr_mod
+
+    mr_src = inspect.getsource(mr_mod)
+    assert "observe_mtp_confidence" in mr_src
+    assert "_last_step0_conf" in mr_src
+    assert "lc.init_new_req(" in mr_src
+    assert "loop_core_enabled" not in mr_src  # engine side only via extra_args
+    # `_get_loop_core_think_ref` gates on `enabled` (not `think_only`).
+    ref_src = inspect.getsource(mr_mod.GPUModelRunner._get_loop_core_think_ref)
+    assert '"enabled"' in ref_src
+    attach_src = inspect.getsource(
+        mr_mod.GPUModelRunner._maybe_attach_loop_mtp_bridge
+    )
+    assert "attach_mtp_model" in attach_src
+
+    # Base speculator produces step-0 confidence for DLoop too.
+    base_mod = pytest.importorskip("vllm.v1.worker.gpu.spec_decode.speculator")
+    base_src = inspect.getsource(base_mod)
+    assert "_dloop_conf_enabled" in base_src
+
+
+def test_w8_5_speculator_dloop_conf_flag_semantics(monkeypatch) -> None:
+    """Replay the exact `_dloop_conf_enabled` decision for both production
+    (off) and opt-in (on) environments."""
+    for loop_core, tau, expected in (
+        ("0", "0", False),  # production default: OFF
+        ("0", "0.45", False),  # LOOP_CORE=0 wins even with tau set
+        ("1", "0", False),  # tau=0 -> disabled
+        ("1", "0.45", True),  # full opt-in
+        ("true", "1.0", True),
+        ("1", "garbage", False),  # garbage tau -> disabled, no crash
+        ("1", "", False),  # empty tau -> disabled
+    ):
+        monkeypatch.setenv("VLLM_MISTRAL5_LOOP_CORE", loop_core)
+        monkeypatch.setenv("VLLM_MISTRAL5_LOOP_DLOOP_TAU", tau)
+        try:
+            raw_tau = float(os.environ.get("VLLM_MISTRAL5_LOOP_DLOOP_TAU", "0") or 0.0)
+        except ValueError:
+            raw_tau = 0.0
+        enabled = (
+            os.environ.get("VLLM_MISTRAL5_LOOP_CORE", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            and raw_tau > 0.0
+        )
+        assert enabled is expected, (loop_core, tau)
+
+
+# ---------------------------------------------------------------------------
+# W8-6 pre-commit AGY review (576b3217): P1-1 bridge-flag lifecycle,
+# P1-2 step-0-only bridge scoping, P1-3 non-owning attach, P1-4 unconditional
+# drain / opt-out honor, P2-1 kv-only confidence reset, P2-2 attach skip.
+# ---------------------------------------------------------------------------
+
+
+def _make_w86_controller(
+    *,
+    conditional: bool = False,
+    think_only: bool = False,
+    opt_in: bool = False,
+    mtp_bridge_rank: int = 8,
+    dloop_tau: float = 0.0,
+    decode_only: bool = False,
+    halt_mode: str = "syndrome",
+) -> Mistral5LoopCoreController:
+    cfg = LoopCoreConfig(
+        enabled=True,
+        mode="gated",
+        start_layer=16,
+        end_layer=20,
+        midpoint_layer=18,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        input_gate_mode="rms_skip",
+        decode_only=decode_only,
+        max_decode_tokens=8,
+        conditional=conditional,
+        think_only=think_only,
+        loop_model_names=("mistral-5-nano-loop",) if opt_in else (),
+        mtp_bridge_rank=mtp_bridge_rank,
+        dloop_tau=dloop_tau,
+        halt_mode=halt_mode,
+        halt_threshold=0.9,
+        halt_threshold_off=0.8,
+        min_loop_rounds=2,
+        think_start_token_id=34,
+        think_end_token_id=35,
+    )
+    return Mistral5LoopCoreController(cfg, hidden_size=32, num_residual_streams=3)
+
+
+def test_w8_6_dloop_gate_respects_loop_and_think_gates() -> None:
+    """P1-4 (`DLoop` ordering): a low MTP confidence must NEVER arm Pass 2
+    when the per-request loop gate OR the `[THINK]` gate is closed."""
+    ctrl = _make_w86_controller(
+        conditional=True, opt_in=True, dloop_tau=0.45
+    )
+    # Low confidence 0.1 -> u_mtp = 0.9 >= 0.45: DLoop WOULD arm...
+    ctrl.observe_mtp_confidence(0.1)
+    # (a) ...but a lossless-only batch keeps the loop gate shut.
+    ctrl.init_new_req("loss", [1], {"loop_core_enabled": False})
+    ctrl.sync_active_reqs(["loss"])
+    assert ctrl._req_loop_active is False
+    assert ctrl._think_phase_active is False
+    assert ctrl.decide_next_pass2() is False
+    assert ctrl._cond_active is False
+    assert ctrl._cond_sticky_left == 0
+    assert ctrl._last_replay_was_pass2 is False
+    assert float(ctrl._mtp_bridge_flag[0]) == 0.0
+
+    # (b) A loop-enabled batch with `think_only=True` but zero requests in
+    #     `[THINK]`: the think gate ALSO short-circuits BEFORE the DLoop arm.
+    ctrl2 = _make_w86_controller(
+        conditional=True, think_only=True, opt_in=True, dloop_tau=0.45
+    )
+    ctrl2.observe_mtp_confidence(0.1)
+    ctrl2.init_new_req("loop", [1], {"loop_core_enabled": True})
+    ctrl2.sync_active_reqs(["loop"])
+    assert ctrl2._req_loop_active is True
+    assert ctrl2._think_phase_active is False
+    assert ctrl2.decide_next_pass2() is False
+    assert ctrl2._cond_active is False
+    assert float(ctrl2._mtp_bridge_flag[0]) == 0.0
+
+    # Sanity: the same low confidence DOES arm once both gates are open.
+    ctrl2.observe_sampled_tokens(["loop"], [[10, 34, 20]])
+    ctrl2.sync_active_reqs(["loop"])
+    assert ctrl2._think_phase_active is True
+    assert ctrl2.decide_next_pass2() is True
+    assert float(ctrl2._mtp_bridge_flag[0]) == 1.0
+
+
+def test_w8_6_on_finished_reqs_drains_unconditionally() -> None:
+    """P1-4: `_req_loop_enabled` must drain in EVERY mode (no
+    `think_only or per_request_opt_in` early return), and
+    `sync_active_reqs` must honor an explicit `loop_core_enabled=False`
+    override in unconditional mode too."""
+    ctrl = _make_w86_controller()  # think_only=False, opt_in=False
+    assert ctrl.cfg.think_only is False
+    assert ctrl.cfg.per_request_opt_in is False
+    ctrl.init_new_req("a", [1], {"loop_core_enabled": False})
+    ctrl.init_new_req("b", [1], {"loop_core_enabled": True})
+    ctrl.init_new_req("c", [1], None)  # default -> loop-enabled
+    assert ctrl._req_loop_enabled == {"a": False, "b": True, "c": True}
+
+    # Explicit opt-out is honored in unconditional mode.
+    ctrl.sync_active_reqs(["a"])
+    assert ctrl._req_loop_active is False
+    assert ctrl._think_phase_active is False
+    # Unknown requests default to loop-enabled; the explicit opt-out keeps
+    # the gate shut even in a mixed batch.
+    ctrl.sync_active_reqs(["a", "b", "c"])
+    assert ctrl._req_loop_active is True
+    # Fully-drained batch -> `_req_loop_active` defaults back to
+    # `not per_request_opt_in` == True.
+    ctrl.sync_active_reqs([])
+    assert ctrl._req_loop_active is True
+
+    # Unconditional mode MUST drain finished requests too (the old
+    # `think_only or per_request_opt_in` early return leaked state).
+    ctrl.on_finished_reqs({"a"})
+    assert "a" not in ctrl._req_loop_enabled
+    ctrl.on_finished_reqs({"b", "c"})
+    assert ctrl._req_loop_enabled == {}
+    # Empty container -> clean no-op.
+    ctrl.on_finished_reqs(set())
+    ctrl.on_finished_reqs([])
+
+
+def test_w8_6_attach_mtp_model_non_owning_and_flag_refresh() -> None:
+    """P1-3: the bridge attach must be non-owning (NOT in `named_modules()`
+    / `state_dict()`) and idempotent on BOTH attributes so a re-attach
+    after the flag buffer was reallocated refreshes the reference."""
+    ctrl = _make_w86_controller()
+    assert isinstance(ctrl.mtp_bridge, WideMTPInputBridge)
+    inner = _InnerMTPStub()
+    inner.child = nn.Linear(4, 4)  # make state_dict() non-empty
+
+    ctrl.attach_mtp_model(SimpleNamespace(model=inner))
+    assert inner._loop_mtp_bridge is ctrl.mtp_bridge
+    assert inner._loop_mtp_bridge_flag is ctrl._mtp_bridge_flag
+
+    # Non-owning reference: `object.__setattr__` keeps the bridge OUT of
+    # `_modules`, so it never appears in named_modules()/state_dict().
+    assert "mtp_bridge" not in {
+        name for name, _ in inner.named_modules()
+    }
+    assert not any("mtp_bridge" in k for k in inner.state_dict())
+    assert not any("mtp_bridge" in k for k in dict(inner.named_parameters()))
+    assert any("child" in k for k in inner.state_dict())  # sanity
+
+    # Idempotent no-op when BOTH attributes already match.
+    ctrl.attach_mtp_model(SimpleNamespace(model=inner))
+    assert inner._loop_mtp_bridge_flag is ctrl._mtp_bridge_flag
+
+    # Simulate a device move / reallocation: the flag buffer object is
+    # replaced -> a re-attach must refresh the stale reference.
+    old_flag = ctrl._mtp_bridge_flag
+    ctrl._mtp_bridge_flag = torch.ones(1)
+    assert inner._loop_mtp_bridge_flag is old_flag  # stale
+    ctrl.attach_mtp_model(SimpleNamespace(model=inner))
+    assert inner._loop_mtp_bridge_flag is ctrl._mtp_bridge_flag
+    assert inner._loop_mtp_bridge_flag is not old_flag
+
+    # A moved controller (fresh bridge module object) re-attaches too.
+    moved = _make_w86_controller()
+    moved.mtp_bridge.load_state_dict(ctrl.mtp_bridge.state_dict())
+    ctrl.attach_mtp_model(SimpleNamespace(model=inner))
+    assert inner._loop_mtp_bridge is ctrl.mtp_bridge
+    del inner.child
+
+
+def test_w8_6_mtp_bridge_step0_only_scoping() -> None:
+    """P1-2: `set_loop_mtp_bridge_step0(True)` applies the bridge on step 0;
+    `(False)` skips the bridge op entirely -> bit-exact passthrough on
+    autoregressive draft steps 1..K-1."""
+    mtp_mod = pytest.importorskip("vllm.models.mistral.mistral5.nvidia.mtp")
+    from vllm.models.mistral.mistral5.nvidia.loop_core import (
+        WideMTPInputBridge as _Bridge,
+    )
+
+    torch.manual_seed(11)
+
+    class _MtpPassLayer(nn.Module):
+        """`Mistral5MTPDecoderLayer`-shaped stub (2-arg forward)."""
+
+        def forward(self, x, residual):
+            if residual is not None:
+                x = x + residual
+            return x, None
+
+    inner = object.__new__(mtp_mod.Mistral5MTPModel)
+    nn.Module.__init__(inner)
+    inner.config = type("C", (), {"num_hidden_layers": 1})()
+    inner.layer_offset = 0
+    inner.layers = {"0": _MtpPassLayer()}
+    inner.norm = nn.Identity()
+    inner.norm_e = None
+    inner.norm_h = None
+
+    class _EagleLinear(nn.Module):
+        def forward(self, inputs_embeds, hidden_states):
+            return inputs_embeds + hidden_states
+
+    inner.eagle_linear = _EagleLinear()
+    inner._kv_only_last_token_indices = None
+    inner._layer_sliced = False
+    # Normally set by `__init__` (skipped via `object.__new__`).
+    inner._loop_mtp_bridge_step0_active = True
+
+    bridge = _Bridge(hidden_size=32, rank=8)
+    with torch.no_grad():
+        bridge.w_up.weight.normal_(std=0.05)
+        bridge.w_down.weight.normal_(std=0.02)
+    flag = torch.ones(1)
+    object.__setattr__(inner, "_loop_mtp_bridge", bridge)
+    object.__setattr__(inner, "_loop_mtp_bridge_flag", flag)
+    assert inner._loop_mtp_bridge_step0_active is True
+
+    inputs_embeds = torch.randn(4, 32, dtype=torch.bfloat16)
+    hidden = torch.randn(4, 32, dtype=torch.bfloat16)
+    input_ids = torch.zeros(4, dtype=torch.long)
+
+    # Step 0: bridge applied (w_up opened -> output differs from passthrough).
+    inner.set_loop_mtp_bridge_step0(True)
+    assert inner._loop_mtp_bridge_step0_active is True
+    out_step0 = inner.forward(input_ids, None, hidden, inputs_embeds)
+
+    # Reference WITHOUT any bridge (bit-exact baseline for steps 1..K-1).
+    object.__setattr__(inner, "_loop_mtp_bridge", None)
+    out_plain = inner.forward(input_ids, None, hidden, inputs_embeds)
+    assert not torch.equal(out_step0, out_plain)
+    object.__setattr__(inner, "_loop_mtp_bridge", bridge)
+
+    # Steps 1..K-1: bridge disarmed -> bit-exact passthrough (torch.equal,
+    # not allclose). With the flag set to None too: proves the bridge op is
+    # completely ABSENT (short-circuit), not merely zero-delta.
+    inner.set_loop_mtp_bridge_step0(False)
+    object.__setattr__(inner, "_loop_mtp_bridge_flag", None)
+    out_k = inner.forward(input_ids, None, hidden, inputs_embeds)
+    assert torch.equal(out_k, out_plain)
+    object.__setattr__(inner, "_loop_mtp_bridge_flag", flag)
+
+    # The outer `Mistral5MTP` forwards the toggle (like `set_skip_topk`).
+    assert hasattr(mtp_mod.Mistral5MTP, "set_loop_mtp_bridge_step0")
+    outer = object.__new__(mtp_mod.Mistral5MTP)
+    nn.Module.__init__(outer)
+    outer.model = inner
+    outer.set_loop_mtp_bridge_step0(True)
+    assert inner._loop_mtp_bridge_step0_active is True
+    outer.set_loop_mtp_bridge_step0(False)
+    assert inner._loop_mtp_bridge_step0_active is False
+
+
+def test_w8_6_bridge_flag_lifecycle_on_run_pass2_gates() -> None:
+    """P1-1: `_mtp_bridge_flag` resets to 0.0 on every Pass-1 / early-return
+    `run_pass2` gate and sets 1.0 when eager Pass-2 actually executes."""
+    layers = nn.ModuleList([_DummyLayer() for _ in range(20)])
+    positions = torch.arange(2, dtype=torch.long)
+    entry = torch.randn(2, 3 * 32, dtype=torch.bfloat16)
+    exit_p1 = torch.randn(2, 3 * 32, dtype=torch.bfloat16)
+    big_positions = torch.arange(16, dtype=torch.long)
+    big_entry = torch.randn(16, 3 * 32, dtype=torch.bfloat16)
+    big_exit = torch.randn(16, 3 * 32, dtype=torch.bfloat16)
+
+    # (a) Prefill / large-batch gate (`decode_only`, 16 > 8 tokens).
+    ctrl = _make_w86_controller(decode_only=True)
+    # Open the Pass-2 output gate so an actual Pass-2 run is observable
+    # (it is zero-initialized for bit-exact step-0 identity).
+    with torch.no_grad():
+        ctrl.output_gate.w_up.weight.fill_(0.05)
+    ctrl._mtp_bridge_flag.fill_(1.0)
+    merged, _ = ctrl.run_pass2(
+        layers, big_positions, big_entry, big_exit, None
+    )
+    assert torch.equal(merged, big_exit)
+    assert float(ctrl._mtp_bridge_flag[0]) == 0.0
+
+    # (b) Eager Pass-2 execution -> flag flips to 1.0.
+    runs_before = ctrl.total_pass2_runs
+    merged2, _ = ctrl.run_pass2(layers, positions, entry, exit_p1, None)
+    assert not torch.equal(merged2, exit_p1)
+    assert ctrl.total_pass2_runs == runs_before + 1
+    assert float(ctrl._mtp_bridge_flag[0]) == 1.0
+
+    # (c) 2-graph `pass1` capture mode -> reset even at decode sizes.
+    ctrl._mtp_bridge_flag.fill_(1.0)
+    ctrl._force_pass2_mode = "pass1"
+    merged3, _ = ctrl.run_pass2(layers, positions, entry, exit_p1, None)
+    assert torch.equal(merged3, exit_p1)
+    assert float(ctrl._mtp_bridge_flag[0]) == 0.0
+    ctrl._force_pass2_mode = None
+
+    # (d) Per-request opt-in gate (lossless-only batch).
+    ctrl2 = _make_w86_controller(opt_in=True)
+    ctrl2.init_new_req("loss", [1], {"loop_core_enabled": False})
+    ctrl2.sync_active_reqs(["loss"])
+    ctrl2._mtp_bridge_flag.fill_(1.0)
+    merged4, _ = ctrl2.run_pass2(layers, positions, entry, exit_p1, None)
+    assert torch.equal(merged4, exit_p1)
+    assert float(ctrl2._mtp_bridge_flag[0]) == 0.0
+
+    # (e) `[THINK]` gate (think_only=True, no request inside [THINK]).
+    ctrl3 = _make_w86_controller(think_only=True, opt_in=True)
+    ctrl3.init_new_req("loop", [1], {"loop_core_enabled": True})
+    ctrl3.sync_active_reqs(["loop"])
+    assert ctrl3._think_phase_active is False
+    ctrl3._mtp_bridge_flag.fill_(1.0)
+    merged5, _ = ctrl3.run_pass2(layers, positions, entry, exit_p1, None)
+    assert torch.equal(merged5, exit_p1)
+    assert float(ctrl3._mtp_bridge_flag[0]) == 0.0
+
+    # (f) Eager conditional halting gate below threshold -> reset.
+    ctrl4 = _make_w86_controller(conditional=True, halt_mode="syndrome")
+    # All 3 residual streams identical per token -> syndrome == 0.0 <
+    # threshold -> hysteresis keeps the gate shut -> no Pass 2.
+    flat_exit = torch.randn(1, 32).repeat(2, 3).to(torch.bfloat16)
+    ctrl4._mtp_bridge_flag.fill_(1.0)
+    merged6, _ = ctrl4.run_pass2(layers, positions, entry, flat_exit, None)
+    assert torch.equal(merged6, flat_exit)
+    assert float(ctrl4._mtp_bridge_flag[0]) == 0.0
+
+    # (g) `set_mtp_bridge_active` is a no-op when the bridge is disabled.
+    off = _make_w86_controller(mtp_bridge_rank=0)
+    assert off.mtp_bridge is None and off._mtp_bridge_flag is None
+    off.set_mtp_bridge_active(True)  # must not raise
+
+
+def test_w8_6_set_mtp_bridge_active_capture_guard_source() -> None:
+    """P1-1: `set_mtp_bridge_active` must guard against CUDA-graph capture
+    so the host-side `fill_` never lands inside a captured stream."""
+    src = inspect.getsource(
+        Mistral5LoopCoreController.set_mtp_bridge_active
+    )
+    assert "is_current_stream_capturing" in src
+    assert "is_cuda" in src
+
+
+def test_w8_6_step0_bridge_and_kv_only_conf_speculator_wiring() -> None:
+    """P1-2 + P2-1: the speculator arms the bridge on `on_prefill_begin`
+    and disarms it on `on_prefill_end` / `on_kv_only_prefill_end`;
+    `on_kv_only_prefill_end` resets `step0_max_prob` to exactly 1.0 when
+    DLoop is enabled (suffix bypass skips the confidence update)."""
+    spec_mod = pytest.importorskip(
+        "vllm.v1.worker.gpu.spec_decode.mtp.speculator"
+    )
+    cls = spec_mod.MTPSpeculator
+
+    calls: list[bool] = []
+    draft_model = SimpleNamespace(
+        set_loop_mtp_bridge_step0=lambda active: calls.append(bool(active))
+    )
+    fake = SimpleNamespace(
+        _is_step0_prefill=False,
+        model=draft_model,
+        share_mtp_topk_indices=False,
+        num_speculative_steps=4,
+        _dloop_conf_enabled=False,
+        step0_max_prob=torch.tensor([0.1, 0.2, 0.3]),
+    )
+
+    cls.on_prefill_begin(fake, 3)
+    assert calls == [True]
+    assert fake._is_step0_prefill is True
+    cls.on_prefill_end(fake, 3)
+    assert calls == [True, False]
+    assert fake._is_step0_prefill is False
+    cls.on_kv_only_prefill_end(fake, 3)
+    assert calls == [True, False, False]
+    # DLoop disabled -> stale confidence NOT overwritten.
+    assert torch.equal(
+        fake.step0_max_prob, torch.tensor([0.1, 0.2, 0.3])
+    )
+
+    # DLoop enabled -> the kv-only suffix bypass pins confidence to 1.0
+    # for exactly the first `num_reqs` rows.
+    fake._dloop_conf_enabled = True
+    cls.on_kv_only_prefill_end(fake, 2)
+    assert torch.equal(fake.step0_max_prob[:2], torch.ones(2))
+    assert float(fake.step0_max_prob[2]) == pytest.approx(0.3)
+
+    # Draft models without the toggle (older stubs) -> clean no-op, and a
+    # None `step0_max_prob` never crashes.
+    fake2 = SimpleNamespace(
+        _is_step0_prefill=False,
+        model=SimpleNamespace(),
+        share_mtp_topk_indices=False,
+        num_speculative_steps=1,
+        _dloop_conf_enabled=True,
+        step0_max_prob=None,
+    )
+    cls.on_prefill_begin(fake2, 0)
+    cls.on_prefill_end(fake2, 0)
+    cls.on_kv_only_prefill_end(fake2, 0)
+    assert fake2._is_step0_prefill is False
+
+
+def test_w8_6_runner_bridge_flag_wiring_source() -> None:
+    """P1-1 + P2-2: `execute_model` resets the flag default-safe before the
+    forward, re-arms it only for unconditional FULL replay, and
+    `_get_loop_core_think_ref` skips the attach attempt when the cached ref
+    is None (LOOP_CORE=0)."""
+    mr_mod = pytest.importorskip("vllm.v1.worker.gpu.model_runner")
+    exec_src = inspect.getsource(mr_mod.GPUModelRunner.execute_model)
+    assert "lc_think.set_mtp_bridge_active(False)" in exec_src
+    assert "lc_think.set_mtp_bridge_active(True)" in exec_src
+    assert "should_loop_batch(batch_desc.num_tokens)" in exec_src
+    assert "_loop_core_ref" in exec_src
+    replay_call = "self.cudagraph_manager.run_fullgraph(batch_desc)"
+    # The default-safe reset must run BEFORE the FULL-graph replay.
+    assert exec_src.index("set_mtp_bridge_active(False)") < exec_src.index(
+        replay_call
+    )
+    assert exec_src.index("set_mtp_bridge_active(True)") < exec_src.index(
+        replay_call
+    )
+
+    ref_src = inspect.getsource(
+        mr_mod.GPUModelRunner._get_loop_core_think_ref
+    )
+    assert "if ref is not None:" in ref_src
+    assert ref_src.index("if ref is not None:") < ref_src.index(
+        "self._maybe_attach_loop_mtp_bridge(ref)"
+    )
+
+
+def test_w8_6_loop_think_ref_skips_attach_when_none() -> None:
+    """P2-2 behavior: with a cached `None` core ref (LOOP_CORE=0) the
+    per-step attach attempt is skipped entirely."""
+    mr_mod = pytest.importorskip("vllm.v1.worker.gpu.model_runner")
+    runner = object.__new__(mr_mod.GPUModelRunner)
+    runner._loop_core_think_ref = None
+    calls: list[Any] = []
+    runner._maybe_attach_loop_mtp_bridge = lambda lc: calls.append(lc)
+    assert runner._get_loop_core_think_ref() is None
+    assert calls == []
+
+    # A cached enabled core still attempts (idempotent) attach.
+    lc = _make_w86_controller()
+    runner._loop_core_think_ref = lc
+    assert runner._get_loop_core_think_ref() is lc
+    assert calls == [lc]

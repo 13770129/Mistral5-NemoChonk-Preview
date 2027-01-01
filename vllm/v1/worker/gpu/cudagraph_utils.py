@@ -998,6 +998,9 @@ class ModelCudaGraphManager(CudaGraphManager):
             and (
                 getattr(getattr(loop_core, "cfg", None), "conditional", False)
                 or getattr(getattr(loop_core, "cfg", None), "think_only", False)
+                or getattr(
+                    getattr(loop_core, "cfg", None), "per_request_opt_in", False
+                )
             )
         )
         if cond_loop:

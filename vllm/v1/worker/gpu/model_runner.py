@@ -530,6 +530,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if isinstance(self.speculator, DraftModelSpeculator):
                 with self.draft_context(), self.jit_warmup_registry.activate():
                     self.speculator.load_model(self.model)
+                    # W8-5 Feature B: attach the `WideMTPInputBridge` onto
+                    # the loaded MTP draft model (no-op when disabled).
+                    self._maybe_attach_loop_mtp_bridge(
+                        self._get_loop_core_think_ref()
+                    )
                     assert self.speculative_config is not None
                     log_layer_backends(
                         self.speculator.model,
@@ -1452,9 +1457,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if lc is not None and finished_req_ids:
             lc.on_finished_reqs(finished_req_ids)
 
+    def _maybe_attach_loop_mtp_bridge(self, lc) -> None:
+        """One-time `WideMTPInputBridge` attach onto the MTP draft model.
+
+        Idempotent and zero-overhead when the bridge is disabled; retried on
+        every `_get_loop_core_think_ref()` until the speculator's model has
+        actually been loaded.
+        """
+        if lc is None or getattr(lc, "mtp_bridge", None) is None:
+            return
+        if getattr(lc, "_mtp_bridge_attached", False):
+            return
+        speculator = getattr(self, "speculator", None)
+        mtp_model = getattr(speculator, "model", None)
+        if mtp_model is None:
+            return
+        lc.attach_mtp_model(mtp_model)
+        lc._mtp_bridge_attached = True
+
     def _get_loop_core_think_ref(self):
         ref = getattr(self, "_loop_core_think_ref", False)
         if ref is not False:
+            # W8-6 P2-2: only attempt the attach when a core actually exists
+            # (skip the per-step no-op call when LOOP_CORE=0).
+            if ref is not None:
+                self._maybe_attach_loop_mtp_bridge(ref)
             return ref
         model = getattr(self, "model", None)
         if model is None:
@@ -1471,8 +1498,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if cand is not None:
                 lc = cand
                 break
-        if lc is not None and getattr(getattr(lc, "cfg", None), "think_only", False):
+        # Any enabled loop core participates in request lifecycle tracking
+        # (`init_new_req` / `sync_active_reqs` / `on_finished_reqs` /
+        # `observe_sampled_tokens`) for per-request opt-in AND think-only
+        # gating. Zero overhead when LOOP_CORE=0: `_loop_core` is None.
+        if lc is not None and getattr(getattr(lc, "cfg", None), "enabled", False):
             self._loop_core_think_ref = lc
+            self._maybe_attach_loop_mtp_bridge(lc)
             return lc
         self._loop_core_think_ref = None
         return None
@@ -1513,7 +1545,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.add_request(req_index)
             lc = self._get_loop_core_think_ref()
             if lc is not None:
-                lc.init_new_req_think(req_id, new_req_data.prefill_token_ids)
+                lc.init_new_req(
+                    req_id,
+                    new_req_data.prefill_token_ids,
+                    extra_args=getattr(sampling_params, "extra_args", None),
+                )
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
 
@@ -2494,7 +2530,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         lc_think = self._get_loop_core_think_ref()
         if lc_think is not None:
+            # W8-5 Feature B `DLoop`: feed the latest async MTP step-0
+            # confidence into the predictive dispatch (zero host sync).
+            if lc_think.cfg.dloop_tau > 0.0 and self.speculator is not None:
+                lc_think.observe_mtp_confidence(
+                    getattr(self.speculator, "_last_step0_conf", 1.0)
+                )
             lc_think.sync_active_reqs(input_batch.req_ids)
+            # W8-6 P1-1: default-safe reset for ALL prefill / piecewise /
+            # large-batch / non-loop steps — a stale `1.0` from a previous
+            # Pass-2 round must NEVER leak onto Pass-1 / prefill / eager
+            # execution. (A no-op when the bridge is disabled or when the
+            # call lands inside a CUDA-graph capture stream; unconditional
+            # FULL replay re-arms the flag right below, and with cond_loop
+            # `decide_next_pass2()` inside `run_fullgraph` owns the flag.)
+            lc_think.set_mtp_bridge_active(False)
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2505,6 +2555,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
+            if (
+                lc_think is not None
+                and lc_think.mtp_bridge is not None
+                and lc_think.should_loop_batch(batch_desc.num_tokens)
+                and getattr(self.cudagraph_manager, "_loop_core_ref", None)
+                is None
+            ):
+                # W8-6 P1-1: unconditional FULL-graph replay (cond_loop=False
+                # -> the manager holds no loop-core ref) ALWAYS executes
+                # Pass-2 inside the captured graph, so arm the bridge flag
+                # on the host right before replay. With cond_loop=True,
+                # `decide_next_pass2()` inside `run_fullgraph` sets it to
+                # True or False per step instead.
+                lc_think.set_mtp_bridge_active(True)
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().

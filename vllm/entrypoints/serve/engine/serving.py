@@ -242,13 +242,22 @@ class BaseServing:
         """Route base-alias requests to base freeweights (strength 0.0).
 
         Also isolates their prefix cache via the cache salt so routing cannot
-        cross-contaminate the raw model's KV pool.
+        cross-contaminate the raw model's KV pool. Accepts a comma-separated
+        alias list (e.g. `mistral-5-nano,mistral-5-nano-loop`) so BOTH the
+        lossless and the looped base aliases share strength-0.0 freeweights
+        while other aliases (e.g. `mistral-5-nano-uncensored`) keep theirs.
         """
-        base_alias = os.getenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "").strip()
-        if not base_alias or request_model != base_alias:
+        base_aliases = {
+            name.strip()
+            for name in os.getenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "").split(",")
+            if name.strip()
+        }
+        if not base_aliases or request_model not in base_aliases:
             return
         if isinstance(sampling_params, SamplingParams):
-            extra = dict(sampling_params.extra_args) if sampling_params.extra_args else {}
+            extra = (
+                dict(sampling_params.extra_args) if sampling_params.extra_args else {}
+            )
             extra.setdefault("freeweights_strength", 0.0)
             sampling_params.extra_args = extra
         if isinstance(engine_input, dict):
@@ -256,6 +265,30 @@ class BaseServing:
             engine_input["cache_salt"] = (
                 f"{salt}|__fw_base__" if salt else "__fw_base__"
             )
+
+    def _apply_loop_core_model_routing(
+        self,
+        request_model: str | None,
+        sampling_params: SamplingParams | BeamSearchParams,
+    ) -> None:
+        """Mark loop served-alias requests for per-request Pass-2 looping.
+
+        `VLLM_MISTRAL5_LOOP_MODEL_NAMES` is a comma-separated alias list
+        (default empty = feature fully off). Loop-alias requests set
+        `extra_args["loop_core_enabled"]` (an explicit caller override in
+        `extra_args` wins). NO `cache_salt` is added: the prefill KV cache is
+        100% bit-exact shared between looped and unlooped aliases.
+        """
+        loop_aliases = {
+            name.strip()
+            for name in os.getenv("VLLM_MISTRAL5_LOOP_MODEL_NAMES", "").split(",")
+            if name.strip()
+        }
+        if not loop_aliases or not isinstance(sampling_params, SamplingParams):
+            return
+        extra = dict(sampling_params.extra_args) if sampling_params.extra_args else {}
+        extra.setdefault("loop_core_enabled", bool(request_model in loop_aliases))
+        sampling_params.extra_args = extra
 
     def _response_model_name(
         self, request_model: str | None, lora_request: LoRARequest | None

@@ -53,6 +53,17 @@ def get_freeweights_base_model_name() -> str:
     return os.getenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "").strip()
 
 
+def get_freeweights_base_model_names() -> tuple[str, ...]:
+    """Comma-separated base-alias list routed to strength-0.0 freeweights.
+
+    e.g. `VLLM_FREEWEIGHTS_BASE_MODEL_NAME=mistral-5-nano,mistral-5-nano-loop`
+    routes BOTH base aliases to `freeweights_strength=0.0` while other served
+    aliases (e.g. `mistral-5-nano-uncensored`) keep their own freeweights.
+    """
+    raw = os.getenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "")
+    return tuple(name.strip() for name in raw.split(",") if name.strip())
+
+
 def load_freeweights_layer_basis(
     layer_idx: int,
     device: torch.device | str | None = None,
@@ -65,7 +76,7 @@ def load_freeweights_layer_basis(
     coalesced while preserving logical shape [hidden_size, rank].
     """
     path, strength, _ = get_freeweights_config()
-    if not path or (strength == 0.0 and not get_freeweights_base_model_name()):
+    if not path or (strength == 0.0 and not get_freeweights_base_model_names()):
         return None
     if path not in _LOADED_CACHE:
         from safetensors.torch import load_file

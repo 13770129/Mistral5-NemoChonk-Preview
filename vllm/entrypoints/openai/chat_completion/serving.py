@@ -328,6 +328,7 @@ class OpenAIServingChat(GenerateBaseServing):
             self._apply_freeweights_model_routing(
                 request.model, engine_input, sampling_params
             )
+            self._apply_loop_core_model_routing(request.model, sampling_params)
 
             self._log_inputs(
                 sub_request_id,

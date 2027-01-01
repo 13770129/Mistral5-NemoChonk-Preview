@@ -620,6 +620,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
             self._apply_freeweights_model_routing(
                 request.model, engine_input, sampling_params
             )
+            self._apply_loop_core_model_routing(request.model, sampling_params)
 
             request_id_item = f"{request_id}-{i}"
 
