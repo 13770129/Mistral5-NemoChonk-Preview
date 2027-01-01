@@ -31,6 +31,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
@@ -289,6 +290,386 @@ def _rms_match_f32(
     return xf * (x_inv_rms * ref_rms)
 
 
+# ---------------------------------------------------------------------------
+# W8-7 S3: Triton-fused loop gate / mixer epilogues.
+#
+# The FP32 `WideRMSInputGate` / `WideDepthAttnResMixer` /
+# `WideUpLoopOutputGate` chains launch ~102 tiny elementwise CUDA kernels
+# per Pass-2 round on top of their 2 small GEMMs. The kernels below fuse the
+# elementwise RMS-norm + RMS-matched interpolation + `tanh(g)` blend stages
+# into 2 Triton launches per gate (the `w_down`/`w_up` GEMMs stay standard
+# `F.linear`), cutting ~102 graph nodes down to ~15. They are FP32-accurate
+# (<1e-4 vs the PyTorch reference), shape-static, host-sync-free (CUDA-graph
+# capture safe), and strictly opt-out-able: `VLLM_MISTRAL5_LOOP_FUSED_GATES=0`
+# (default ON on CUDA only), grad-enabled tracing (training) and
+# `torch.compiler` traces always take the exact PyTorch path.
+# ---------------------------------------------------------------------------
+
+_FUSED_GATES_CACHE: bool | None = None
+
+
+def _fused_gates_enabled() -> bool:
+    """Cached check of `VLLM_MISTRAL5_LOOP_FUSED_GATES` (default ON on CUDA)."""
+    global _FUSED_GATES_CACHE
+    if _FUSED_GATES_CACHE is None:
+        from vllm.platforms import current_platform
+
+        on = os.getenv("VLLM_MISTRAL5_LOOP_FUSED_GATES", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        _FUSED_GATES_CACHE = bool(on and current_platform.is_cuda())
+    return _FUSED_GATES_CACHE
+
+
+def _loop_gate_fusable(d: int, *tensors: torch.Tensor) -> bool:
+    """Runtime guards for the fused-gate fast path (inference decode only).
+
+    `d` is the PER-STREAM hidden dim (total width // num_streams) — the
+    dimension the Triton kernels actually see. All tensors must be
+    contiguous 2D: the kernels address rows as `ptr + row * d`.
+    """
+    return (
+        0 < d <= 16384
+        and _fused_gates_enabled()
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and all(
+            t.is_cuda and t.dim() == 2 and t.is_contiguous() for t in tensors
+        )
+    )
+
+
+@triton.jit
+def _rms_input_gate_stage1_kernel(
+    a_ptr: tl.tensor,
+    s_ptr: tl.tensor,
+    cat_ptr: tl.tensor,
+    a_rms_ptr: tl.tensor,
+    s_hat_ptr: tl.tensor,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    """Per (token, stream) row: `s_norm`, `a_norm` (packed `cat` layout),
+    `a_rms` scalar and `s_hat = s_norm * a_rms`."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < D
+    base = row * D
+    a = tl.load(a_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    s = tl.load(s_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    a_ms = tl.sum(a * a, axis=0) / D
+    s_ms = tl.sum(s * s, axis=0) / D
+    a_norm = a * tl.rsqrt(a_ms + EPS)
+    s_norm = s * tl.rsqrt(s_ms + EPS)
+    tl.store(cat_ptr + row * (2 * D) + cols, s_norm, mask=mask)
+    tl.store(cat_ptr + row * (2 * D) + D + cols, a_norm, mask=mask)
+    a_rms = tl.sqrt(a_ms + EPS)
+    tl.store(a_rms_ptr + row, a_rms)
+    tl.store(s_hat_ptr + base + cols, s_norm * a_rms, mask=mask)
+
+
+@triton.jit
+def _rms_input_gate_stage2_kernel(
+    a_ptr: tl.tensor,
+    s_hat_ptr: tl.tensor,
+    mix_ptr: tl.tensor,
+    a_rms_ptr: tl.tensor,
+    g_open_ptr: tl.tensor,
+    g_mix_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    """`out = a + tanh(g_open) * (s_hat - a) + tanh(g_mix) * rmsnorm(mix) * a_rms`."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < D
+    base = row * D
+    mix = tl.load(mix_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    mix_norm = mix * tl.rsqrt(tl.sum(mix * mix, axis=0) / D + EPS)
+    a_rms = tl.load(a_rms_ptr + row).to(tl.float32)
+    a = tl.load(a_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    s_hat = tl.load(s_hat_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    s_idx = row % R
+    g_open = tl.load(g_open_ptr + s_idx).to(tl.float32)
+    g_mix = tl.load(g_mix_ptr + s_idx).to(tl.float32)
+    out = (
+        a
+        + (2.0 * tl.sigmoid(2.0 * g_open) - 1.0) * (s_hat - a)
+        + (2.0 * tl.sigmoid(2.0 * g_mix) - 1.0) * (mix_norm * a_rms)
+    )
+    tl.store(out_ptr + base + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _mixer_stage1_kernel(
+    h2_ptr: tl.tensor,
+    h1_ptr: tl.tensor,
+    h2n_ptr: tl.tensor,
+    h1n_ptr: tl.tensor,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    """Per-row fp32 RMS norms of the Pass-2 / Pass-1 streams (GEMM inputs)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < D
+    base = row * D
+    h2 = tl.load(h2_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    h1 = tl.load(h1_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    h2_n = h2 * tl.rsqrt(tl.sum(h2 * h2, axis=0) / D + EPS)
+    h1_n = h1 * tl.rsqrt(tl.sum(h1 * h1, axis=0) / D + EPS)
+    tl.store(h2n_ptr + base + cols, h2_n, mask=mask)
+    tl.store(h1n_ptr + base + cols, h1_n, mask=mask)
+
+
+@triton.jit
+def _mixer_stage2_kernel(
+    h2_ptr: tl.tensor,
+    h1_ptr: tl.tensor,
+    q_ptr: tl.tensor,
+    k1_ptr: tl.tensor,
+    k2_ptr: tl.tensor,
+    g_attn_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    D: tl.constexpr,
+    RANK: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_RK: tl.constexpr,
+    SCALE: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    """Convex depth-attention blend: `h2 + tanh(g_attn) * (blended - h2)` with
+    `blended = (1 - w1) * h2 + w1 * rms_match(h1, h2)`,
+    `w1 = sigmoid((q·k1 - q·k2) * scale)`."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < D
+    rcols = tl.arange(0, BLOCK_RK)
+    rmask = rcols < RANK
+    rbase = row * RANK
+    q = tl.load(q_ptr + rbase + rcols, mask=rmask, other=0.0).to(tl.float32)
+    k1 = tl.load(k1_ptr + rbase + rcols, mask=rmask, other=0.0).to(tl.float32)
+    k2 = tl.load(k2_ptr + rbase + rcols, mask=rmask, other=0.0).to(tl.float32)
+    s1 = tl.sum(q * k1, axis=0) * SCALE
+    s2 = tl.sum(q * k2, axis=0) * SCALE
+    w1 = tl.sigmoid(s1 - s2)
+    base = row * D
+    h2 = tl.load(h2_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    h1 = tl.load(h1_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    h2_ms = tl.sum(h2 * h2, axis=0) / D
+    h1_inv = tl.rsqrt(tl.sum(h1 * h1, axis=0) / D + EPS)
+    h1_hat = h1 * (h1_inv * tl.sqrt(h2_ms + EPS))
+    blended = (1.0 - w1) * h2 + w1 * h1_hat
+    g_attn = tl.load(g_attn_ptr + row % R).to(tl.float32)
+    out = h2 + (2.0 * tl.sigmoid(2.0 * g_attn) - 1.0) * (blended - h2)
+    tl.store(out_ptr + base + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _out_gate_stage1_kernel(
+    s1_ptr: tl.tensor,
+    s2_ptr: tl.tensor,
+    cat_ptr: tl.tensor,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    """Per-row RMS norms packed `[rms(s1), rms(s2)]` for the `w_down` GEMM."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < D
+    base = row * D
+    s1 = tl.load(s1_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    s2 = tl.load(s2_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(
+        cat_ptr + row * (2 * D) + cols,
+        s1 * tl.rsqrt(tl.sum(s1 * s1, axis=0) / D + EPS),
+        mask=mask,
+    )
+    tl.store(
+        cat_ptr + row * (2 * D) + D + cols,
+        s2 * tl.rsqrt(tl.sum(s2 * s2, axis=0) / D + EPS),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _out_gate_stage2_kernel(
+    s1_ptr: tl.tensor,
+    s2_ptr: tl.tensor,
+    g_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    """`out = s1 + tanh(g) * (s2 - s1)` where `g` is the `w_up` GEMM output."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < D
+    base = row * D
+    s1 = tl.load(s1_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    s2 = tl.load(s2_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    out = s1 + (2.0 * tl.sigmoid(2.0 * g) - 1.0) * (s2 - s1)
+    tl.store(out_ptr + base + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _gate_launch_dims(total_rows: int, block: int) -> tuple[int, int]:
+    num_warps = min(max(block // 256, 4), 16)
+    return num_warps, max(total_rows, 1)
+
+
+def _fused_rms_input_gate(
+    gate: WideRMSInputGate,
+    a_streams: torch.Tensor,
+    s_streams: torch.Tensor,
+    num_streams: int,
+) -> torch.Tensor:
+    t = a_streams.shape[0]
+    if t == 0:
+        # Never launch a grid on empty 0-row buffers.
+        return torch.empty_like(a_streams)
+    d = a_streams.shape[-1] // num_streams
+    rows = t * num_streams
+    block_d = triton.next_power_of_2(d)
+    num_warps, grid = _gate_launch_dims(rows, block_d)
+    dev = a_streams.device
+    cat_buf = torch.empty(rows, 2 * d, dtype=torch.float32, device=dev)
+    a_rms_buf = torch.empty(rows, dtype=torch.float32, device=dev)
+    s_hat_buf = torch.empty(rows, d, dtype=torch.float32, device=dev)
+    _rms_input_gate_stage1_kernel[(grid,)](
+        a_streams,
+        s_streams,
+        cat_buf,
+        a_rms_buf,
+        s_hat_buf,
+        D=d,
+        R=num_streams,
+        BLOCK_D=block_d,
+        EPS=1e-6,
+        num_warps=num_warps,
+    )
+    mix_raw = F.silu(F.linear(cat_buf, gate.w_down.weight, gate.w_down.bias))
+    mix_raw = torch.mm(mix_raw, gate.w_up.weight.t())
+    out = torch.empty_like(a_streams)
+    _rms_input_gate_stage2_kernel[(grid,)](
+        a_streams,
+        s_hat_buf,
+        mix_raw,
+        a_rms_buf,
+        gate.g_open,
+        gate.g_mix,
+        out,
+        D=d,
+        R=num_streams,
+        BLOCK_D=block_d,
+        EPS=1e-6,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def _fused_depth_attn_mixer(
+    mixer: WideDepthAttnResMixer,
+    h_pass2_streams: torch.Tensor,
+    h_pass1_streams: torch.Tensor,
+    num_streams: int,
+) -> torch.Tensor:
+    t = h_pass2_streams.shape[0]
+    if t == 0:
+        return torch.empty_like(h_pass2_streams)
+    d = h_pass2_streams.shape[-1] // num_streams
+    rank = mixer.q_proj.out_features
+    rows = t * num_streams
+    block_d = triton.next_power_of_2(d)
+    block_rk = triton.next_power_of_2(rank)
+    num_warps, grid = _gate_launch_dims(rows, block_d)
+    dev = h_pass2_streams.device
+    h2n = torch.empty(rows, d, dtype=torch.float32, device=dev)
+    h1n = torch.empty(rows, d, dtype=torch.float32, device=dev)
+    _mixer_stage1_kernel[(grid,)](
+        h_pass2_streams,
+        h_pass1_streams,
+        h2n,
+        h1n,
+        D=d,
+        BLOCK_D=block_d,
+        EPS=1e-6,
+        num_warps=num_warps,
+    )
+    q = torch.mm(h2n, mixer.q_proj.weight.t())
+    k1 = torch.mm(h1n, mixer.k_proj.weight.t())
+    k2 = torch.mm(h2n, mixer.k_proj.weight.t())
+    out = torch.empty_like(h_pass2_streams)
+    _mixer_stage2_kernel[(grid,)](
+        h_pass2_streams,
+        h_pass1_streams,
+        q,
+        k1,
+        k2,
+        mixer.g_attn,
+        out,
+        D=d,
+        RANK=rank,
+        R=num_streams,
+        BLOCK_D=block_d,
+        BLOCK_RK=block_rk,
+        SCALE=mixer.scale,
+        EPS=1e-6,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def _fused_up_loop_output_gate(
+    gate: WideUpLoopOutputGate,
+    s1_streams: torch.Tensor,
+    s2_streams: torch.Tensor,
+    num_streams: int,
+) -> torch.Tensor:
+    t = s1_streams.shape[0]
+    if t == 0:
+        return torch.empty_like(s1_streams)
+    d = s1_streams.shape[-1] // num_streams
+    rows = t * num_streams
+    block_d = triton.next_power_of_2(d)
+    num_warps, grid = _gate_launch_dims(rows, block_d)
+    dev = s1_streams.device
+    cat_buf = torch.empty(rows, 2 * d, dtype=torch.float32, device=dev)
+    _out_gate_stage1_kernel[(grid,)](
+        s1_streams,
+        s2_streams,
+        cat_buf,
+        D=d,
+        BLOCK_D=block_d,
+        EPS=1e-6,
+        num_warps=num_warps,
+    )
+    g = F.gelu(torch.mm(cat_buf, gate.w_down.weight.t()) + gate.w_down.bias)
+    g = torch.mm(g, gate.w_up.weight.t())
+    out = torch.empty_like(s1_streams)
+    _out_gate_stage2_kernel[(grid,)](
+        s1_streams,
+        s2_streams,
+        g,
+        out,
+        D=d,
+        BLOCK_D=block_d,
+        num_warps=num_warps,
+    )
+    return out
+
+
 def compute_wide_stream_syndrome(
     exit_streams: torch.Tensor, num_streams: int, eps: float = 1e-8
 ) -> torch.Tensor:
@@ -358,6 +739,15 @@ class WideRMSInputGate(nn.Module):
     def forward(
         self, a_streams: torch.Tensor, s_streams: torch.Tensor, num_streams: int
     ) -> torch.Tensor:
+        total_d = a_streams.shape[-1]
+        if (
+            total_d % num_streams == 0
+            # W8-7 P1-8: fusable check uses the PER-STREAM dim (e.g. R=3,
+            # D=5632 is fusable even when the packed width 16832 is not).
+            and _loop_gate_fusable(total_d // num_streams, a_streams, s_streams)
+        ):
+            # W8-7 S3: fused Triton epilogues (2 kernels + the 2 GEMMs).
+            return _fused_rms_input_gate(self, a_streams, s_streams, num_streams)
         orig_dtype = a_streams.dtype
         a = a_streams.unflatten(-1, (num_streams, -1)).float()
         s = s_streams.unflatten(-1, (num_streams, -1)).float()
@@ -401,6 +791,17 @@ class WideDepthAttnResMixer(nn.Module):
         h_pass1_streams: torch.Tensor,
         num_streams: int,
     ) -> torch.Tensor:
+        total_d = h_pass2_streams.shape[-1]
+        if (
+            total_d % num_streams == 0
+            and _loop_gate_fusable(
+                total_d // num_streams, h_pass2_streams, h_pass1_streams
+            )
+        ):
+            # W8-7 S3: fused Triton epilogues (2 kernels + the 3 GEMMs).
+            return _fused_depth_attn_mixer(
+                self, h_pass2_streams, h_pass1_streams, num_streams
+            )
         orig_dtype = h_pass2_streams.dtype
         h2 = h_pass2_streams.unflatten(-1, (num_streams, -1)).float()
         h1 = h_pass1_streams.unflatten(-1, (num_streams, -1)).float()
@@ -494,6 +895,15 @@ class WideUpLoopOutputGate(nn.Module):
     def forward(
         self, s1_streams: torch.Tensor, s2_streams: torch.Tensor, num_streams: int
     ) -> torch.Tensor:
+        total_d = s1_streams.shape[-1]
+        if (
+            total_d % num_streams == 0
+            and _loop_gate_fusable(total_d // num_streams, s1_streams, s2_streams)
+        ):
+            # W8-7 S3: fused Triton epilogues (2 kernels + the 2 GEMMs).
+            return _fused_up_loop_output_gate(
+                self, s1_streams, s2_streams, num_streams
+            )
         orig_dtype = s1_streams.dtype
         s1 = s1_streams.unflatten(-1, (num_streams, -1))
         s2 = s2_streams.unflatten(-1, (num_streams, -1))
@@ -682,6 +1092,11 @@ class Mistral5LoopCoreController(nn.Module):
         # `_req_loop_active` gates Pass 2 for the WHOLE batch).
         self._req_loop_enabled: dict[str, bool] = {}
         self._req_loop_active: bool = not cfg.per_request_opt_in
+        # W8-7: AutoThink convergence coupling — set once per round by the
+        # model runner (`set_autothink_gate`). When True, AutoThink is about
+        # to close `[/THINK]` (budget reached / early-exit armed) and Pass 2
+        # is suppressed for that round (`decide_next_pass2` / eager `run_pass2`).
+        self._autothink_suppress: bool = False
         self._last_replay_was_pass2: bool = False
         # W8-5 Feature B: last async MTP step-0 confidence (`DLoop` dispatch).
         self._last_mtp_conf: float = 1.0
@@ -908,6 +1323,15 @@ class Mistral5LoopCoreController(nn.Module):
         """`DLoop`: store the latest async MTP step-0 confidence in `[0, 1]`."""
         self._last_mtp_conf = max(0.0, min(1.0, float(conf)))
 
+    def set_autothink_gate(self, suppress: bool) -> None:
+        """W8-7: record the AutoThink convergence gate for this round.
+
+        Pure CPU bookkeeping (one bool store) — zero GPU ops, zero syncs,
+        no-op overhead when AutoThink is disabled (the model runner never
+        calls it without an active controller).
+        """
+        self._autothink_suppress = bool(suppress)
+
     def set_mtp_bridge_active(self, active: bool) -> None:
         """Update the CUDA-graph-safe GPU scalar bridge flag.
 
@@ -1089,6 +1513,16 @@ class Mistral5LoopCoreController(nn.Module):
             self._last_replay_was_pass2 = False
             self.set_mtp_bridge_active(False)
             return False
+        # W8-7 AutoThink convergence coupling: when AutoThink is about to
+        # close `[/THINK]` this round (budget reached or DEER/CORE early-exit
+        # armed), skip Pass 2 immediately — the latent re-run would be wasted
+        # on a converged wrap-up. Pure CPU flag check, zero GPU ops.
+        if self._autothink_suppress:
+            self._cond_active = False
+            self._cond_sticky_left = 0
+            self._last_replay_was_pass2 = False
+            self.set_mtp_bridge_active(False)
+            return False
         # W8-5 Feature B `DLoop` (arXiv:2610.07659) predictive dispatch: a low
         # async MTP step-0 confidence predicts a bad draft, so proactively arm
         # Pass 2 for this round — zero extra GPU kernels, zero host sync.
@@ -1246,6 +1680,38 @@ class Mistral5LoopCoreController(nn.Module):
             conv_state.index_copy_(0, slots, saved_conv)
             ssm_state.index_copy_(0, slots, saved_ssm)
 
+    def _pass2_next_reads_dead(self, layers: nn.ModuleList, idx: int) -> bool:
+        """True when the `loop_block_input` returned by Core layer `idx` on
+        Pass 2 is discarded by `run_pass2` (so its fused next-layer read is
+        dead work). Mirrors the exact reset conditions in the Pass-2 loop."""
+        if idx == self.end_layer - 1:
+            # run_pass2 returns `(merged, None)` — the readout read is dead.
+            return True
+        key = str(idx)
+        if self.cfg.mode == "gated" and (
+            key in self.layer_adapters
+            or (
+                self.cfg.cross_pass_mode == "depth_attn"
+                and idx in self.capture_layer_indices
+            )
+            or (self.loop_res is not None and idx == self.midpoint_layer)
+        ):
+            return True
+        if self.cfg.skip_gdp and idx + 1 < self.end_layer:
+            # A Skip-GDP GDP+None next layer early-returns `(streams, None)`.
+            nxt = layers[idx + 1]
+            attn = getattr(nxt, "self_attn", None)
+            is_sparse_mqa = attn is not None and hasattr(attn, "attn") and hasattr(
+                attn, "indexer"
+            )
+            if (
+                getattr(nxt, "mlp", None) is None
+                and attn is not None
+                and not is_sparse_mqa
+            ):
+                return True
+        return False
+
     def _set_pass2_flags(
         self,
         layers: nn.ModuleList,
@@ -1256,6 +1722,17 @@ class Mistral5LoopCoreController(nn.Module):
             layer = layers[idx]
             layer._loop_pass2_active = active
             layer._loop_pass2_skip_gdp = active and self.cfg.skip_gdp
+            # W8-7 S3: `run_pass2` discards `loop_block_input` right after
+            # the LAST Core layer (returns `None` at exit), after layers whose
+            # adapter / cross-pass mixer output resets it to `None`, and
+            # before GDP+None layers under Skip-GDP (they early-return
+            # `None`). Computing this layer's `next_wide_reads()` on Pass 2 is
+            # then 100% dead work — flag it so `Mistral5DecoderLayer.forward`
+            # / `_forward_pass2_mlp_only` issue a pure write instead of a
+            # fused write+read. Cleared in the `finally` via `active=False`.
+            layer._loop_pass2_skip_next_reads = (
+                active and self._pass2_next_reads_dead(layers, idx)
+            )
             attn = getattr(layer, "self_attn", None)
             if attn is not None and hasattr(attn, "attn") and hasattr(attn, "indexer"):
                 attn._loop_pass2_readonly_kv = active
@@ -1287,24 +1764,32 @@ class Mistral5LoopCoreController(nn.Module):
                 )
             mlp = getattr(layer, "mlp", None)
             if mlp is not None and hasattr(mlp, "experts"):
+                key = str(idx)
                 mlp._loop_pass2_active = active
                 mlp._loop_pass2_moe_spec = active and self.cfg.moe_spec_gpu_only
                 mlp._loop_pass2_allow_vault = active and self.cfg.moe_spec_allow_vault
                 mlp._loop_pass2_top_k = self.cfg.pass2_top_k if active else None
-                # W8-5 Design C1 compact-gather: `None` whenever Pass-2 flags
-                # are cleared (`finally`), so GDP mixing is never contaminated
-                # and the lossless path never enters the compact MoE branch.
-                mlp._loop_pass2_compact_idx = compact_idx if active else None
-                key = str(idx)
                 mlp._loop_pass2_router_bias = (
                     self.router_biases[key]
                     if (active and key in self.router_biases)
                     else None
                 )
+                # W8-5 Design C1 compact-gather: `None` whenever Pass-2 flags
+                # are cleared (`finally`), so GDP mixing is never contaminated
+                # and the lossless path never enters the compact MoE branch.
+                mlp._loop_pass2_compact_idx = compact_idx if active else None
                 fe = mlp._get_humming_fe() if hasattr(mlp, "_get_humming_fe") else None
                 cache = getattr(fe, "_expert_cache", None) if fe is not None else None
                 if cache is not None:
                     cache._loop_pass2_active = active
+                    # W8-7 light S1: GPU0-only Pass-2 residency guarantee
+                    # (no vault). Combined with `cache._full_gpu0_residency`
+                    # this lets `finish_layer_hybrid` skip the join kernel.
+                    cache._loop_pass2_gpu0_only = (
+                        active
+                        and self.cfg.moe_spec_gpu_only
+                        and not self.cfg.moe_spec_allow_vault
+                    )
                     c_idx = getattr(fe, "_cache_layer_idx", -1)
                     deferred = getattr(cache, "_deferred_promo_layers", None)
                     defer_now = getattr(cache, "_defer_promo_now", None)
@@ -1374,6 +1859,11 @@ class Mistral5LoopCoreController(nn.Module):
                 and not self._think_phase_active
                 and not capturing
             ):
+                self.set_mtp_bridge_active(False)
+                return pass1_exit_streams, pass1_next_block_input
+            # W8-7 AutoThink convergence coupling (eager mirror of the
+            # `decide_next_pass2` gate below).
+            if self._autothink_suppress and not capturing:
                 self.set_mtp_bridge_active(False)
                 return pass1_exit_streams, pass1_next_block_input
             # Eager conditional halting gate (skipped during CUDA graph capture
@@ -1567,7 +2057,17 @@ def apply_loop_pass2_moe_spec(
     router_logits: torch.Tensor,
     mlp: nn.Module,
 ) -> torch.Tensor:
-    """Apply optional LOOM Pass-2 router bias and MoE-Spec GPU-residency mask."""
+    """Apply optional LOOM Pass-2 router bias and MoE-Spec GPU-residency mask.
+
+    W8-7 S2: when the sigmoid loop-aware router fully owns the Pass-2 bias+
+    mask (`mlp._loop_pass2_fused_route`, both bias spaces), this is a no-op —
+    `_loop_aware_routing` applies the bias and the GPU0-residency mask with a
+    SINGLE `get_loop_pass2_moe_spec_mask` call per layer, eliminating the
+    duplicate mask computation + application that ran here before every
+    `select_experts`.
+    """
+    if getattr(mlp, "_loop_pass2_fused_route", False):
+        return router_logits
     router_bias = getattr(mlp, "_loop_pass2_router_bias", None)
     if router_bias is not None:
         router_logits = (

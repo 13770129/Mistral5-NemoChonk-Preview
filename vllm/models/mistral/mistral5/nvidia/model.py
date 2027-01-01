@@ -848,6 +848,18 @@ class Mistral5DecoderLayer(nn.Module):
             if extra_update is not None:
                 update = update + extra_update
             return connection.write(residual_streams, update), None
+        if getattr(self, "_loop_pass2_skip_next_reads", False):
+            # W8-7 S3: on Skip-GDP Pass 2, `run_pass2` discards this layer's
+            # returned `block_input` (adapter/mixer reset, GDP+None early
+            # return, or Core exit) — the fused next-layer wide read would be
+            # 100% dead work. Issue a pure write instead; the consumer
+            # recomputes its reads from the fresh streams. Zero cost on
+            # Pass 1 (the flag is always False there).
+            if reduce_update:
+                update = tensor_model_parallel_all_reduce(update)
+            if extra_update is not None:
+                update = update + extra_update
+            return connection.write(residual_streams, update), None
         return connection.write_and_read(
             residual_streams,
             update,
@@ -1010,6 +1022,15 @@ class Mistral5DecoderLayer(nn.Module):
                     inplace=True,
                 )
         if self.next_wide_reads is None:
+            if reduce_update:
+                update = tensor_model_parallel_all_reduce(update)
+            if extra_update is not None:
+                update = update + extra_update
+            return connection.write(residual_streams, update), None
+        if getattr(self, "_loop_pass2_skip_next_reads", False):
+            # W8-7 S3: pure write — see the same branch in `forward` above
+            # (this Skip-GDP Pass-2 path never has a consumer for the dead
+            # next-layer wide read).
             if reduce_update:
                 update = tensor_model_parallel_all_reduce(update)
             if extra_update is not None:
@@ -1253,13 +1274,21 @@ class Mistral5Model(nn.Module, EagleModelMixin):
                     and not loop_pass1_only
                     and idx == loop_core.start_layer
                 ):
-                    loop_entry_streams = residual_streams.clone()
+                    # W8-7 S3: alias instead of `.clone()`. Wide-residual
+                    # writes are strictly out-of-place (`connection.write`
+                    # returns a fresh tensor; the fused wide-write-read op
+                    # emits a new `new_streams` buffer), so the Pass-1 tensor
+                    # captured here is immutable for the rest of the round —
+                    # the clone was pure dead memory traffic (3 streams x H
+                    # x M bytes copied per decode round). Same below for the
+                    # cross-pass saved states, which Pass 2 only ever reads.
+                    loop_entry_streams = residual_streams
                 layer = self.layers[idx]
                 residual_streams, block_input = layer(
                     positions, residual_streams, block_input
                 )
                 if idx in loop_capture_indices:
-                    loop_saved_states[idx] = residual_streams.clone()
+                    loop_saved_states[idx] = residual_streams
                 if loop_active and idx == loop_core.end_layer - 1:
                     if loop_pass1_only:
                         assert loop_core is not None
@@ -1616,6 +1645,18 @@ class Mistral5ForCausalLM(
             return None
         if np.any(sampler.has_extra_logits_proc[idx_mapping_np]):
             return None
+        # W8-7 P1-6: a mixed prefill+decode batch containing a request that
+        # still awaits its step-0 round with a `[THINK]` ban armed — bail for
+        # this single round so `Sampler` / `RejectionSampler` can mask
+        # `[THINK]` BEFORE `apply_min_p` (0.1% of rounds; `exact_ze_argmax`
+        # has no pre-min_p masking hook). Host-only check.
+        autothink = getattr(sampler, "autothink", None)
+        if (
+            autothink is not None
+            and autothink.any_ban
+            and autothink.any_awaiting_step0(idx_mapping_np)
+        ):
+            return None
         if (
             envs.VLLM_BATCH_INVARIANT
             and sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
@@ -1685,6 +1726,27 @@ class Mistral5ForCausalLM(
             sampler.use_fp64_gumbel,
             grammar_mask=grammar_mask,
         )
+        # W8-7 AutoThink: zero-overhead budget-forcing hook that keeps the
+        # `SplitDF12LMHead` fast path 100% active (NO `has_extra_logits_proc`
+        # flip, NO LogitsProcessor). On 99.8% of rounds `any_forced_end` is
+        # False -> zero GPU ops (single attribute check). On the ONE round
+        # where AutoThink closes `[/THINK]` (budget reached or DEER/CORE
+        # early-exit), ONLY row `start_idx + 0` of the flagged request is
+        # forced to the end marker — rows `1..7` stay untouched, so MTP-7
+        # drafts after `[/THINK]` are rejected losslessly by
+        # `_exact_ze_verify_and_count_kernel` with NO `[/THINK][/THINK]`
+        # double emission.
+        if autothink is not None and autothink.any_forced_end:
+            force_action = autothink.force_action.gpu
+            per_row_action = force_action.index_select(
+                0, input_batch.expanded_idx_mapping
+            )
+            row0_hit = (per_row_action > 0) & (
+                input_batch.expanded_local_pos == 0
+            )
+            best_tok = torch.where(
+                row0_hit, per_row_action.to(best_tok.dtype), best_tok
+            )
         sampled = draft_sampled.new_empty(
             input_batch.num_reqs,
             rejection_sampler.num_speculative_steps + 1,

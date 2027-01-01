@@ -761,7 +761,9 @@ class DraftModelSpeculator(BaseSpeculator):
                 )
                 sampled = vocab_id_map[sampled].to(torch.int64)
         if (
-            self.early_exit_tau > 0.0 or getattr(self, "_dloop_conf_enabled", False)
+            self.early_exit_tau > 0.0
+            or getattr(self, "_dloop_conf_enabled", False)
+            or getattr(self, "_autothink_conf_enabled", False)
         ) and getattr(self, "_is_step0_prefill", False):
             lf = logits.float()
             mx = lf.max(dim=-1, keepdim=True).values

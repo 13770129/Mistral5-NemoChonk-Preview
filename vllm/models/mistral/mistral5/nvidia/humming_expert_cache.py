@@ -446,6 +446,16 @@ class HummingExpertCache:
         if self._remote_vault2 is not None:
             unique_gpu_keys |= self._remote_vault2.resident_keys
         unique_gpu_experts = len(unique_gpu_keys)
+        # W8-7 light S1: GPU0-only FULL-residency latch. True when EVERY
+        # expert of every layer is GPU0-resident by construction (host-known,
+        # zero syncs): then the Pass-2 GPU0-only routing mask trivially
+        # guarantees zero expert misses for every round, so
+        # `finish_layer_hybrid` can skip the mailbox/vault `join` kernel
+        # launch bit-exactly (nothing to merge). Maintained by
+        # `expand_active_slots` / `shrink_to_free`.
+        self._full_gpu0_residency = (
+            int((slot_of_cpu >= 0).sum()) >= self.num_layers * self.num_experts
+        )
         try:
             vault_promo_thresh = int(
                 os.getenv("VLLM_HUMMING_VAULT_PROMOTE_THRESH", "0")
@@ -1035,7 +1045,23 @@ class HummingExpertCache:
     ) -> None:
         assert self._cpu_moe is not None
         vault_kwargs = self._finish_layer_hybrid_pre(layer_idx)
-        self._cpu_moe.join(output, num_tokens, **vault_kwargs)
+        if (
+            not vault_kwargs
+            and getattr(self, "_loop_pass2_active", False)
+            and getattr(self, "_loop_pass2_gpu0_only", False)
+            and getattr(self, "_full_gpu0_residency", False)
+        ):
+            # W8-7 light S1: GPU0-only Pass 2 with FULL expert residency —
+            # every routed expert hit the GPU0 pool (`tok_hit_counts ==
+            # top_k`, zero mailbox rows, zero CPU-pool work, no `dev_seq`
+            # advance), so the mailbox/vault merge adds exactly zero and the
+            # `hybrid_join_kernel` launch is skipped bit-exactly. `output`
+            # was already fully written by `moe_fused_mul_sum`. NEVER applied
+            # to `finish_layer_hybrid_fused` (its kernel computes the
+            # mul-sum itself) and never when a vault is engaged.
+            pass
+        else:
+            self._cpu_moe.join(output, num_tokens, **vault_kwargs)
         self._finish_layer_hybrid_post(layer_idx)
 
     def finish_layer_hybrid_fused(
@@ -1261,6 +1287,10 @@ class HummingExpertCache:
                 self.usage.copy_(
                     torch.as_tensor(usage_list, dtype=torch.int64))
                 torch.cuda.synchronize(self.device)
+                self._full_gpu0_residency = (
+                    sum(1 for v in slot_list if v >= 0)
+                    >= self.num_layers * self.num_experts
+                )
             logger.info(
                 "HummingExpertCache elastic VMM expanded: %d -> %d/%d slots"
                 " (%.1f%%, %.2f GiB)",
@@ -1289,6 +1319,21 @@ class HummingExpertCache:
         self._peak_active_slots = max(
             self._peak_active_slots, new_slots
         )
+        # W8-7 P1-10 light S1: exact latch refresh. Shrinking can only LOSE
+        # GPU0-resident experts (tail-slot invalidation), never gain them:
+        # below full capacity the latch is trivially False; at/above it, the
+        # latch survives only if it was already True AND every expert is
+        # still GPU0-resident (`slot_of >= 0`). `shrink_to_free` is already
+        # a rare host-synced VMM op, so this `.item()` adds no hot-path
+        # cost while being 100% exact.
+        total = self.num_layers * self.num_experts
+        if new_slots < total:
+            self._full_gpu0_residency = False
+        else:
+            self._full_gpu0_residency = (
+                self._full_gpu0_residency
+                and bool((self.slot_of >= 0).all().item())
+            )
         freed = (
             (old_slots - new_slots)
             // self._vmm_pool.slab_slots

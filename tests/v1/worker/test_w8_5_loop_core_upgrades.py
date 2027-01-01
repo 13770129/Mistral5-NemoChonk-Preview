@@ -2562,6 +2562,7 @@ def test_w8_6_step0_bridge_and_kv_only_conf_speculator_wiring() -> None:
         share_mtp_topk_indices=False,
         num_speculative_steps=4,
         _dloop_conf_enabled=False,
+        _autothink_conf_enabled=False,
         step0_max_prob=torch.tensor([0.1, 0.2, 0.3]),
     )
 

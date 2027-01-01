@@ -1448,6 +1448,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         preempted_req_ids = scheduler_output.preempted_req_ids
         if preempted_req_ids:
             finished_req_ids = finished_req_ids.union(preempted_req_ids)
+        # W8-7 P0-2: AutoThink per-request cleanup MUST run BEFORE the
+        # `_remove_request` loop, while `req_id_to_index` still maps each
+        # finished `req_id` to its slot.
+        at = self._get_autothink_ref()
+        if at is not None and finished_req_ids:
+            at.on_finished_reqs(finished_req_ids)
         # Sorted so every TP rank frees request slots in the same order.
         # Features like batch-sharded sampling derive rank request ownership
         # from the slot index.
@@ -1508,6 +1514,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return lc
         self._loop_core_think_ref = None
         return None
+
+    def _get_autothink_ref(self):
+        """W8-7: cached `AutoThinkController` ref (`None` when disabled —
+        `VLLM_MISTRAL5_AUTOTHINK=0` never constructs one, so this is a
+        single cached-attribute check per step)."""
+        ref = getattr(self, "_autothink_think_ref", False)
+        if ref is not False:
+            return ref
+        at = getattr(getattr(self, "sampler", None), "autothink", None)
+        self._autothink_think_ref = at
+        return at
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None:
@@ -2061,6 +2078,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         sampler_output: SamplerOutput | None
+        at_think = self._get_autothink_ref()
         if input_batch.num_reqs == 0:
             # This rank owns no requests this step. It contributes an
             # all-padding block to the gather below.
@@ -2072,6 +2090,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
+            # W8-7 P1-6: step-0 `[THINK]` ban on a mixed prefill+decode batch
+            # (a banned request awaiting its step-0 round) — mask `[THINK]`
+            # BEFORE the rejection sampler's `apply_min_p`, on a clone so raw
+            # logits stay intact for logprobs. Rare (rounds that contain a
+            # step-0 banned request).
+            # W8-7 Round-2 P0: host-side gate — ZERO GPU-to-CPU sync (the old
+            # `bool(row_ban.any())` read a GPU tensor back to the CPU).
+            if (
+                at_think is not None
+                and at_think.any_ban
+                and at_think.any_awaiting_step0(input_batch.idx_mapping_np)
+                and bool(
+                    np.any(at_think.step0_ban.np[input_batch.idx_mapping_np] > 0)
+                )
+            ):
+                row_ban = (
+                    at_think.step0_ban.gpu.index_select(
+                        0, input_batch.expanded_idx_mapping
+                    )
+                    > 0
+                ) & (input_batch.expanded_local_pos == 0)
+                # ALWAYS clone before masking: the caller's raw `logits`
+                # (raw_logprobs / raw_logits) is never mutated in place.
+                logits = logits.clone()
+                logits[row_ban, at_think.think_start_id] = float("-inf")
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
@@ -2083,6 +2126,65 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     else None
                 ),
             )
+
+        # W8-7 P1-6: fallback spec-decode force hook — `try_split_lm_head_sample`
+        # returned `None` (e.g. min_p / logprobs / adaptive verification) and
+        # AutoThink wants to close `[/THINK]`: force verified column 0 of the
+        # flagged rows to the end marker and invalidate their remaining draft
+        # columns, matching the `try_split_lm_head_sample` row-0 semantics.
+        # Runs on the (possibly shard-local) output BEFORE the TP gather so
+        # `idx_mapping` matches the output rows.
+        # W8-7 Round-2 P0: gated on `num_draft_tokens > 0` (`Sampler.__call__`
+        # already handles the `num_draft_tokens == 0` path) and on a HOST-side
+        # `np.any` — the old `bool(force_hit.any())` was a GPU-to-CPU sync.
+        if (
+            sampler_output is not None
+            and at_think is not None
+            and at_think.any_forced_end
+            and input_batch.num_reqs > 0
+            and input_batch.num_draft_tokens > 0
+            and bool(
+                np.any(at_think.force_action.np[input_batch.idx_mapping_np] > 0)
+            )
+        ):
+            per_req_force = at_think.force_action.gpu.index_select(
+                0, input_batch.idx_mapping
+            )
+            force_hit = per_req_force > 0
+            if sampler_output.num_sampled is not None:
+                # Chunked-prefilling rows with `num_sampled == 0` have no
+                # sampled column to force — leave them completely untouched.
+                force_hit = force_hit & (sampler_output.num_sampled > 0)
+            sampled_ids = sampler_output.sampled_token_ids
+            sampled_ids[:, 0] = torch.where(
+                force_hit, per_req_force.to(sampled_ids.dtype), sampled_ids[:, 0]
+            )
+            if sampled_ids.shape[1] > 1:
+                sampled_ids[:, 1:] = torch.where(
+                    force_hit.unsqueeze(1), -1, sampled_ids[:, 1:]
+                )
+            if sampler_output.num_sampled is not None:
+                orig_num_sampled = sampler_output.num_sampled
+                sampler_output.num_sampled = torch.where(
+                    force_hit,
+                    torch.ones_like(orig_num_sampled),
+                    orig_num_sampled,
+                )
+                if sampler_output.num_rejected is not None:
+                    # Forcing column 0 replaces the first verified token with
+                    # `[/THINK]`, so the rollback must account for the FULL
+                    # previously-verified run — NOT zeros: on MTP-7 with
+                    # `query_len == 8` (`orig_num_sampled + orig_num_rejected
+                    # == 8`), the forced row gets `num_rejected == 7` so the
+                    # postprocess computed delta is `8 - 7 == +1` (exactly
+                    # the one `[/THINK]` marker), never a phantom 8-token
+                    # append.
+                    orig_num_rejected = sampler_output.num_rejected
+                    sampler_output.num_rejected = torch.where(
+                        force_hit,
+                        (orig_num_sampled + orig_num_rejected - 1).clamp_min(0),
+                        orig_num_rejected,
+                    )
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
@@ -2529,6 +2631,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.forward_start()
 
         lc_think = self._get_loop_core_think_ref()
+        at_think = self._get_autothink_ref()
+        if at_think is not None:
+            # W8-7 P0-1 belt-and-suspenders: refresh the UVA buffers before
+            # every forward (pure host-side; two bool checks when clean).
+            # Steady-state decode rounds are already covered by the
+            # `observe_sampled_tokens` callback.
+            at_think.apply_staged_writes()
         if lc_think is not None:
             # W8-5 Feature B `DLoop`: feed the latest async MTP step-0
             # confidence into the predictive dispatch (zero host sync).
@@ -2537,6 +2646,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     getattr(self.speculator, "_last_step0_conf", 1.0)
                 )
             lc_think.sync_active_reqs(input_batch.req_ids)
+            # W8-7 AutoThink + AutoLoop convergence coupling: when AutoThink
+            # is about to close `[/THINK]` (budget reached or DEER/CORE
+            # early-exit armed), `decide_next_pass2()` skips Pass 2 on this
+            # round (one CPU bool store; no-op when AutoThink is off).
+            if at_think is not None:
+                lc_think.set_autothink_gate(
+                    at_think.should_suppress_loop(input_batch.req_ids)
+                )
             # W8-6 P1-1: default-safe reset for ALL prefill / piecewise /
             # large-batch / non-loop steps — a stale `1.0` from a previous
             # Pass-2 round must NEVER leak onto Pass-1 / prefill / eager
@@ -2545,6 +2662,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # FULL replay re-arms the flag right below, and with cond_loop
             # `decide_next_pass2()` inside `run_fullgraph` owns the flag.)
             lc_think.set_mtp_bridge_active(False)
+        if (
+            at_think is not None
+            and self.speculator is not None
+            # W8-7 P0-4: feed DEER/CORE ONLY from a confidence-enabled
+            # speculator AND only after a real async step-0 D2H readout —
+            # the speculator's 1.0 pre-measurement default must never
+            # appear as a live signal (it would instantly "plateau").
+            and (
+                getattr(self.speculator, "_dloop_conf_enabled", False)
+                or getattr(self.speculator, "_autothink_conf_enabled", False)
+                or getattr(self.speculator, "_early_exit_enabled", False)
+            )
+            and getattr(self.speculator, "_has_real_step0_conf", False)
+        ):
+            at_think.observe_mtp_confidence(self.speculator._last_step0_conf)
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2779,6 +2911,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._get_num_drafted_and_verified(input_batch)
         )
         lc_think = self._get_loop_core_think_ref()
+        # W8-7: AutoThink observes verified sampled tokens on the same async
+        # CPU callback as the loop core (zero GPU sync). With AutoThink
+        # disabled this stays exactly the W8-5 callback.
+        at_think = self._get_autothink_ref()
+        on_sampled = None
+        if lc_think is not None and at_think is not None:
+
+            def on_sampled(req_ids, sampled_token_ids):
+                lc_think.observe_sampled_tokens(req_ids, sampled_token_ids)
+                at_think.observe_sampled_tokens(req_ids, sampled_token_ids)
+
+        elif at_think is not None:
+            on_sampled = at_think.observe_sampled_tokens
+        else:
+            on_sampled = (
+                lc_think.observe_sampled_tokens if lc_think is not None else None
+            )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2791,9 +2940,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
-            on_sampled_tokens=(
-                lc_think.observe_sampled_tokens if lc_think is not None else None
-            ),
+            on_sampled_tokens=on_sampled,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

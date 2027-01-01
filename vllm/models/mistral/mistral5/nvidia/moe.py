@@ -69,6 +69,16 @@ def _sigmoid_bias_topk_kernel(
     BLOCK_K: tl.constexpr,
     BITONIC: tl.constexpr,
     HAS_PADDING: tl.constexpr,
+    # W8-7 S2: `CAP_TOPK` < TOPK enables the fused Pass-2 top-k cap: a
+    # second-stage top-`CAP_TOPK` selection by unbiased sigmoid weight within
+    # the `TOPK` bias-ranked candidates, renormalized over the survivors.
+    # This replaces the ~15-op `apply_loop_pass2_topk_cap` PyTorch chain and
+    # emits tight `[M, CAP_TOPK]` outputs (no `-1` padding slots). When
+    # `CAP_TOPK == TOPK` the branch compiles away and the kernel is
+    # bit-identical to the W8-4 single-stage kernel (Pass 1 untouched).
+    CAP_TOPK: tl.constexpr,
+    CAPK: tl.constexpr,
+    OUTK: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     row_ptr = logits_ptr + row * logits_stride
@@ -96,15 +106,60 @@ def _sigmoid_bias_topk_kernel(
             best_id = (BLOCK_E - 1 - (best & 0x7FFFFFFF)).to(tl.int32)
             topk_ids = tl.where(k_cols == k, best_id, topk_ids)
 
-    weights = tl.load(row_ptr + topk_ids, mask=k_mask, other=0.0)
-    weights = tl.where(k_mask, tl.sigmoid(weights), 0.0)
-    weights = weights / tl.sum(weights, axis=0) * routed_scale
-    if HAS_PADDING:
-        is_padding = tl.load(is_padding_ptr + row)
-        topk_ids = tl.where(is_padding, -1, topk_ids)
-        weights = tl.where(is_padding, 0.0, weights)
-    tl.store(topk_ids_ptr + row * TOPK + k_cols, topk_ids, mask=k_mask)
-    tl.store(topk_weights_ptr + row * TOPK + k_cols, weights, mask=k_mask)
+    if CAP_TOPK < TOPK:
+        # W8-7 S2 fused `pass2_top_k` cap. Semantics match
+        # `apply_loop_pass2_topk_cap(topk_weights, topk_ids, p2k)` exactly:
+        # keep the top-`CAP_TOPK` candidates ranked by *unbiased* sigmoid
+        # weight (bias-free) among the `TOPK` bias-ranked winners, renormalize
+        # the kept weights to `routed_scale` total, and emit tight
+        # `[M, CAP_TOPK]` ids/weights (kept lanes are weight-descending).
+        w_sel = tl.load(row_ptr + topk_ids, mask=k_mask, other=0.0)
+        w_sel = tl.where(k_mask, tl.sigmoid(w_sel), 0.0)
+        # Monotone packed keys: positive float bit patterns order correctly,
+        # low 32 bits carry the expert id (encoded) for direct recovery (no
+        # gather).
+        w_bits = w_sel.to(tl.int32, bitcast=True)
+        # Low 32 bits carry `BLOCK_E - 1 - id` so ties on identical weights
+        # resolve to the LOWER expert id — same parity as stage 1.
+        packed2 = (w_bits.to(tl.int64) << 32) | (
+            BLOCK_E - 1 - topk_ids
+        ).to(tl.int64)
+        packed2 = tl.where(k_mask, packed2, _INT64_MIN)
+        c_cols = tl.arange(0, CAPK)
+        if BITONIC:
+            top2 = tl.topk(packed2, CAPK)
+            cap_ids = ((BLOCK_E - 1) - (top2 & 0x7FFFFFFF)).to(tl.int32)
+        else:
+            cap_ids = tl.zeros((CAPK,), dtype=tl.int32)
+            packed2p = packed2
+            for k2 in tl.static_range(CAPK):
+                best2 = tl.max(packed2p, axis=0)
+                packed2p = tl.where(packed2p == best2, _INT64_MIN, packed2p)
+                cap_ids = tl.where(
+                    c_cols == k2,
+                    ((BLOCK_E - 1) - (best2 & 0x7FFFFFFF)).to(tl.int32),
+                    cap_ids,
+                )
+        c_mask = c_cols < OUTK
+        weights = tl.load(row_ptr + cap_ids, mask=c_mask, other=0.0)
+        weights = tl.where(c_mask, tl.sigmoid(weights), 0.0)
+        weights = weights / tl.sum(weights, axis=0) * routed_scale
+        if HAS_PADDING:
+            is_padding = tl.load(is_padding_ptr + row)
+            cap_ids = tl.where(is_padding, -1, cap_ids)
+            weights = tl.where(is_padding, 0.0, weights)
+        tl.store(topk_ids_ptr + row * OUTK + c_cols, cap_ids, mask=c_mask)
+        tl.store(topk_weights_ptr + row * OUTK + c_cols, weights, mask=c_mask)
+    else:
+        weights = tl.load(row_ptr + topk_ids, mask=k_mask, other=0.0)
+        weights = tl.where(k_mask, tl.sigmoid(weights), 0.0)
+        weights = weights / tl.sum(weights, axis=0) * routed_scale
+        if HAS_PADDING:
+            is_padding = tl.load(is_padding_ptr + row)
+            topk_ids = tl.where(is_padding, -1, topk_ids)
+            weights = tl.where(is_padding, 0.0, weights)
+        tl.store(topk_ids_ptr + row * TOPK + k_cols, topk_ids, mask=k_mask)
+        tl.store(topk_weights_ptr + row * TOPK + k_cols, weights, mask=k_mask)
 
 
 def sigmoid_bias_topk(
@@ -114,8 +169,14 @@ def sigmoid_bias_topk(
     routed_scale: float,
     bias_space: RouterBiasSpace,
     is_padding: torch.Tensor | None = None,
+    cap_topk: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused sigmoid routing with load-balancing bias (logit or score space)."""
+    """Fused sigmoid routing with load-balancing bias (logit or score space).
+
+    W8-7 S2: when `0 < cap_topk < topk`, the kernel additionally keeps only
+    the top-`cap_topk` candidates by unbiased sigmoid weight and renormalizes
+    over them, emitting tight `[M, cap_topk]` tensors (fused equivalent of
+    `loop_core.apply_loop_pass2_topk_cap`)."""
     num_tokens, num_experts = logits.shape
     assert bias.shape == (num_experts,), f"{bias.shape=} for {num_experts=}"
     assert logits.dtype == bias.dtype == torch.float32, (
@@ -123,10 +184,14 @@ def sigmoid_bias_topk(
     )
     assert 0 < topk <= num_experts, f"{topk=} for {num_experts=}"
     assert logits.stride(1) == 1 and bias.is_contiguous()
+    fused_cap = cap_topk is not None and 0 < cap_topk < topk
+    out_k = cap_topk if fused_cap else topk
     topk_weights = torch.empty(
-        num_tokens, topk, dtype=torch.float32, device=logits.device
+        num_tokens, out_k, dtype=torch.float32, device=logits.device
     )
-    topk_ids = torch.empty(num_tokens, topk, dtype=torch.int32, device=logits.device)
+    topk_ids = torch.empty(
+        num_tokens, out_k, dtype=torch.int32, device=logits.device
+    )
     match bias_space:
         case "logit":
             bias_on_logits = True
@@ -151,6 +216,9 @@ def sigmoid_bias_topk(
             BLOCK_K=max(triton.next_power_of_2(topk), 2),
             BITONIC=bitonic,
             HAS_PADDING=is_padding is not None,
+            CAP_TOPK=out_k,
+            CAPK=max(triton.next_power_of_2(out_k), 2),
+            OUTK=out_k,
             num_warps=num_warps,
         )
     return topk_weights, topk_ids
@@ -166,13 +234,30 @@ def sigmoid_bias_routing(
     routed_scale: float,
     bias_space: RouterBiasSpace,
     is_padding: torch.Tensor | None = None,
+    pass2_top_k: int | None = None,
+    fused_cap_ok: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Custom routing function for `FusedMoEFactory` matching Mistral 5 training."""
+    """Custom routing function for `FusedMoEFactory` matching Mistral 5 training.
+
+    W8-7 S2: `pass2_top_k` (when `0 < pass2_top_k < topk`) fuses the Pass-2
+    route cap into the Triton kernel on CUDA when the downstream MoE accepts
+    tight `[M, pass2_top_k]` outputs (`fused_cap_ok=True`, i.e. the Humming
+    hybrid backend), eliminating the ~15-op `apply_loop_pass2_topk_cap`
+    chain. Otherwise the cap is still applied via the padded
+    `apply_loop_pass2_topk_cap` reference path (keeps `[M, topk]` shapes),
+    so CPU tests and non-Humming backends stay bit-exact with W8-5."""
     del hidden_states
     assert renormalize, "Mistral 5 sigmoid routing always renormalizes top-k weights"
+    cap_topk = (
+        pass2_top_k
+        if (pass2_top_k is not None and 0 < pass2_top_k < topk)
+        else None
+    )
     if is_padding is None:
         is_padding = get_moe_padding_mask(gating_output.shape[0])
-    if router_biases is not None and gating_output.is_cuda:
+    if router_biases is not None and gating_output.is_cuda and (
+        cap_topk is None or fused_cap_ok
+    ):
         return sigmoid_bias_topk(
             gating_output,
             router_biases,
@@ -180,6 +265,7 @@ def sigmoid_bias_routing(
             routed_scale,
             bias_space,
             is_padding=is_padding,
+            cap_topk=cap_topk,
         )
     logits = gating_output.float()
     scores = torch.sigmoid(logits)
@@ -194,6 +280,14 @@ def sigmoid_bias_routing(
     if is_padding is not None:
         topk_ids = topk_ids.masked_fill(is_padding[:, None], -1)
         topk_weights = topk_weights.masked_fill(is_padding[:, None], 0.0)
+    if cap_topk is not None:
+        from vllm.models.mistral.mistral5.nvidia.loop_core import (
+            apply_loop_pass2_topk_cap,  # noqa: E501
+        )
+
+        topk_weights, topk_ids = apply_loop_pass2_topk_cap(
+            topk_weights, topk_ids, cap_topk
+        )
     return topk_weights, topk_ids
 
 
@@ -421,6 +515,12 @@ class MistralLatentMoE(nn.Module):
         self._loop_pass2_moe_spec: bool = False
         self._loop_pass2_allow_vault: bool = False
         self._loop_pass2_top_k: int | None = None
+        self._loop_pass2_router_bias: torch.Tensor | None = None
+        # W8-7 S2: when the loop-aware router owns the Pass-2 bias+mask
+        # (sigmoid scoring, both bias spaces), `apply_loop_pass2_moe_spec`
+        # becomes a no-op so the GPU0-residency mask is computed exactly
+        # ONCE per layer per forward instead of twice.
+        self._loop_pass2_fused_route: bool = False
         # W8-5 Design C1 compact-gather: set by the loop core only on
         # Skip-GDP Pass 2 (see `Mistral5LoopCoreController._set_pass2_flags`).
         self._loop_pass2_compact_idx: torch.Tensor | None = None
@@ -438,6 +538,11 @@ class MistralLatentMoE(nn.Module):
                 "yes",
                 "on",
             ):
+                # W8-7 S2 P1-7: the loop-aware router owns the Pass-2 bias+
+                # mask for BOTH bias spaces, so `apply_loop_pass2_moe_spec`
+                # is a no-op and the GPU0-residency mask is computed exactly
+                # ONCE per layer per forward (never double-executed).
+                self._loop_pass2_fused_route = True
 
                 def _loop_aware_routing(
                     hidden_states: torch.Tensor,
@@ -447,15 +552,48 @@ class MistralLatentMoE(nn.Module):
                     is_padding: torch.Tensor | None = None,
                 ) -> tuple[torch.Tensor, torch.Tensor]:
                     biases = self.router_biases
+                    p2b = self._loop_pass2_router_bias
+                    # W8-7 S2 P1-7: single Pass-2 router-bias application in
+                    # BOTH bias spaces, matching the W8-5 training semantics
+                    # `sigmoid(logits + p2b)` (logit space keys are then
+                    # `logits + p2b + bias`; score space `sigmoid(logits +
+                    # p2b) + bias` — exactly one p2b, never two).
+                    if p2b is not None:
+                        gating_output = gating_output + p2b.unsqueeze(0)
                     if self._loop_pass2_moe_spec:
                         from vllm.models.mistral.mistral5.nvidia.loop_core import (  # noqa: E501
                             get_loop_pass2_moe_spec_mask,
                         )
 
                         mask_out = get_loop_pass2_moe_spec_mask(self)
-                        if mask_out is not None and biases is not None:
-                            biases = biases.masked_fill(mask_out, -1e9)
-                    w, ids = sigmoid_bias_routing(
+                        if mask_out is not None:
+                            if biases is not None:
+                                # Fold into the router bias (BOTH bias
+                                # spaces): a disallowed expert can never
+                                # enter top-k (`keys = logits + bias` resp.
+                                # `sigmoid(logits) + bias` both go to -1e9)
+                                # while the unbiased sigmoid weight of every
+                                # SELECTED expert stays exact. Masking
+                                # `gating_output` alone would NOT exclude in
+                                # score space (`sigmoid(-1e9) == 0.0 + bias`
+                                # can beat a weak unmasked expert).
+                                biases = biases.masked_fill(mask_out, -1e9)
+                            else:
+                                # `router_biases is None`: mask the logits
+                                # directly so the GPU0-residency spec is
+                                # NEVER dropped.
+                                gating_output = gating_output.masked_fill(
+                                    mask_out.unsqueeze(0), -1e9
+                                )
+                    p2k = self._loop_pass2_top_k
+                    # Tight `[M, p2k]` fused-cap output is only verified
+                    # against the Humming hybrid kernels; without the
+                    # Humming expert-cache backend the cap still applies via
+                    # the padded `[M, topk]` reference path.
+                    fused_cap_ok = (
+                        p2k is not None and self._get_humming_fe() is not None
+                    )
+                    return sigmoid_bias_routing(
                         hidden_states,
                         gating_output,
                         topk,
@@ -464,15 +602,9 @@ class MistralLatentMoE(nn.Module):
                         routed_scale=routed_scale,
                         bias_space=bias_space,
                         is_padding=is_padding,
+                        pass2_top_k=p2k,
+                        fused_cap_ok=fused_cap_ok,
                     )
-                    p2k = self._loop_pass2_top_k
-                    if p2k is not None:
-                        from vllm.models.mistral.mistral5.nvidia.loop_core import (  # noqa: E501
-                            apply_loop_pass2_topk_cap,
-                        )
-
-                        w, ids = apply_loop_pass2_topk_cap(w, ids, p2k)
-                    return w, ids
 
                 routing_function = _loop_aware_routing
             else:

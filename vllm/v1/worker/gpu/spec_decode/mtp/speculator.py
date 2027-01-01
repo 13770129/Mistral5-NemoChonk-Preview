@@ -8,6 +8,10 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.models.mistral.mistral5.nvidia.autothink import (
+    _env_float,
+    _env_int,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.async_utils import new_d2h_stream, stream
 from vllm.v1.worker.gpu.spec_decode.draft_bridge import (
@@ -278,12 +282,27 @@ class MTPSpeculator(TargetDependentARSpeculator):
             in ("1", "true", "yes", "on")
             and _dloop_tau > 0.0
         )
+        # W8-7 P0-4: AutoThink DEER/CORE also needs the async step-0
+        # confidence ring — enabled when AutoThink is on with a real plateau
+        # config (`tau_conf < 1.0`, `plateau_k > 0`). Zero cost when
+        # `AUTOTHINK=0` and `LOOP_CORE=0`.
+        self._autothink_conf_enabled = (
+            os.environ.get("VLLM_MISTRAL5_AUTOTHINK", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            and _env_int("VLLM_MISTRAL5_AUTOTHINK_CONF_PLATEAU_K", 4) > 0
+            and _env_float("VLLM_MISTRAL5_AUTOTHINK_TAU_CONF", 0.88) < 1.0
+        )
         self._last_step0_conf: float = 1.0
+        # True only after a real async D2H confidence readout: the 1.0
+        # pre-measurement default must never feed DLoop / AutoThink as a
+        # live signal.
+        self._has_real_step0_conf = False
         self._early_exit_enabled = self.early_exit_tau > 0.0
         if (
             (self.adaptive_mtp and self.mtp_max_steps > self.mtp_min_steps)
             or self._early_exit_enabled
             or self._dloop_conf_enabled
+            or self._autothink_conf_enabled
         ):
             self._d2h_stream = new_d2h_stream(device)
             self._acc_ring_gpu = [
@@ -348,7 +367,9 @@ class MTPSpeculator(TargetDependentARSpeculator):
         # the `step0_max_prob` update), so a stale LOW confidence from an
         # earlier round could spuriously trigger `DLoop` Pass-2. An exact
         # suffix match IS a perfect draft -> confidence exactly 1.0.
-        if self._dloop_conf_enabled and self.step0_max_prob is not None:
+        if (
+            self._dloop_conf_enabled or self._autothink_conf_enabled
+        ) and self.step0_max_prob is not None:
             self.step0_max_prob[:num_reqs].fill_(1.0)
 
     def _prepare_unified_graph_predicates(
@@ -480,11 +501,16 @@ class MTPSpeculator(TargetDependentARSpeculator):
             return
         idx = self._acc_ring_idx
         if self._acc_ring_pending[idx] and self._acc_ring_events[idx].query():
-            if self._early_exit_enabled or self._dloop_conf_enabled:
+            if (
+                self._early_exit_enabled
+                or self._dloop_conf_enabled
+                or self._autothink_conf_enabled
+            ):
                 c = float(self._conf_ring_cpu[idx][0].item())
                 # `DLoop` reads the RAW latest confidence; early-exit keeps
                 # its own EMA smoothing on top.
                 self._last_step0_conf = c
+                self._has_real_step0_conf = True
                 if self._early_exit_enabled:
                     self._step0_conf_ema = 0.7 * self._step0_conf_ema + 0.3 * c
             if self.adaptive_mtp and self.mtp_max_steps > self.mtp_min_steps:
@@ -503,7 +529,11 @@ class MTPSpeculator(TargetDependentARSpeculator):
             self._acc_ring_cpu[idx].copy_(
                 self._acc_ring_gpu[idx], non_blocking=True
             )
-            if self._early_exit_enabled or self._dloop_conf_enabled:
+            if (
+                self._early_exit_enabled
+                or self._dloop_conf_enabled
+                or self._autothink_conf_enabled
+            ):
                 conf = self.step0_max_prob[: input_batch.num_reqs].mean()
                 self._conf_ring_gpu[idx][0] = conf
                 self._conf_ring_cpu[idx].copy_(
@@ -570,6 +600,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
         super().reset_state()
         self._step0_conf_ema = 1.0
         self._last_step0_conf = 1.0
+        self._has_real_step0_conf = False
         self._ema_last_ts = None
         if self.suffix_speculator is not None:
             self.suffix_speculator.reset_state()

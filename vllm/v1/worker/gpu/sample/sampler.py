@@ -9,6 +9,10 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
+from vllm.models.mistral.mistral5.nvidia.autothink import (
+    AutoThinkController,
+    maybe_create_autothink_controller,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
@@ -89,6 +93,13 @@ class Sampler:
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
         self.has_extra_logits_proc = np.zeros(max_num_reqs, dtype=bool)
+        # W8-7: opt-in `AutoThink` budget-forcing controller. `None` by
+        # default (`VLLM_MISTRAL5_AUTOTHINK=0`) -> zero overhead and zero
+        # behavior change; it NEVER sets `has_extra_logits_proc`, so the
+        # `SplitDF12LMHead` fast decode path stays 100% active.
+        self.autothink: AutoThinkController | None = (
+            maybe_create_autothink_controller(req_states)
+        )
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -113,6 +124,12 @@ class Sampler:
         )
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
+        if self.autothink is not None:
+            # W8-7: AutoThink deliberately does NOT contribute to
+            # `has_extra_logits_proc` / `needs_logits_processing` — its
+            # step-0 ban and split-LM-head row-0 force are enforced outside
+            # the logits-processor pipeline (zero decode impact).
+            self.autothink.add_request(req_idx, sampling_params)
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
@@ -126,6 +143,8 @@ class Sampler:
         self.logprob_token_ids_state.apply_staged_writes()
         if self.trace_replay_state is not None:
             self.trace_replay_state.apply_staged_writes()
+        if self.autothink is not None:
+            self.autothink.apply_staged_writes()
 
     def get_logprobs_dims(self, idx_mapping_np: np.ndarray) -> tuple[int, int] | None:
         """(num_logprobs, max_per_req_token_ids) for the given requests, or
@@ -157,6 +176,19 @@ class Sampler:
 
         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
 
+        # W8-7: step-0 `[THINK]` ban (prefill/step-0 path ONLY — this is the
+        # path taken when `num_draft_tokens == 0`, i.e. exactly the path that
+        # `try_split_lm_head_sample` declines). Host-only check -> zero GPU
+        # ops when no active request bans `[THINK]`; never applied during
+        # decode (`num_draft_tokens > 0`).
+        step0_ban_rows: np.ndarray | None = None
+        if (
+            self.autothink is not None
+            and self.autothink.any_ban
+            and input_batch.num_draft_tokens == 0
+        ):
+            step0_ban_rows = self.autothink.step0_ban_row_mask(idx_mapping_np)
+
         sampled, processed_logits = self.sample(
             logits,
             expanded_idx_mapping,
@@ -167,7 +199,30 @@ class Sampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
             return_logprobs=logprobs_dims is not None,
+            step0_ban_rows=step0_ban_rows,
         )
+
+        # W8-7 P1-6: non-speculative decode force hook — a flagged request's
+        # first sampled token is overwritten with `[/THINK]` AFTER sampling
+        # (before logprobs, like trace replay) and BEFORE the split/verify
+        # pipelines see it. Zero GPU ops on the 99.8% clean rounds.
+        if (
+            self.autothink is not None
+            and self.autothink.any_forced_end
+            and input_batch.num_draft_tokens == 0
+            # W8-7 Round-2 P1: host-side gate — ZERO GPU-to-CPU sync (the old
+            # `bool(row0_hit.any())` read a GPU tensor back to the CPU).
+            and bool(np.any(self.autothink.force_action.np[idx_mapping_np] > 0))
+        ):
+            row_force = self.autothink.force_action.gpu.index_select(
+                0, expanded_idx_mapping
+            )
+            row0_hit = row_force > 0
+            if expanded_local_pos is not None:
+                row0_hit = row0_hit & (expanded_local_pos == 0)
+            sampled = torch.where(
+                row0_hit, row_force.to(sampled.dtype), sampled
+            )
 
         if self.trace_replay_state is not None:
             # Overwrite sampled tokens with the replay trace up-front so that
@@ -296,7 +351,28 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
+        step0_ban_rows: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if step0_ban_rows is not None:
+            # W8-7 P0-3: index the `[max_num_reqs]` UVA buffer with the
+            # expanded (slot-id) mapping directly — NEVER the compact
+            # `[num_reqs]` numpy mask (slot IDs would index out of bounds /
+            # hit the wrong rows), and no per-step `from_numpy().to()` H2D
+            # copy. The `-inf` ban lands BEFORE `apply_sampling_params`, so
+            # `apply_min_p` renormalizes against the post-mask max.
+            # W8-7 Round-2 P1: ALWAYS clone — the caller's raw `logits` (used
+            # for `raw_logprobs` / `raw_logits`) is NEVER mutated in place,
+            # even when `needs_logits_processing` is True (the mask runs
+            # BEFORE `apply_sampling_params` copies into a fresh tensor, so a
+            # missing clone would corrupt the raw tensor). The host-side
+            # `step0_ban_rows is not None` gate already ran — NO
+            # `bool(row_ban.any())` GPU-to-CPU sync here.
+            row_ban = self.autothink.step0_ban.gpu.index_select(  # type: ignore[union-attr]
+                0, expanded_idx_mapping
+            ) > 0
+            logits = logits.clone()
+            think_id = self.autothink.think_start_id  # type: ignore[union-attr]
+            logits[row_ban, think_id] = float("-inf")
         processed_logits = self.apply_sampling_params(
             logits,
             expanded_idx_mapping,
