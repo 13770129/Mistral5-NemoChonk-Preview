@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 import os
 from collections.abc import Mapping
 from http import HTTPStatus
@@ -27,6 +28,35 @@ from vllm.renderers.inputs.preprocess import (
 from vllm.sampling_params import BeamSearchParams
 from vllm.tracing import contains_trace_headers, extract_trace_headers
 from vllm.utils import random_uuid
+
+# W8-8: prefix-cache salt for Engram-L1-Graft-V3 serving. Inlined here
+# (NOT imported from `vllm.models.mistral.mistral5.nvidia.engram_graft`)
+# so lossless / non-Mistral serving has zero extra import cost.
+ENGRAM_SALT = "__engram_l1_v3__"
+
+# Truthy values for the `VLLM_MISTRAL5_ENGRAM_GRAFT` master switch (kept
+# in sync with `engram_graft._env_flag`).
+_ENGRAM_GRAFT_FLAGS = ("1", "true", "yes", "on")
+
+
+def _parse_valid_alpha(raw: object) -> float:
+    """Parse an `engram_alpha` request value, rejecting bools and
+    non-finite floats with a `ValueError` (P1-3).
+
+    `True` / `False` are common JSON accidentals (a boolean is not an
+    alpha), and `inf` / `nan` would poison both the graft equation and the
+    per-alpha cache salt. Negative values are returned unchanged (callers
+    treat `<= 0.0` as an explicit opt-out).
+    """
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid engram_alpha (bool): {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid engram_alpha: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Invalid engram_alpha (non-finite): {raw!r}")
+    return val
 
 
 class BaseServing:
@@ -289,6 +319,76 @@ class BaseServing:
         extra = dict(sampling_params.extra_args) if sampling_params.extra_args else {}
         extra.setdefault("loop_core_enabled", bool(request_model in loop_aliases))
         sampling_params.extra_args = extra
+
+    def _apply_engram_model_routing(
+        self,
+        request_model: str | None,
+        engine_input: EngineInput,
+        sampling_params: SamplingParams | BeamSearchParams,
+    ) -> None:
+        """W8-8: mark Engram-L1-Graft-V3 served-alias requests as opt-in
+        graft targets AND isolate their prefix cache.
+
+        Active when EITHER `VLLM_MISTRAL5_ENGRAM_MODEL_NAMES` lists aliases
+        OR the `VLLM_MISTRAL5_ENGRAM_GRAFT` master switch is on; when BOTH
+        are empty/off this is a 100% default-OFF no-op. Engram-alias
+        requests set `extra_args["engram_alpha"]` (an explicit caller
+        override in `vllm_xargs` wins) and append the `__engram_l1_v3__`
+        salt to `engine_input["cache_salt"]`: Layer-1 injection mutates the
+        residual stream feeding ALL downstream layers (L1..L39), so sharing
+        prefix KV blocks with lossless aliases would silently corrupt them.
+
+        The salt is also added when a caller explicitly passes
+        `engram_alpha > 0` on a NON-engram alias via `vllm_xargs` (even
+        with `VLLM_MISTRAL5_ENGRAM_MODEL_NAMES=""`, as long as the graft
+        flag is on), and is NOT added when the caller explicitly opts out
+        with `engram_alpha == 0.0`. Alphas other than 1.0 change the
+        injection magnitude, so they get their own isolated
+        `__engram_l1_v3__|a=<alpha>` salt suffix. Invalid values (bool /
+        non-finite) raise `ValueError` (P1-3).
+        """
+        engram_aliases = {
+            name.strip()
+            for name in os.getenv("VLLM_MISTRAL5_ENGRAM_MODEL_NAMES", "").split(",")
+            if name.strip()
+        }
+        graft_flag = (
+            os.getenv("VLLM_MISTRAL5_ENGRAM_GRAFT", "0").strip().lower()
+            in _ENGRAM_GRAFT_FLAGS
+        )
+        if not engram_aliases and not graft_flag:
+            # 100% default-OFF no-op: touch nothing at all.
+            return
+        if not isinstance(sampling_params, SamplingParams):
+            return
+        extra = dict(sampling_params.extra_args) if sampling_params.extra_args else {}
+        raw = extra.get("engram_alpha")
+        explicit = raw is not None
+        if explicit:
+            # Caller-provided value: bool / non-finite are rejected loudly.
+            alpha = _parse_valid_alpha(raw)
+        else:
+            try:
+                alpha = _parse_valid_alpha(
+                    os.getenv("VLLM_MISTRAL5_ENGRAM_ALPHA", "1.0")
+                )
+            except ValueError:
+                alpha = 0.0
+        is_alias = request_model in engram_aliases
+        if not (alpha > 0.0 and (is_alias or explicit)):
+            # Explicit opt-out (alpha == 0) or plain non-engram alias:
+            # leave SamplingParams and the cache salt untouched.
+            return
+        if is_alias and not explicit:
+            extra.setdefault("engram_alpha", alpha)
+            sampling_params.extra_args = extra
+        if isinstance(engine_input, dict):
+            if abs(alpha - 1.0) < 1e-6:
+                tag = ENGRAM_SALT
+            else:
+                tag = f"{ENGRAM_SALT}|a={alpha:.4g}"
+            salt = engine_input.get("cache_salt")
+            engine_input["cache_salt"] = f"{salt}|{tag}" if salt else tag
 
     def _response_model_name(
         self, request_model: str | None, lora_request: LoRARequest | None

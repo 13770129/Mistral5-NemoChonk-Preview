@@ -1149,6 +1149,41 @@ class Mistral5Model(nn.Module, EagleModelMixin):
                 WideRead(self.wide_residual_readout, self.norm),
             )
 
+        # W8-8: Native opt-in Engram-L1 Graft V3. Default OFF
+        # (`VLLM_MISTRAL5_ENGRAM_GRAFT=0`): `_engram_graft` stays `None` and
+        # `layers[0].next_wide_reads` above stays 100% untouched -> ZERO
+        # extra VRAM / GPU ops / host syncs, 144/144 bit-exact parity. The
+        # env fast-gate keeps even the module import off the lossless path.
+        self._engram_graft = None
+        if os.getenv("VLLM_MISTRAL5_ENGRAM_GRAFT", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            from vllm.models.mistral.mistral5.nvidia.engram_graft import (
+                EngramGraftConfig,
+                Mistral5EngramGraft,
+            )
+
+            engram_cfg = EngramGraftConfig.from_env(
+                model_path=vllm_config.model_config.model
+            )
+            if engram_cfg.enabled and self.start_layer <= 0 < self.end_layer:
+                engraft = Mistral5EngramGraft(
+                    engram_cfg, device=current_platform.device_type
+                )
+                # Bypass `nn.Module.__setattr__` so the graft (and its
+                # adapter buffers) never enters the module tree / state dict
+                # consumed by the weight loader.
+                object.__setattr__(self, "_engram_graft", engraft)
+                # Kill the L0 -> L1 `write_and_read` fusion: with the graft
+                # active, `layers[1]` must read the POST-Engram residual
+                # written by `connection.write` instead of a stale
+                # pre-Engram `block_input` snapshot (bit-exact vs. the
+                # fused kernel: identical FP32 FMA + store + load).
+                cast(Mistral5DecoderLayer, self.layers[0]).next_wide_reads = None
+
         self.sp_residual = make_sp_residual(vllm_config, self)
 
         from vllm.models.mistral.mistral5.nvidia.loop_core import (
@@ -1238,6 +1273,13 @@ class Mistral5Model(nn.Module, EagleModelMixin):
 
         num_tokens = positions.shape[-1]
         if self.sp_residual is not None and self.sp_residual.applies(num_tokens):
+            if getattr(self, "_engram_graft", None) is not None:
+                # W8-8 belt-and-suspenders: SP is unused on TP=1; never let
+                # the Engraft injection silently skip the s2 stream there.
+                raise NotImplementedError(
+                    "W8-8 Engram-L1 graft does not support the "
+                    "sequence-parallel residual path"
+                )
             residual_streams = sp_shard(residual_streams)
             with self.sp_residual.active():
                 block_input: tuple[WideReadResult, ...] | None = None
@@ -1252,6 +1294,7 @@ class Mistral5Model(nn.Module, EagleModelMixin):
 
         aux_hidden_states: list[torch.Tensor] = []
         block_input = None
+        engram_graft = getattr(self, "_engram_graft", None)
         loop_core = getattr(self, "_loop_core", None)
         loop_active = loop_core is not None and loop_core.should_loop_batch(num_tokens)
         loop_pass1_only = (
@@ -1287,6 +1330,15 @@ class Mistral5Model(nn.Module, EagleModelMixin):
                 residual_streams, block_input = layer(
                     positions, residual_streams, block_input
                 )
+                if engram_graft is not None and idx == 0:
+                    # W8-8: inject the Layer-1 Engram delta into residual
+                    # stream s2 AFTER L0 completes and BEFORE `layers[1]`
+                    # reads its input. With the graft enabled,
+                    # `layers[0].next_wide_reads` is `None`, so `block_input`
+                    # carries no stale pre-Engram snapshot here.
+                    residual_streams = engram_graft.apply_after_layer0(
+                        residual_streams
+                    )
                 if idx in loop_capture_indices:
                     loop_saved_states[idx] = residual_streams
                 if loop_active and idx == loop_core.end_layer - 1:

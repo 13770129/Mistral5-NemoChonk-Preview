@@ -1340,6 +1340,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
+        # W8-8 P0-4: size the static Engram graph buffers to the widest
+        # CUDA-graph capture BEFORE any graph is captured, so a capture can
+        # never exceed (and silently bake a NO-OP into) the Engram decode
+        # path (`apply_after_layer0` fail-louds if it ever does).
+        en_graft = self._get_engram_graft_ref()
+        if en_graft is not None:
+            capture_descs = (
+                getattr(self.cudagraph_manager, "_capture_descs", None) or {}
+            )
+            max_cap = max(
+                (d.num_tokens for descs in capture_descs.values() for d in descs),
+                default=0,
+            )
+            if max_cap > 0:
+                en_graft.ensure_graph_capacity(max_cap)
+
         start_time = time.perf_counter()
         with freeze_gc_for_cudagraph_capture():
             torch.accelerator.empty_cache()
@@ -1454,6 +1470,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         at = self._get_autothink_ref()
         if at is not None and finished_req_ids:
             at.on_finished_reqs(finished_req_ids)
+        # W8-8: drop Engram bridge/alpha state while the req_ids are still
+        # known (preempted requests are included, so a resume self-heals).
+        en = self._get_engram_graft_ref()
+        if en is not None and finished_req_ids:
+            en.finish_requests(finished_req_ids)
         # Sorted so every TP rank frees request slots in the same order.
         # Features like batch-sharded sampling derive rank request ownership
         # from the slot index.
@@ -1515,6 +1536,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._loop_core_think_ref = None
         return None
 
+    def _get_engram_graft_ref(self):
+        """W8-8: cached `Mistral5EngramGraft` ref (`None` when disabled -
+        `VLLM_MISTRAL5_ENGRAM_GRAFT=0` never constructs one, so this is a
+        single cached-attribute check per call site)."""
+        ref = getattr(self, "_engram_graft_ref", False)
+        if ref is not False:
+            return ref
+        model = getattr(self, "model", None)
+        lm = getattr(model, "language_model", None)
+        graft = None
+        for obj in (
+            model,
+            getattr(model, "model", None),
+            lm,
+            getattr(lm, "model", None),
+        ):
+            cand = getattr(obj, "_engram_graft", None)
+            if cand is not None:
+                graft = cand
+                break
+        self._engram_graft_ref = graft
+        return graft
+
     def _get_autothink_ref(self):
         """W8-7: cached `AutoThinkController` ref (`None` when disabled —
         `VLLM_MISTRAL5_AUTOTHINK=0` never constructs one, so this is a
@@ -1566,6 +1610,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     req_id,
                     new_req_data.prefill_token_ids,
                     extra_args=getattr(sampling_params, "extra_args", None),
+                )
+            en = self._get_engram_graft_ref()
+            if en is not None:
+                # W8-8: track the Engraft opt-in AND keep a CPU mirror of
+                # the EXACT prefill token ids so `prepare_batch` never
+                # reads the GPU-resident `all_token_ids` on the prefill
+                # path (zero host sync). `prefill_token_ids` is already a
+                # CPU list[int] of length `prefill_len` on real vLLM -
+                # including preemption-resume generated tokens - which is
+                # what P0-3 needs (NOT `num_prompt_tokens`).
+                en.add_request(
+                    req_id,
+                    sampling_params,
+                    token_ids=new_req_data.prefill_token_ids,
                 )
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
@@ -2630,6 +2688,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
+        en_graft = self._get_engram_graft_ref()
+        if en_graft is not None:
+            # W8-8: pre-graph CPU staging (hash / Mode 2B gate / batched
+            # pread / async H2D) BEFORE the model forward or CUDA-graph
+            # replay. Zero-op on lossless batches (single `any()` host
+            # check); the graph buffers keep padding slots at
+            # `valid_alpha = 0.0` so replays stay bit-exact.
+            en_graft.prepare_batch(
+                input_batch,
+                self.req_states,
+                padded_num_tokens=batch_desc.num_tokens,
+            )
+
         lc_think = self._get_loop_core_think_ref()
         at_think = self._get_autothink_ref()
         if at_think is not None:
@@ -2914,6 +2985,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # W8-7: AutoThink observes verified sampled tokens on the same async
         # CPU callback as the loop core (zero GPU sync). With AutoThink
         # disabled this stays exactly the W8-5 callback.
+        # W8-8 P0-2: the Engram graft deliberately has NO
+        # `observe_sampled_tokens` hook here - under `async_scheduling=True`
+        # this callback runs on the async-output busy-loop thread AFTER
+        # Step `T+1` has already started, so committed bridge state would
+        # race Step `T+1`'s `prepare_batch` (and `t0` could clobber).
+        # `prepare_batch` instead syncs the committed bridge on the MAIN
+        # worker thread from vLLM's ground-truth
+        # `req_states.num_computed_tokens.gpu` / `all_token_ids.gpu`.
         at_think = self._get_autothink_ref()
         on_sampled = None
         if lc_think is not None and at_think is not None:
@@ -2924,10 +3003,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         elif at_think is not None:
             on_sampled = at_think.observe_sampled_tokens
-        else:
-            on_sampled = (
-                lc_think.observe_sampled_tokens if lc_think is not None else None
-            )
+        elif lc_think is not None:
+            on_sampled = lc_think.observe_sampled_tokens
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
