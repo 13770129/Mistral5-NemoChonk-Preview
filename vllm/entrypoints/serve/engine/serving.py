@@ -59,6 +59,28 @@ def _parse_valid_alpha(raw: object) -> float:
     return val
 
 
+def _parse_suffix_start(raw: object) -> int:
+    """Parse the optional per-request `engram_suffix_start_pos` value
+    (mirrors `engram_graft._parse_suffix_start`, inlined here like
+    `_parse_valid_alpha` so non-Mistral serving pays zero extra import
+    cost): clamped to a non-negative int; invalid values fall back to `0`,
+    which never alters the cache salt (P1-1).
+
+    `True` / `False` are rejected BEFORE `int()` (a bool is not a
+    position, and `int(True) == 1` would otherwise silently arm a bogus
+    1-token suffix window); non-finite floats raise inside `int()`
+    (`float("inf")` -> `OverflowError`, `nan` -> `ValueError`) and are
+    absorbed into the same `0` fallback.
+    """
+    if isinstance(raw, bool):
+        return 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return val if val > 0 else 0
+
+
 class BaseServing:
     def __init__(
         self,
@@ -345,7 +367,11 @@ class BaseServing:
         with `engram_alpha == 0.0`. Alphas other than 1.0 change the
         injection magnitude, so they get their own isolated
         `__engram_l1_v3__|a=<alpha>` salt suffix. Invalid values (bool /
-        non-finite) raise `ValueError` (P1-3).
+        non-finite) raise `ValueError` (P1-3). A valid
+        `engram_suffix_start_pos > 0` (suffix-only groundwork) additionally
+        isolates under a `|s=<pos>` salt suffix (P1-1): suffix-only prefill
+        KV keeps every row before `<pos>` bit-exact lossless, so those
+        blocks must NEVER be shared with full-graft KV.
         """
         engram_aliases = {
             name.strip()
@@ -387,6 +413,14 @@ class BaseServing:
                 tag = ENGRAM_SALT
             else:
                 tag = f"{ENGRAM_SALT}|a={alpha:.4g}"
+            suffix_start = _parse_suffix_start(extra.get("engram_suffix_start_pos"))
+            if suffix_start > 0:
+                # P1-1: suffix-only prefill KV (rows before `<pos>` stay
+                # lossless) differs from full-graft prefill KV - isolate
+                # it under its own `|s=<pos>` salt suffix (mirroring
+                # `|a=<alpha>`) so suffix-only and full-graft requests
+                # can NEVER cross-contaminate prefix KV blocks.
+                tag = f"{tag}|s={suffix_start}"
             salt = engine_input.get("cache_salt")
             engine_input["cache_salt"] = f"{salt}|{tag}" if salt else tag
 

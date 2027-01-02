@@ -19,6 +19,12 @@
 // Kernels launch 4 warps per CTA; each warp owns one output row. Escape
 // lookups only run for 16-column chunks containing at least one nibble
 // equal to 15.
+//
+// Determinism note (W8-5 Track-5): every Exact-ZE / min_p temperature
+// division uses IEEE-754 round-to-nearest `__fdiv_rn` (never fast-approx
+// `__fdividef`), so `logprobs=False` (this CUDA path) is bit-exact with
+// `logprobs=True` (Triton `_exact_ze_target_argmax_kernel`, IEEE `/`) at
+// any temperature, at 0.00 ms/rd cost (memory-bound GEMV).
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1749,7 +1755,8 @@ __global__ void __launch_bounds__(128)
     float score = logit;
     if (temp != 0.0f) {
       if (temp != 1.0f) {
-        score = __fdividef(score, temp);
+        // IEEE-exact: bit-exact with Triton '/' (was fast-approx __fdividef)
+        score = __fdiv_rn(score, temp);
       }
       const int64_t seed = valid ? seeds_ptr[req_idx] : 0LL;
       const int64_t pos = static_cast<int64_t>(pos_ptr[lane]);
@@ -2165,7 +2172,8 @@ __global__ void __launch_bounds__(128)
         float score = logit;
         if (temp != 0.0f) {
           if (temp != 1.0f) {
-            score = __fdividef(score, temp);
+            // IEEE-exact: bit-exact with Triton '/' (was __fdividef)
+            score = __fdiv_rn(score, temp);
           }
           const int64_t seed = valid ? seeds_ptr[req_idx] : 0LL;
           const int64_t pos = static_cast<int64_t>(pos_ptr[lane]);
@@ -2308,7 +2316,8 @@ __global__ void __launch_bounds__(128)
     float score = logit;
     if (temp != 0.0f) {
       if (temp != 1.0f) {
-        score = __fdividef(score, temp);
+        // IEEE-exact: bit-exact with Triton '/' (was __fdividef)
+        score = __fdiv_rn(score, temp);
       }
       const int64_t seed = valid ? seeds_ptr[req_idx] : 0LL;
       const int64_t pos = static_cast<int64_t>(pos_ptr[m_slot]);
@@ -2424,7 +2433,8 @@ __global__ void __launch_bounds__(256) sm86_ze_argmax_from_logits_kernel(
       const int32_t gm_ord = max(rm_a_i32[row], rm_b_i32[row]);
       float r_max = ordered_int_to_float(gm_ord);
       if (temp != 1.0f) {
-        r_max = __fdividef(r_max, temp);
+        // IEEE-exact min_p threshold (was fast-approx __fdividef)
+        r_max = __fdiv_rn(r_max, temp);
       }
       thresh = r_max + logf(fminf(mp, 1.0f));
       use_min_p = true;
@@ -2453,7 +2463,8 @@ __global__ void __launch_bounds__(256) sm86_ze_argmax_from_logits_kernel(
     }
 
     if (temp != 0.0f && temp != 1.0f) {
-      logit = __fdividef(logit, temp);
+      // IEEE-exact temperature scale (was fast-approx __fdividef)
+      logit = __fdiv_rn(logit, temp);
     }
     if (use_min_p && logit < thresh) {
       // Exact skip: global max token t* always satisfies logit(t*) >= thresh

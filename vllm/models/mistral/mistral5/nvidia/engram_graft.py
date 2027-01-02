@@ -29,7 +29,10 @@ implementation (`run_engram_pytorch.py` shipped with
       0.40) that clips the pathological 344% punctuation spikes, and
   (b) the Mode 2B context-aware alphanumeric trigger-span gate
       (`passes_alnum_gate`) that keeps `Answer:` / `objects.` / `std::`
-      alive while killing prose sentence-final punctuation fires.
+      alive while killing prose sentence-final punctuation fires; Mode 2B+
+      (`VLLM_MISTRAL5_ENGRAM_ALNUM_GATE=2`) additionally blocks pure-digit
+      triggers, the bare `/` attachment, and donor spans with < 2
+      alphanumeric tokens.
 
 A mandatory `__engram_l1_v3__` prefix-cache salt (see
 `BaseServing._apply_engram_model_routing`) isolates grafted KV caches from
@@ -71,6 +74,14 @@ _RAW_ROW_BYTES = _ROW_BYTES + _SCALE_BYTES
 # `async_scheduling=True`).
 _RING_DEPTH = 3
 
+# DeepSeek ByteLevel donor-tokenizer whitespace markers (P1-3): ByteLevel
+# maps `' '` -> `'Ġ'` (U+0120), `'\n'` -> `'Ċ'` (U+010A) and `'\t'` ->
+# `'ĉ'` (U+0109) in `tokenizer.json`, and Python's `str.isalnum()`
+# returns True for all three markers. The Mode 2B alphanumeric gate must
+# exclude them when counting alphanumeric DONOR-tail tokens, or pure
+# whitespace donor spans like `["Ġ", "Ċ"]` would pass as "alphanumeric".
+_BYTELEVEL_WS_MARKERS = frozenset("ĠĊĉ")
+
 
 def _parse_valid_alpha(raw: Any) -> float:
     """Parse an `engram_alpha` request value, rejecting bools and
@@ -90,6 +101,26 @@ def _parse_valid_alpha(raw: Any) -> float:
     if not math.isfinite(val):
         raise ValueError(f"Invalid engram_alpha (non-finite): {raw!r}")
     return val
+
+
+def _parse_suffix_start(raw: Any) -> int:
+    """Parse the optional per-request `engram_suffix_start_pos` value:
+    clamped to a non-negative int; invalid values fall back to `0` (score
+    every position - 100% identical to today).
+
+    `True` / `False` are rejected BEFORE `int()` (P1-4): a bool is not a
+    position, and `int(True) == 1` would otherwise silently arm a bogus
+    1-token suffix window. Non-finite floats raise inside `int()`
+    (`float("inf")` -> `OverflowError`, `nan` -> `ValueError`) and are
+    absorbed into the same `0` fallback.
+    """
+    if isinstance(raw, bool):
+        return 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return val if val > 0 else 0
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +153,20 @@ def _env_float(name: str, default: float) -> float:
         return val if np.isfinite(val) else default
     except ValueError:
         return default
+
+
+def _env_alnum_gate(default: int = 1) -> int:
+    """`VLLM_MISTRAL5_ENGRAM_ALNUM_GATE`: `0` = off, `1` = Mode 2B,
+    `2` = Mode 2B+. Legacy boolean spellings (`true`/`false`/`on`/`off`)
+    keep working; anything else falls back to the default."""
+    raw = os.getenv("VLLM_MISTRAL5_ENGRAM_ALNUM_GATE", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "yes", "on"):
+        return 1
+    if raw == "2":
+        return 2
+    return default
 
 
 def _parse_tau_override(raw: str | None) -> float | None:
@@ -180,13 +225,28 @@ class EngramGraftConfig:
     # `None` (unset / empty / <= 0 env value) keeps the adapter metadata's
     # calibrated `calibrated_tau` (0.705).
     tau_override: float | None = None
-    alnum_gate: bool = True
+    # Mode 2B context-aware alphanumeric trigger-span gate: `0` = off,
+    # `1` = Mode 2B, `2` = Mode 2B+ (also blocks pure-digit triggers, the
+    # bare `/` attachment, and donor spans with < 2 alphanumeric tokens).
+    alnum_gate: int = 1
     decode_enabled: bool = True
     decode_max_pos: int = 8
     cache_rows: int = 524288
     io_threads: int = 8
     prefill_chunk_tokens: int = 512
     max_graph_tokens: int = 64
+    # Tier-1 speed (`VLLM_MISTRAL5_ENGRAM_PIN_SCALES`): pin the donor
+    # `embed.weight_scale_inv` slice (`n_rows * 8` bytes = 2.86 GiB for
+    # the 384M-row Layer-1 table) in host RAM once at startup (~1.5 s
+    # sequential read), eliminating the second random 4 KiB `os.pread`
+    # per row (-50% NVMe IOPS).
+    pin_scales: bool = True
+    # Suffix-only groundwork (`VLLM_MISTRAL5_ENGRAM_SUFFIX_ONLY`): a
+    # per-request `engram_suffix_start_pos` suppresses prefill store
+    # lookups before that absolute prompt position while the bridge keeps
+    # advancing so suffix positions fire on the exact trailing 256-byte
+    # context. `0` scores every position (identical to today).
+    suffix_only: bool = False
 
     @classmethod
     def from_env(cls, model_path: str | None = None) -> EngramGraftConfig:
@@ -209,7 +269,7 @@ class EngramGraftConfig:
             alpha=max(0.0, _env_float("VLLM_MISTRAL5_ENGRAM_ALPHA", 1.0)),
             norm_cap=_env_float("VLLM_MISTRAL5_ENGRAM_NORM_CAP", 0.40),
             tau_override=_parse_tau_override(os.getenv("VLLM_MISTRAL5_ENGRAM_TAU")),
-            alnum_gate=_env_bool_default_on("VLLM_MISTRAL5_ENGRAM_ALNUM_GATE", "1"),
+            alnum_gate=_env_alnum_gate(),
             decode_enabled=_env_bool_default_on("VLLM_MISTRAL5_ENGRAM_DECODE", "1"),
             decode_max_pos=max(1, _env_int("VLLM_MISTRAL5_ENGRAM_DECODE_MAX_POS", 8)),
             cache_rows=max(0, _env_int("VLLM_MISTRAL5_ENGRAM_CACHE_ROWS", 524288)),
@@ -220,6 +280,8 @@ class EngramGraftConfig:
             max_graph_tokens=max(
                 8, _env_int("VLLM_MISTRAL5_ENGRAM_MAX_GRAPH_TOKENS", 64)
             ),
+            pin_scales=_env_bool_default_on("VLLM_MISTRAL5_ENGRAM_PIN_SCALES", "1"),
+            suffix_only=_env_flag("VLLM_MISTRAL5_ENGRAM_SUFFIX_ONLY", "0"),
         )
 
 
@@ -345,20 +407,31 @@ def load_tekken_id_to_bytes(tekken_json: Path) -> dict[int, bytes]:
 
 
 def passes_alnum_gate(
-    cur_bytes: bytes, win_text: str, donor_tail4_strs: list[str]
+    cur_bytes: bytes,
+    win_text: str,
+    donor_tail4_strs: list[str],
+    mode: int = 1,
 ) -> bool:
-    """Mode 2B: Context-Aware Alphanumeric Trigger Span Gate.
+    """Mode 2B (default) / Mode 2B+ (`mode == 2`): Context-Aware
+    Alphanumeric Trigger Span Gate.
 
     1. Pure whitespace / newline trigger tokens never fire.
-    2. The trailing 4-token DONOR window must contain at least one
-       alphanumeric character (kills non-alnum 4-gram collisions).
-    3. Tokens that themselves contain an alphanumeric char always pass.
+    2. The trailing 4-token DONOR window must contain alphanumeric
+       characters: at least one token (Mode 2B), or at least
+       `min(2, len(tail4))` alphanumeric TOKENS (Mode 2B+; kills
+       boilerplate single-alnum punctuation collisions while keeping
+       multi-token entity/API spans).
+    3. Tokens that themselves contain an alphanumeric char always pass
+       (Mode 2B+ additionally blocks pure-digit tokens: standalone
+       numbers in math scratchpads / code line numbers carry no static
+       factual n-gram value).
     4. Non-alphanumeric tokens fire ONLY as code attachment points: the
        token must be EXACTLY one of `:` / `.` / `::` / `->` / `/` (no
        trailing whitespace - prose sentence-final tokens tokenize as
-       `". "` / `", "` and are blocked) AND the character immediately
-       preceding the token in the window must be alphanumeric
-       (`Answer:`, `objects.`, `std::`, `ptr->`, `a/`).
+       `". "` / `", "` and are blocked; Mode 2B+ drops the bare `/` so
+       math fractions and prose slashes cannot fire) AND the character
+       immediately preceding the token in the window must be
+       alphanumeric (`Answer:`, `objects.`, `std::`, `ptr->`, `a/`).
 
     The exact-match rule in step 4 is what separates the healthy code
     member-completion fires from CornetMachine's 87/87 long-context prose
@@ -368,11 +441,31 @@ def passes_alnum_gate(
     cur_str = cur_bytes.decode("utf-8", errors="ignore")
     if cur_str.strip() == "":
         return False
-    if not any(any(ch.isalnum() for ch in t) for t in donor_tail4_strs):
+    if mode >= 2:
+        # P1-3: ByteLevel whitespace markers (Ġ / Ċ / ĉ) are
+        # `.isalnum() == True` for Python but carry NO alphanumeric
+        # content - exclude them or whitespace-only donor spans would
+        # pass the gate.
+        n_alnum = sum(
+            1
+            for t in donor_tail4_strs
+            if any(ch.isalnum() and ch not in _BYTELEVEL_WS_MARKERS for ch in t)
+        )
+        if not donor_tail4_strs or n_alnum < min(2, len(donor_tail4_strs)):
+            return False
+        # P1-2: strip first - whitespace-prefixed numbers (`" 45"`) are
+        # pure-digit triggers too (`.isdigit()` alone is False for them).
+        if cur_str.strip().isdigit():
+            return False
+    elif not any(
+        any(ch.isalnum() and ch not in _BYTELEVEL_WS_MARKERS for ch in t)
+        for t in donor_tail4_strs
+    ):
         return False
     if any(ch.isalnum() for ch in cur_str):
         return True
-    if cur_str in (":", ".", "::", "->", "/"):
+    attach = (":", ".", "::", "->") if mode >= 2 else (":", ".", "::", "->", "/")
+    if cur_str in attach:
         prefix = win_text[: max(0, len(win_text) - len(cur_str))]
         if prefix and prefix[-1].isalnum():
             return True
@@ -404,7 +497,9 @@ class Layer1EngramStore:
 
     - raw 264-byte rows (`256B` FP8 weight + `8B` UE8M0 scale) cached in an
       `OrderedDict` LRU (default `524288` rows ~= `138 MiB` RAM) owned by
-      the single calling thread (P1-1: worker threads are lock-free),
+      the single calling thread (P1-1: worker threads are lock-free);
+      with `pin_scales=True` the UE8M0 scales live in host RAM and the
+      LRU holds 256-byte weight rows only,
     - a persistent `ThreadPoolExecutor` executing ONE batched lock-free
       `os.pread` worker per chunk of missing rows (never per-row future
       dispatch, never LRU access from workers),
@@ -421,6 +516,7 @@ class Layer1EngramStore:
         tables_dir: Path,
         cache_rows: int = 131072,
         io_threads: int = 8,
+        pin_scales: bool = True,
     ):
         self.tables_dir = tables_dir
         self.closed = False
@@ -465,6 +561,9 @@ class Layer1EngramStore:
             max_workers=self.io_threads,
             thread_name_prefix="engram-pread",
         )
+        # Owned post-open BEFORE any parsing so a failure anywhere below
+        # releases the pinned table cleanly in `close()`.
+        self._scales_ram: np.ndarray | None = None
         atexit.register(self.close)
         try:
             hdr_len = struct.unpack("<Q", os.pread(self.fd, 8, 0))[0]
@@ -514,6 +613,27 @@ class Layer1EngramStore:
                 ],
                 dtype=np.float32,
             )
+
+            if pin_scales and self.n_rows > 0:
+                # P2-2: validate the scales slice geometry against the
+                # weight table BEFORE pinning it in host RAM - a corrupt
+                # / mismatched safetensors header would otherwise pin
+                # `n_rows` silently WRONG per-row scales (and every
+                # dequantized vector with them). Both asserts run inside
+                # the `__init__` try-block, so a failure still triggers
+                # the `close()` cleanup (fd / pool / atexit ref).
+                assert int(hdr[s_key]["shape"][0]) == self.n_rows, (
+                    f"Layer-1 scale rows {int(hdr[s_key]['shape'][0])} != "
+                    f"weight rows {self.n_rows}"
+                )
+                s_span = int(hdr[s_key]["data_offsets"][1]) - int(
+                    hdr[s_key]["data_offsets"][0]
+                )
+                assert s_span == self.n_rows * _SCALE_BYTES, (
+                    f"Layer-1 scale span {s_span} bytes != "
+                    f"{self.n_rows * _SCALE_BYTES} expected"
+                )
+                self._pin_scales_in_ram()
         except BaseException:
             self.close()
             raise
@@ -532,7 +652,32 @@ class Layer1EngramStore:
         cache = getattr(self, "cache", None)
         if cache is not None:
             cache.clear()
+        # Release the pinned `weight_scale_inv` table (2.86 GiB).
+        self._scales_ram = None
         atexit.unregister(self.close)
+
+    def _pin_scales_in_ram(self) -> None:
+        """Read the entire `embed.weight_scale_inv` slice (`n_rows * 8`
+        bytes = 2.86 GiB for the 384M-row Layer-1 table) sequentially into
+        host RAM ONCE at startup (~1.5 s of sequential NVMe read in 64 MiB
+        chunks), so `_fetch_chunk` can drop the second random 4 KiB
+        `os.pread` per row: -50% NVMe IOPS and syscalls."""
+        total = self.n_rows * _SCALE_BYTES
+        scales = np.empty((self.n_rows, _SCALE_BYTES), dtype=np.uint8)
+        flat = scales.reshape(-1)
+        chunk = 64 * 1024 * 1024
+        pos = 0
+        while pos < total:
+            n = min(chunk, total - pos)
+            raw = self._pread_exact(self.fd, n, self.s_off + pos)
+            flat[pos : pos + n] = np.frombuffer(raw, dtype=np.uint8)
+            pos += n
+        self._scales_ram = scales
+        logger.info(
+            "[W8-8 Engram] Pinned embed.weight_scale_inv in host RAM "
+            "(%.2f GiB) -> -50%% NVMe IOPS",
+            total / (1024**3),
+        )
 
     @staticmethod
     def _pread_exact(fd: int, size: int, offset: int) -> bytes:
@@ -560,9 +705,20 @@ class Layer1EngramStore:
         is owned by the single calling thread. Each row is read exactly
         once so `cache_rows == 0` (or a batch larger than the LRU) no
         longer pays 2x I/O.
+
+        With the UE8M0 scales pinned in host RAM (`_scales_ram`), each row
+        costs exactly ONE 256-byte weight `os.pread` (ZERO scale preads:
+        -50% NVMe IOPS) and only the 256-byte weight row enters the LRU.
         """
-        fd, w_off, s_off = self.fd, self.w_off, self.s_off
+        fd = self.fd
+        scales_ram = self._scales_ram
         out: list[tuple[int, bytes]] = []
+        if scales_ram is not None:
+            for rid in chunk:
+                w = self._pread_exact(fd, _ROW_BYTES, self.w_off + rid * _ROW_BYTES)
+                out.append((rid, w))
+            return out
+        w_off, s_off = self.w_off, self.s_off
         for rid in chunk:
             w = self._pread_exact(fd, _ROW_BYTES, w_off + rid * _ROW_BYTES)
             s = self._pread_exact(fd, _SCALE_BYTES, s_off + rid * _SCALE_BYTES)
@@ -710,11 +866,19 @@ class Layer1EngramStore:
             return
         raw_map = self._fetch_raw_rows(row_ids)
         raws = b"".join(raw_map[rid] for rid in row_ids)
-        raw_np = np.frombuffer(raws, dtype=np.uint8).reshape(
-            len(row_ids), _RAW_ROW_BYTES
-        )
-        w_np = np.ascontiguousarray(raw_np[:, :_ROW_BYTES])
-        s_np = np.ascontiguousarray(raw_np[:, _ROW_BYTES:])
+        scales_ram = self._scales_ram
+        if scales_ram is not None:
+            # Pinned scales: cache/fetched rows are 256-byte weight rows.
+            w_np = np.frombuffer(raws, dtype=np.uint8).reshape(
+                len(row_ids), _ROW_BYTES
+            )
+            s_np = scales_ram[row_ids]
+        else:
+            raw_np = np.frombuffer(raws, dtype=np.uint8).reshape(
+                len(row_ids), _RAW_ROW_BYTES
+            )
+            w_np = np.ascontiguousarray(raw_np[:, :_ROW_BYTES])
+            s_np = np.ascontiguousarray(raw_np[:, _ROW_BYTES:])
         vecs = (self.e4_lut[w_np].reshape(len(row_ids), 8, 32) * self.e8_lut[s_np][
             :, :, None
         ]).reshape(len(row_ids), _ROW_BYTES)
@@ -837,13 +1001,10 @@ class Mistral5EngramGraft(nn.Module):
 
         # Store / tekken bridge injection points (CPU-only unit tests may
         # pass lightweight fakes; production builds the real os.pread store).
-        if store is None:
-            store = Layer1EngramStore(
-                Path(cfg.tables_dir),
-                cache_rows=cfg.cache_rows,
-                io_threads=cfg.io_threads,
-            )
-        self.store = store
+        # P2-3: resolve + validate the Tekken vocab BEFORE constructing the
+        # `Layer1EngramStore` - a missing `tekken.json` must fail LOUDLY
+        # before the store ever opens its fd / pins its 2.86 GiB
+        # `_scales_ram` / registers its `atexit` ref, never after.
         if id2b is None:
             tp = cfg.tekken_path
             if tp and Path(tp).is_file():
@@ -857,29 +1018,46 @@ class Mistral5EngramGraft(nn.Module):
                     "VLLM_MISTRAL5_ENGRAM_TEKKEN_PATH or place tekken.json "
                     f"in the model directory); looked at: {tp or '<unset>'}"
                 )
-        self.id2b = id2b
+        if store is None:
+            store = Layer1EngramStore(
+                Path(cfg.tables_dir),
+                cache_rows=cfg.cache_rows,
+                io_threads=cfg.io_threads,
+                pin_scales=cfg.pin_scales,
+            )
+        try:
+            # P2-3: everything after store creation is failure-safe - a
+            # crash here (bad device, OOM, ...) must release the store's
+            # fd / pinned `_scales_ram` / `atexit` ref instead of leaking
+            # them until process exit.
+            self.store = store
+            self.id2b = id2b
 
-        self._max_graph_tokens = int(cfg.max_graph_tokens)
-        device_t = torch.device(device)
-        self._alloc_graph_buffers(device_t)
-        # Eager prefill staging (grown lazily; plain pageable numpy is fine
-        # since the eager path copies synchronously in chunks).
-        self._prefill_e_cpu: np.ndarray | None = None
-        self._prefill_va_cpu: np.ndarray | None = None
-        self._prefill_rows = 0
-        self._prefill_active = False
+            self._max_graph_tokens = int(cfg.max_graph_tokens)
+            device_t = torch.device(device)
+            self._alloc_graph_buffers(device_t)
+            # Eager prefill staging (grown lazily; plain pageable numpy is fine
+            # since the eager path copies synchronously in chunks).
+            self._prefill_e_cpu: np.ndarray | None = None
+            self._prefill_va_cpu: np.ndarray | None = None
+            self._prefill_rows = 0
+            self._prefill_active = False
 
-        # Per-request lifecycle state (host-only).
-        self._req_alpha: dict[str, float] = {}
-        self._req_bridge: dict[str, CausalUtf8Bridge] = {}
-        self._req_committed_len: dict[str, int] = {}
-        # Exact CPU mirror of the prefill token ids `[0 .. prefill_len)`,
-        # captured at `add_request` time. On real vLLM
-        # `new_req_data.prompt_token_ids` already covers preemption-resume
-        # generated tokens (len == prefill_len), which is what P0-3 needs.
-        self._req_prefill_tokens: dict[str, list[int] | None] = {}
+            # Per-request lifecycle state (host-only).
+            self._req_alpha: dict[str, float] = {}
+            self._req_bridge: dict[str, CausalUtf8Bridge] = {}
+            self._req_committed_len: dict[str, int] = {}
+            self._req_suffix_start: dict[str, int] = {}
+            # Exact CPU mirror of the prefill token ids `[0 .. prefill_len)`,
+            # captured at `add_request` time. On real vLLM
+            # `new_req_data.prompt_token_ids` already covers preemption-resume
+            # generated tokens (len == prefill_len), which is what P0-3 needs.
+            self._req_prefill_tokens: dict[str, list[int] | None] = {}
 
-        self.to(device_t)
+            self.to(device_t)
+        except BaseException:
+            store.close()
+            raise
 
     def _alloc_graph_buffers(self, device_t: torch.device) -> None:
         """(Re)allocate the static CUDA-graph input buffers and the pinned
@@ -1076,7 +1254,10 @@ class Mistral5EngramGraft(nn.Module):
         (`new_req_data.prompt_token_ids`) is used only when `token_ids`
         is not provided (minimal test doubles).
         Invalid `engram_alpha` values (bool / non-finite) are ignored and
-        treated as `0.0` with a warning (P1-3).
+        treated as `0.0` with a warning (P1-3). The optional per-request
+        `engram_suffix_start_pos` (suffix-only groundwork) suppresses
+        prefill store lookups before that absolute prompt position while
+        the bridge still advances for exact trailing context.
         """
         extra = getattr(sampling_params, "extra_args", None) or {}
         raw = extra.get("engram_alpha", 0.0)
@@ -1095,6 +1276,9 @@ class Mistral5EngramGraft(nn.Module):
             self._req_alpha[req_id] = alpha
             self._req_bridge[req_id] = CausalUtf8Bridge()
             self._req_committed_len[req_id] = 0
+            self._req_suffix_start[req_id] = _parse_suffix_start(
+                extra.get("engram_suffix_start_pos", 0)
+            )
             self._req_prefill_tokens[req_id] = (
                 None if mirror is None else [int(t) for t in mirror]
             )
@@ -1109,6 +1293,7 @@ class Mistral5EngramGraft(nn.Module):
         self._req_alpha.pop(req_id, None)
         self._req_bridge.pop(req_id, None)
         self._req_committed_len.pop(req_id, None)
+        self._req_suffix_start.pop(req_id, None)
         self._req_prefill_tokens.pop(req_id, None)
 
     # ------------------------------------------------------------------
@@ -1235,6 +1420,30 @@ class Mistral5EngramGraft(nn.Module):
             return mirror[win_start:win_end]
         return None
 
+    @staticmethod
+    def _clamp_suffix_start(req_states: Any, req_idx: int, suffix_start: int) -> int:
+        """Clamp `engram_suffix_start_pos` to the request's `prompt_len`
+        (P2-5).
+
+        `suffix_start` is an absolute PROMPT position. On preemption-resume
+        `prefill_len = prompt_len + generated`, so an unclamped
+        `suffix_start > prompt_len` would also suppress scoring of
+        already-generated OUTPUT tokens replayed inside the resume prefill.
+        Clamping to `prompt_len` keeps the suppression strictly inside the
+        prompt. Only vLLM's ground-truth `req_states.prompt_len.np` is
+        consulted; when it is unavailable (minimal test doubles) the value
+        is returned unchanged (100% identical to today).
+        """
+        if suffix_start <= 0:
+            return suffix_start
+        pl = getattr(req_states, "prompt_len", None)
+        np_view = getattr(pl, "np", None) if pl is not None else None
+        if np_view is not None and req_idx < np_view.shape[0]:
+            prompt_len = int(np_view[req_idx])
+            if prompt_len > 0 and suffix_start > prompt_len:
+                return prompt_len
+        return suffix_start
+
     def prepare_batch(
         self,
         input_batch: Any,
@@ -1291,6 +1500,10 @@ class Mistral5EngramGraft(nn.Module):
             va_staged = self._prefill_va_cpu
         va_staged[:rows] = 0.0
         staged_hids: list[tuple[int, ...] | None] = [None] * num_tokens
+        # P1-5: True iff at least one token slot staged a row
+        # (`va_staged[qpos] > 0.0`) - a 100%-suppressed chunk (e.g. a
+        # suffix-only prefix segment) must cost ZERO store gathers.
+        any_staged = False
 
         qsl = input_batch.query_start_loc_np
         idx_map = input_batch.idx_mapping_np
@@ -1313,6 +1526,12 @@ class Mistral5EngramGraft(nn.Module):
                 input_batch, req_states, i, req_idx, rid
             )
             bridge = self._req_bridge[rid]
+            # P2-5: never let a stale prompt-position suffix window
+            # suppress already-generated output tokens on preemption-resume
+            # (`prefill_len > prompt_len`) - clamp to `prompt_len`.
+            suffix_start = self._clamp_suffix_start(
+                req_states, req_idx, self._req_suffix_start.get(rid, 0)
+            )
 
             # ---- Prefill portion (prompt tokens still being computed) ----
             # Prompt tokens are read STRICTLY from the CPU mirror captured
@@ -1351,13 +1570,23 @@ class Mistral5EngramGraft(nn.Module):
                         win_str, raw = bridge.feed_token_id(int(feed[j]), id2b)
                         if win_str is None:
                             continue
+                        if num_computed + j < suffix_start:
+                            # Suffix-only groundwork: keep advancing the
+                            # bridge (exact trailing 256-byte context
+                            # approaching the suffix) with ZERO store
+                            # hash/pread, leaving the row bit-exact
+                            # lossless (valid_alpha stays 0.0).
+                            continue
                         hids, tail4 = self.store.hash_window_with_tail4(win_str)
                         if hids is None:
                             continue
-                        if gate_on and not passes_alnum_gate(raw, win_str, tail4):
+                        if gate_on and not passes_alnum_gate(
+                            raw, win_str, tail4, mode=gate_on
+                        ):
                             continue
                         staged_hids[qpos] = hids
                         va_staged[qpos] = alpha
+                        any_staged = True
                     fed = n_feed
                 self._req_committed_len[rid] = num_computed + fed
 
@@ -1432,13 +1661,19 @@ class Mistral5EngramGraft(nn.Module):
                 hids, tail4 = self.store.hash_window_with_tail4(win_str)
                 if hids is None:
                     continue
-                if gate_on and not passes_alnum_gate(raw, win_str, tail4):
+                if gate_on and not passes_alnum_gate(
+                    raw, win_str, tail4, mode=gate_on
+                ):
                     continue
                 staged_hids[qpos] = hids
                 va_staged[qpos] = alpha
+                any_staged = True
 
         # Batched O(1) pread gather (dedup across the whole batch).
-        if num_tokens > 0:
+        # P1-5: skip the store gather entirely when NOTHING staged a row
+        # (zero preads, zero dequant, zero wasted work on 100%-suppressed
+        # suffix-only prefix chunks).
+        if any_staged and num_tokens > 0:
             self.store.gather_batch_fp32(staged_hids, e_staged[:num_tokens])
 
         if graph_mode:
@@ -1454,7 +1689,11 @@ class Mistral5EngramGraft(nn.Module):
             )
             self._last_graph_had_engram = True
         else:
-            self._prefill_active = True
+            # P1-5: `_prefill_active` follows the ACTUAL staged state - a
+            # fully-suppressed eager prefill chunk must leave the flag
+            # False so `apply_after_layer0` early-returns before ANY H2D
+            # copy / delta GEMM (0.00 ms lossless step).
+            self._prefill_active = any_staged
             # P0-1: NEVER clear `_last_graph_had_engram` without actually
             # zeroing `_valid_alpha_buf_gpu` - a stale nonzero mask would
             # otherwise leak into a future LOSSLESS graph replay (the

@@ -29,11 +29,28 @@ Covers:
    P1-3 + P2s (invalid `engram_alpha` rejection, graft-flag explicit-alpha
    salt, tekken fail-loud, serving top-level import, store fd-leak /
    close cleanup).
+9. Track-2 Tier-1: `pin_scales` host-RAM scale pinning (bit-exact
+   dequant + exactly ONE `os.pread` per row), Mode 2B+ alphanumeric gate
+   (`alnum_gate=2`), and suffix-only start-position groundwork
+   (`engram_suffix_start_pos`).
+10. AGY Wave-1 pre-commit review regressions: P1-1 (per-position `|s=`
+   suffix-only cache-salt isolation in serving routing), P1-2
+   (whitespace-prefixed digit triggers blocked in Mode 2B+), P1-3
+   (DeepSeek ByteLevel whitespace markers are NOT alphanumeric), P1-4
+   (`_parse_suffix_start` bool / non-finite safety), P1-5
+   (100%-suppressed eager prefill = `_prefill_active == False` + zero
+   store gathers), P2-2 (scale header geometry asserts + short-read /
+   EOF cleanup), P2-3 (tekken.json validated BEFORE the store pins
+   2.86 GiB; post-store init failures release it), P2-5 (`suffix_start`
+   clamped to `prompt_len` so preemption-resume never suppresses
+   generated output) + chunked-prefill / prefix-cache-hit suffix
+   coverage, and `pin_scales=True` with `io_threads=4`.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import os
 from collections import OrderedDict
@@ -48,12 +65,15 @@ import torch
 import torch.nn.functional as F
 
 from vllm.models.mistral.mistral5.nvidia.engram_graft import (
+    _ROW_BYTES,
+    _SCALE_BYTES,
     ENGRAM_SALT,
     CausalUtf8Bridge,
     EngramGraftConfig,
     Layer1EngramStore,
     Mistral5EngramGraft,
     _make_fp8_e4m3fn_lut,
+    _parse_suffix_start,
     load_tekken_id_to_bytes,
     passes_alnum_gate,
 )
@@ -174,7 +194,9 @@ def test_w8_8_config_default_off(monkeypatch) -> None:
     assert cfg.enabled is False
     assert cfg.alpha == 1.0
     assert cfg.norm_cap == 0.40
-    assert cfg.alnum_gate is True
+    assert cfg.alnum_gate == 1
+    assert cfg.pin_scales is True
+    assert cfg.suffix_only is False
     assert cfg.decode_enabled is True
     assert cfg.decode_max_pos == 8
     assert cfg.cache_rows == 524288
@@ -209,7 +231,7 @@ def test_w8_8_config_env_parse_and_clamps(monkeypatch) -> None:
     assert cfg.prefill_chunk_tokens == 64  # clamped >= 64
     assert cfg.max_graph_tokens == 8  # clamped >= 8
     assert cfg.norm_cap == 0.0  # <= 0.0 disables the cap
-    assert cfg.alnum_gate is False
+    assert cfg.alnum_gate == 0
     assert cfg.decode_enabled is False
     # tekken_path env var wins over the model-dir auto-discovery.
     assert cfg.tekken_path == "/tmp/tekken.json"
@@ -906,7 +928,9 @@ def test_w8_8_untracked_request_alpha_cleanup() -> None:
 def test_w8_8_real_layer1_store_lookup() -> None:
     ref = _load_reference()
     ref_store = ref.Layer1EngramStore(Path(_TABLES).parent, cache_rows=1024)
-    store = Layer1EngramStore(Path(_TABLES).parent, cache_rows=1024, io_threads=4)
+    store = Layer1EngramStore(
+        Path(_TABLES).parent, cache_rows=1024, io_threads=4, pin_scales=False
+    )
     try:
         hids_ref = ref_store.hash_window(_PROMPT)
         hids_my, tail4 = store.hash_window_with_tail4(_PROMPT)
@@ -1263,6 +1287,7 @@ def _make_bare_store(cache_rows: int, io_threads: int = 4) -> Layer1EngramStore:
     store.cache = OrderedDict()
     store.cache_rows = cache_rows
     store.io_threads = io_threads
+    store._scales_ram = None
     store._pool = ThreadPoolExecutor(
         max_workers=io_threads, thread_name_prefix="engram-pread"
     )
@@ -1569,7 +1594,9 @@ def test_w8_8_p2_store_close_cleanup() -> None:
     """P2: `close()` clears the LRU cache, closes the fd, is idempotent,
     and the failure-safe `__init__` still produces a working store."""
     tables_dir = Path(_TABLES).parent
-    store = Layer1EngramStore(tables_dir, cache_rows=8, io_threads=2)
+    store = Layer1EngramStore(
+        tables_dir, cache_rows=8, io_threads=2, pin_scales=False
+    )
     hids = store.hash_window(_PROMPT)
     out = np.zeros((1, 6144), dtype=np.float32)
     store.gather_batch_fp32([hids], out)
@@ -1584,3 +1611,848 @@ def test_w8_8_p2_store_close_cleanup() -> None:
         os.fstat(fd)
     # Idempotent.
     store.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Track-2 Tier-1: pinned scales / Mode 2B+ gate / suffix-only groundwork
+# ---------------------------------------------------------------------------
+def _write_tiny_table(path: Path, n_rows: int) -> None:
+    """Standalone engram table binary: `[n_rows x 256B]` FP8 weight rows
+    at offset 0 followed by `[n_rows x 8B]` UE8M0 scale rows, with
+    deterministic per-row byte patterns (scale codes 120..126 are valid
+    UE8M0 exponents, never the 0/255 zero codes)."""
+    w = bytearray()
+    s = bytearray()
+    for r in range(n_rows):
+        w += bytes([(r * 7 + 3) % 256]) * _ROW_BYTES
+        s += bytes([120 + (r % 7)]) * _SCALE_BYTES
+    path.write_bytes(bytes(w) + bytes(s))
+
+
+def _make_tiny_store(
+    path: Path, n_rows: int, pin_scales: bool, cache_rows: int = 0
+) -> Layer1EngramStore:
+    """`Layer1EngramStore` built without `__init__` (no manifest /
+    tokenizer I/O), pointed at a `_write_tiny_table` binary: single
+    caller-thread fetches (`io_threads=1`, no pool) so pread counting is
+    deterministic."""
+    store = Layer1EngramStore.__new__(Layer1EngramStore)
+    store.tables_dir = path.parent
+    store.closed = False
+    store.fd = os.open(str(path), os.O_RDONLY)
+    store.w_off = 0
+    store.s_off = n_rows * _ROW_BYTES
+    store.n_rows = n_rows
+    store.head_dim = _ROW_BYTES
+    store.n_scales = _SCALE_BYTES
+    store.cache = OrderedDict()
+    store.cache_rows = cache_rows
+    store.io_threads = 1
+    store._pool = None
+    store.e4_lut = _make_fp8_e4m3fn_lut()
+    store.e8_lut = np.array(
+        [
+            0.0 if (u == 0 or u == 255) else math.ldexp(1.0, u - 127)
+            for u in range(256)
+        ],
+        dtype=np.float32,
+    )
+    store._scales_ram = None
+    if pin_scales:
+        store._pin_scales_in_ram()
+    return store
+
+
+def test_w8_8_t1_config_tier1_knobs(monkeypatch) -> None:
+    """Tier-1 env parsing: `VLLM_MISTRAL5_ENGRAM_PIN_SCALES` (default on),
+    `VLLM_MISTRAL5_ENGRAM_SUFFIX_ONLY` (default off), and the 0|1|2
+    `VLLM_MISTRAL5_ENGRAM_ALNUM_GATE` with legacy boolean spellings."""
+    for var in _ENGRAM_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    cfg = EngramGraftConfig.from_env(model_path=None)
+    assert cfg.pin_scales is True
+    assert cfg.suffix_only is False
+    assert cfg.alnum_gate == 1
+
+    monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_PIN_SCALES", "0")
+    monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_SUFFIX_ONLY", "1")
+    monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_ALNUM_GATE", "2")
+    cfg = EngramGraftConfig.from_env(model_path=None)
+    assert cfg.pin_scales is False
+    assert cfg.suffix_only is True
+    assert cfg.alnum_gate == 2
+
+    # Legacy boolean spellings + garbage fall back sanibly.
+    for raw, want in (("true", 1), ("on", 1), ("false", 0), ("off", 0),
+                      ("bogus", 1), ("", 1)):
+        monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_ALNUM_GATE", raw)
+        assert EngramGraftConfig.from_env(model_path=None).alnum_gate == want
+    monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_PIN_SCALES", "false")
+    assert EngramGraftConfig.from_env(model_path=None).pin_scales is False
+
+
+def test_w8_8_t1_pin_scales_bit_exact_and_single_pread(tmp_path, monkeypatch) -> None:
+    """`pin_scales=True` vs `pin_scales=False`: bit-exact identical
+    dequantized vectors, exactly ONE 256-byte `os.pread` per row (ZERO
+    8-byte scale preads) with scales pinned, 2x preads without, and
+    256-byte (vs 264-byte) LRU rows."""
+    import vllm.models.mistral.mistral5.nvidia.engram_graft as eg_mod
+
+    n_rows = 40
+    table = tmp_path / "tiny-L1.bin"
+    _write_tiny_table(table, n_rows)
+    store_pin = _make_tiny_store(table, n_rows, pin_scales=True)
+    store_raw = _make_tiny_store(table, n_rows, pin_scales=False)
+    store_pin_c = _make_tiny_store(table, n_rows, pin_scales=True, cache_rows=64)
+    store_raw_c = _make_tiny_store(table, n_rows, pin_scales=False, cache_rows=64)
+    try:
+        # Pinned table == EXACT file bytes, flat `(n_rows, 8)` uint8.
+        assert store_pin._scales_ram is not None
+        assert store_pin._scales_ram.shape == (n_rows, 8)
+        assert store_pin._scales_ram.dtype == np.uint8
+        expect = np.frombuffer(
+            table.read_bytes()[n_rows * _ROW_BYTES :], dtype=np.uint8
+        ).reshape(n_rows, _SCALE_BYTES)
+        assert np.array_equal(store_pin._scales_ram, expect)
+        assert store_raw._scales_ram is None
+
+        hids = tuple(range(3, 3 + 24))  # 24 valid row ids (< n_rows)
+        out_pin = np.zeros((1, 6144), dtype=np.float32)
+        out_raw = np.zeros((1, 6144), dtype=np.float32)
+
+        counts: dict[int, int] = {}
+        real_pread = eg_mod.os.pread
+
+        def spy(fd: int, size: int, offset: int) -> bytes:
+            counts[size] = counts.get(size, 0) + 1
+            return real_pread(fd, size, offset)
+
+        monkeypatch.setattr(eg_mod.os, "pread", spy)
+
+        store_pin.gather_batch_fp32([hids], out_pin)
+        pin_counts = dict(counts)
+        counts.clear()
+        store_raw.gather_batch_fp32([hids], out_raw)
+        raw_counts = dict(counts)
+
+        # Bit-exact identical dequantized vectors.
+        assert np.abs(out_raw).max() > 0.0  # sanity: rows really decoded
+        assert np.array_equal(out_pin, out_raw)
+        # Pinned: exactly ONE 256B weight pread per row, ZERO 8B scale
+        # preads. Unpinned: the old 2 preads per row.
+        assert pin_counts == {_ROW_BYTES: 24}
+        assert raw_counts == {_ROW_BYTES: 24, _SCALE_BYTES: 24}
+
+        # LRU caching: pinned rows store 256 bytes (no scale copy),
+        # unpinned rows still store the raw 264-byte w+s rows.
+        out_pc = np.zeros((1, 6144), dtype=np.float32)
+        out_rc = np.zeros((1, 6144), dtype=np.float32)
+        counts.clear()
+        store_pin_c.gather_batch_fp32([hids], out_pc)
+        store_raw_c.gather_batch_fp32([hids], out_rc)
+        assert np.array_equal(out_pc, out_raw)
+        assert np.array_equal(out_rc, out_raw)
+        assert len(next(iter(store_pin_c.cache.values()))) == _ROW_BYTES
+        assert len(next(iter(store_raw_c.cache.values()))) == _ROW_BYTES + _SCALE_BYTES
+        # Warm pinned LRU: zero preads, bit-exact again.
+        counts.clear()
+        out_pc2 = np.zeros((1, 6144), dtype=np.float32)
+        store_pin_c.gather_batch_fp32([hids], out_pc2)
+        assert counts == {}
+        assert np.array_equal(out_pc2, out_raw)
+    finally:
+        store_pin.close()
+        store_raw.close()
+        store_pin_c.close()
+        store_raw_c.close()
+
+
+def test_w8_8_t1_pin_scales_close_releases_ram(tmp_path) -> None:
+    """`close()` releases the pinned scale table cleanly (and stays
+    idempotent); `pin_scales=False` never pins at all."""
+    n_rows = 8
+    table = tmp_path / "tiny-L1.bin"
+    _write_tiny_table(table, n_rows)
+    store = _make_tiny_store(table, n_rows, pin_scales=True)
+    assert store._scales_ram is not None
+    store.close()
+    assert store._scales_ram is None
+    store.close()  # idempotent
+    store_off = _make_tiny_store(table, n_rows, pin_scales=False)
+    try:
+        assert store_off._scales_ram is None
+    finally:
+        store_off.close()
+
+
+@requires_tables
+def test_w8_8_t1_pin_scales_real_tables_bit_exact() -> None:
+    """Production scenario: the real 384M-row Layer-1 table's
+    `embed.weight_scale_inv` (2.86 GiB) pinned in host RAM gives
+    bit-exact gathers vs the unpinned `os.pread` path."""
+    tables_dir = Path(_TABLES).parent
+    store_pin = Layer1EngramStore(
+        tables_dir, cache_rows=8, io_threads=4, pin_scales=True
+    )
+    store_raw = Layer1EngramStore(
+        tables_dir, cache_rows=8, io_threads=4, pin_scales=False
+    )
+    try:
+        assert store_raw._scales_ram is None
+        assert store_pin._scales_ram is not None
+        assert store_pin._scales_ram.shape == (store_pin.n_rows, 8)
+        hids = store_pin.hash_window(_PROMPT)
+        out_pin = np.zeros((1, 6144), dtype=np.float32)
+        out_raw = np.zeros((1, 6144), dtype=np.float32)
+        store_pin.gather_batch_fp32([hids], out_pin)
+        store_raw.gather_batch_fp32([hids], out_raw)
+        assert np.array_equal(out_pin, out_raw)
+    finally:
+        store_pin.close()
+        store_raw.close()
+
+
+def test_w8_8_t1_alnum_gate_mode2() -> None:
+    """Mode 2B+ (`mode=2`) blocks pure-digit triggers, the bare `/`
+    attachment, and donor spans with < 2 alphanumeric tokens - while
+    keeping `Answer:` / `objects.` / `std::` and multi-word entity spans
+    alive. Mode 2B (`mode=1`, the default) is 100% unchanged."""
+    # ---- Blocked by Mode 2B+ ----
+    # Pure-digit current tokens (math scratchpads / line numbers).
+    assert not passes_alnum_gate(b"123", "id 123", ["id", " ", "123"], mode=2)
+    assert not passes_alnum_gate(b"45", "x = 45", ["x", " ", "=", " 45"], mode=2)
+    # Bare `/` attachment (fractions, prose slashes).
+    assert not passes_alnum_gate(b"/", "and/or", ["and", "/", "or", "/"], mode=2)
+    assert not passes_alnum_gate(b"/", "3/4", ["3", "/", "4", "/"], mode=2)
+    # Donor tail4 with < 2 alphanumeric tokens (boilerplate collisions),
+    # even when the current token itself is alphanumeric.
+    assert not passes_alnum_gate(b":", "x :", ["\n", " ", "(", "x"], mode=2)
+    assert not passes_alnum_gate(b"Answer", "\nAnswer", ["\n", " ", "(", "x"], mode=2)
+    # Single-alnum donor windows even at real attachment points: the SAME
+    # construct fires once the donor span carries >= 2 alnum tokens.
+    assert not passes_alnum_gate(b"::", "std::", ["(", "std", "::"], mode=2)
+    assert not passes_alnum_gate(b"->", "ptr->", ["ptr", "->"], mode=2)
+
+    # ---- Still allowed by Mode 2B+ ----
+    # Attachment points preceded by an identifier in a >= 2-alnum span.
+    assert passes_alnum_gate(
+        b":", "...capital city of Kazakhstan?\nAnswer:",
+        ["city", " of", "Answer", ":"],
+        mode=2,
+    )
+    assert passes_alnum_gate(
+        b".", "bpy.context.collection.objects.",
+        ["collection", ".", "objects", "."],
+        mode=2,
+    )
+    assert passes_alnum_gate(b"::", "using std::", ["using", "std", "::"], mode=2)
+    assert passes_alnum_gate(b"->", "self ptr->", ["self", "ptr", "->"], mode=2)
+    # Multi-word entity / API spans.
+    assert passes_alnum_gate(b" Denali", "Mount Denali", ["Mount", " Denali"], mode=2)
+    assert passes_alnum_gate(
+        b"malloc_host", "sycl::malloc_host", ["::", "malloc", "_host"], mode=2
+    )
+    # min(2, len(tail4)) clamp: single-token donor windows need only one
+    # alphanumeric token.
+    assert passes_alnum_gate(b"x", "x", ["astana"], mode=2)
+    # Alphanumeric mixed tokens (not pure digits) still pass.
+    assert passes_alnum_gate(b"3D", "3D", ["a", "b", "3D"], mode=2)
+
+    # ---- Mode 2B (default / mode=1) is 100% backward compatible ----
+    assert passes_alnum_gate(b"123", "id 123", ["id", " ", "123"])
+    assert passes_alnum_gate(b"123", "id 123", ["id", " ", "123"], mode=1)
+    assert passes_alnum_gate(b"/", "a/", ["a", "/"], mode=1)
+    assert passes_alnum_gate(b"Answer", "\nAnswer", ["\n", " ", "(", "x"], mode=1)
+    assert passes_alnum_gate(b"::", "std::", ["std", "::"], mode=1)
+
+
+def test_w8_8_t1_alnum_gate_mode2_prepare_batch() -> None:
+    """End-to-end wiring: `cfg.alnum_gate == 2` suppresses exactly the
+    rows Mode 2B would still arm (pure-digit `123` token, bare `/` with
+    alphanumeric prefix) on identical batches."""
+    id2b = dict(_synthetic_id2b())
+    id2b[1100] = b"123"
+    id2b[1101] = b"/"
+    id2b[1102] = b":"
+    # positions: 0'a' 1' ' 2"123" 3'd' 4':' 5'g' 6'/'
+    prompt_ids = [
+        _enc("a")[0],
+        _enc(" ")[0],
+        1100,
+        _enc("d")[0],
+        1102,
+        _enc("g")[0],
+        1101,
+    ]
+    assert len(prompt_ids) == 7
+
+    armed: dict[int, list[bool]] = {}
+    for gate in (1, 2):
+        graft = _make_graft(alnum_gate=gate)
+        graft.id2b = id2b
+        graft.add_request(f"r{gate}", _sp(), prompt_ids)
+        batch = _fake_batch([f"r{gate}"], [7], list(prompt_ids), [0])
+        graft.prepare_batch(batch, _fake_req_states([7]), padded_num_tokens=7)
+        armed[gate] = [bool(v > 0.0) for v in graft._va_cpu[:7]]
+
+    # Mode 2B: digits and `/` fire (alnum chars / attachment point).
+    assert armed[1] == [True, False, True, True, True, True, True]
+    # Mode 2B+: ONLY the pure-digit token and the bare `/` are silenced.
+    assert armed[2] == [True, False, False, True, True, True, False]
+
+
+def test_w8_8_t1_suffix_start_pos_prefill_gating() -> None:
+    """`engram_suffix_start_pos=10`: positions 0..9 stay bit-exact lossless
+    (`valid_alpha == 0.0`, ZERO store hash/gather lookups) while the bridge
+    still advances through every token; positions 10+ score on the exact
+    full-context bridge window and fire normally."""
+    graft = _make_lifecycle_graft()
+    prompt_ids = _enc("abcdefghijklmnop")  # 16 single-char tokens
+    assert len(prompt_ids) == 16
+    sp = SimpleNamespace(
+        extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": 10}
+    )
+    graft.add_request("r1", sp, prompt_ids)
+    assert graft._req_suffix_start["r1"] == 10
+
+    batch = _fake_batch(["r1"], [16], list(prompt_ids), [0])
+    graft.prepare_batch(batch, _fake_req_states([16]), padded_num_tokens=16)
+
+    fake = graft.store
+    assert np.all(graft._va_cpu[:10] == 0.0)  # positions 0..9 lossless
+    assert np.all(graft._va_cpu[10:16] > 0.0)  # positions 10..15 fire
+    # ZERO store lookups for positions 0..9; positions 10..15 hashed on
+    # the EXACT full-context bridge windows (not truncated suffixes).
+    assert fake.hash_calls == [
+        "abcdefghijk",  # position 10: bytes of tokens 0..10
+        "abcdefghijkl",
+        "abcdefghijklm",
+        "abcdefghijklmn",
+        "abcdefghijklmno",
+        "abcdefghijklmnop",
+    ]
+    staged = fake.gather_calls[-1]
+    assert all(h is None for h in staged[:10])  # no rows fetched for 0..9
+    assert all(h is not None for h in staged[10:])
+    # The bridge advanced through EVERY token (trailing 256B context).
+    assert graft._req_committed_len["r1"] == 16
+    gt = _ground_truth_bridge(prompt_ids, graft.id2b)
+    assert _bridge_bytes(graft._req_bridge["r1"]) == _bridge_bytes(gt)
+
+    # Decode round after the suffix-gated prefill: exact committed bridge
+    # (16 tokens), drafts score from that exact context.
+    y0 = _enc("z")[0]
+    states = _FakeAsyncReqStates(rows=1, width=64, prompt_lens=[16])
+    states.seed_tokens(0, prompt_ids + [y0])
+    states.num_computed_tokens.gpu[0] = 16
+    drafts = [_enc(ch)[0] for ch in "qrstuvwx"]
+    batch = _fake_batch(["r1"], [8], [y0] + drafts, [16])
+    graft.prepare_batch(batch, states, padded_num_tokens=8)
+    assert graft._req_committed_len["r1"] == 16
+    assert _bridge_bytes(graft._req_bridge["r1"]) == _bridge_bytes(gt)
+    assert np.all(graft._va_cpu[:8] > 0.0)
+
+    # Lifecycle cleanup covers the suffix-start dict too.
+    graft.finish_requests(["r1"])
+    assert "r1" not in graft._req_suffix_start
+
+
+def test_w8_8_t1_suffix_start_pos_default_and_beyond_prompt() -> None:
+    """`engram_suffix_start_pos` absent / 0 / beyond the prompt: 0 is 100%
+    identical to today (every position scored); a start beyond the prompt
+    keeps the entire prefill lossless with zero store lookups while the
+    bridge still advances exactly."""
+    prompt_ids = _enc("abcdefgh")  # 8 tokens
+
+    # Default (absent) and explicit 0: identical to today.
+    for extra in (
+        {"engram_alpha": 1.0},
+        {"engram_alpha": 1.0, "engram_suffix_start_pos": 0},
+    ):
+        graft = _make_lifecycle_graft()
+        graft.add_request("r1", SimpleNamespace(extra_args=extra), prompt_ids)
+        assert graft._req_suffix_start["r1"] == 0
+        batch = _fake_batch(["r1"], [8], list(prompt_ids), [0])
+        graft.prepare_batch(batch, _fake_req_states([8]), padded_num_tokens=8)
+        assert np.all(graft._va_cpu[:8] > 0.0)
+        assert len(graft.store.hash_calls) == 8
+
+    # Start beyond the prompt: all rows lossless, zero lookups, bridge
+    # still exact. P1-5: with ZERO staged rows the store gather is
+    # skipped entirely (no `[None] * 8` call anymore).
+    graft = _make_lifecycle_graft()
+    graft.add_request(
+        "r2",
+        SimpleNamespace(
+            extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": 100}
+        ),
+        prompt_ids,
+    )
+    batch = _fake_batch(["r2"], [8], list(prompt_ids), [0])
+    graft.prepare_batch(batch, _fake_req_states([8]), padded_num_tokens=8)
+    assert np.all(graft._va_cpu[:8] == 0.0)
+    assert graft.store.hash_calls == []
+    assert graft.store.gather_calls == []
+
+
+def test_w8_8_t1_suffix_start_pos_parsing() -> None:
+    """`engram_suffix_start_pos` parsing: ints pass through, numeric
+    strings coerce, and invalid / negative values fall back to 0."""
+    graft = _make_lifecycle_graft()
+    for raw, want in ((10, 10), ("12", 12), (0, 0), (-5, 0), ("bogus", 0),
+                      (None, 0), (1.9, 1)):
+        graft.add_request(
+            "r1",
+            SimpleNamespace(
+                extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": raw}
+            ),
+            [1000],
+        )
+        assert graft._req_suffix_start["r1"] == want
+    # No extra_args at all -> 0.
+    graft.add_request("r1", SimpleNamespace(extra_args=None), [1000])
+    assert "r1" not in graft._req_suffix_start
+
+
+# ---------------------------------------------------------------------------
+# 10. AGY Wave-1 pre-commit review regressions (P1-1..P1-5, P2-2..P2-5)
+# ---------------------------------------------------------------------------
+def test_w8_8_p1_1_serving_suffix_start_salt_isolation(monkeypatch) -> None:
+    """P1-1: a valid `engram_suffix_start_pos > 0` appends an isolated
+    `|s=<pos>` suffix to the Engram `cache_salt` tag (mirroring
+    `|a=<alpha>`) so suffix-only and full-graft requests can NEVER
+    cross-contaminate prefix KV; invalid values (bool / non-finite /
+    negative / garbage) parse to 0 and never alter the salt."""
+    serving_mod = pytest.importorskip("vllm.entrypoints.serve.engine.serving")
+    from vllm import SamplingParams
+
+    routing = serving_mod.BaseServing._apply_engram_model_routing
+    monkeypatch.setenv("VLLM_MISTRAL5_ENGRAM_MODEL_NAMES", "mistral-5-nano-engram")
+
+    # Suffix-only request at the DEFAULT alpha: `|s=1000` isolates it from
+    # the plain shared full-graft salt.
+    sp = SamplingParams(max_tokens=4, extra_args={"engram_suffix_start_pos": 1000})
+    engine_input: dict = {}
+    routing(None, "mistral-5-nano-engram", engine_input, sp)
+    assert engine_input["cache_salt"] == f"{ENGRAM_SALT}|s=1000"
+
+    # Composed with a custom alpha AND an existing prefix salt.
+    sp = SamplingParams(
+        max_tokens=4,
+        extra_args={"engram_alpha": 0.5, "engram_suffix_start_pos": 1000},
+    )
+    engine_input = {"cache_salt": "__fw_base__"}
+    routing(None, "mistral-5-nano-engram", engine_input, sp)
+    assert engine_input["cache_salt"] == f"__fw_base__|{ENGRAM_SALT}|a=0.5|s=1000"
+
+    # A different suffix position gets a DIFFERENT (still isolated) salt.
+    sp = SamplingParams(max_tokens=4, extra_args={"engram_suffix_start_pos": 7})
+    engine_input = {}
+    routing(None, "mistral-5-nano-engram", engine_input, sp)
+    assert engine_input["cache_salt"] == f"{ENGRAM_SALT}|s=7"
+
+    # Invalid suffix values fall back to 0 -> the plain full-graft salt.
+    for bad in (True, False, -3, "bogus", None, float("inf"), float("nan")):
+        sp = SamplingParams(
+            max_tokens=4,
+            extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": bad},
+        )
+        engine_input = {}
+        routing(None, "mistral-5-nano-engram", engine_input, sp)
+        assert engine_input["cache_salt"] == ENGRAM_SALT
+
+    # No suffix key at all: unchanged shared full-graft salt.
+    sp = SamplingParams(max_tokens=4, extra_args={"engram_alpha": 1.0})
+    engine_input = {}
+    routing(None, "mistral-5-nano-engram", engine_input, sp)
+    assert engine_input["cache_salt"] == ENGRAM_SALT
+
+    # Serving-side parser mirrors the graft-side safety (P1-4).
+    assert serving_mod._parse_suffix_start(float("inf")) == 0
+    assert serving_mod._parse_suffix_start(True) == 0
+    assert serving_mod._parse_suffix_start(1000) == 1000
+
+
+def test_w8_8_p1_2_p1_3_alnum_gate_ws_digits_bytelevel() -> None:
+    """P1-2: whitespace-prefixed pure-digit triggers (`b\" 45\"`) are now
+    blocked in Mode 2B+ (`.isdigit()` alone misses them). P1-3: DeepSeek
+    ByteLevel whitespace markers (`Ġ` U+0120 / `Ċ` U+010A / `ĉ` U+0109)
+    are `.isalnum() == True` for Python but carry NO alphanumeric content:
+    a `[\"Ċ\", \"Ġ\", \"Ġ(\", \"x\"]` donor tail (1 real alnum token) fails
+    the >= 2-token Mode 2B+ gate, and marker-only spans fail Mode 2B too."""
+    # --- P1-2: whitespace-prefixed digits blocked in Mode 2B+ only. ---
+    assert not passes_alnum_gate(b" 45", "x 45", ["x", " ", "=", " 45"], mode=2)
+    assert not passes_alnum_gate(b" 123", "a 123", ["a", " ", " 123"], mode=2)
+    # Bare digits remain blocked (pre-P1-2 behavior preserved).
+    assert not passes_alnum_gate(b"45", "x 45", ["x", " ", " 45"], mode=2)
+    # Mode 2B (default) is 100% unchanged: " 45" contains alnum -> fires.
+    assert passes_alnum_gate(b" 45", "x 45", ["x", " ", "=", " 45"], mode=1)
+
+    # --- P1-3: ByteLevel markers are NOT alphanumeric donor content. ---
+    tail4 = ["Ċ", "Ġ", "Ġ(", "x"]
+    # Mode 2B+: only "x" is a REAL alnum token -> 1 < min(2, 4) -> blocked.
+    assert not passes_alnum_gate(b"Answer", "\nAnswer", tail4, mode=2)
+    # Mode 2B: the single "x" satisfies the >= 1-alnum-token requirement.
+    assert passes_alnum_gate(b"Answer", "\nAnswer", tail4, mode=1)
+    # Marker-only spans (zero real alnum) now fail BOTH modes: without the
+    # P1-3 fix `Ġ` / `Ċ` counted as alphanumeric and slipped through.
+    ws_only = ["Ċ", "Ġ", "Ġ(", "Ġ)"]
+    assert not passes_alnum_gate(b"Answer", "\nAnswer", ws_only, mode=2)
+    assert not passes_alnum_gate(b"Answer", "\nAnswer", ws_only, mode=1)
+    # The markers no longer rescue attachment points either (the `Ġ`
+    # "preceding char" in real windows is checked on win_text, unaffected).
+    assert not passes_alnum_gate(b":", "ĠĊĠ(", ws_only, mode=1)
+    # Python sanity: the markers really are `.isalnum() == True` (the bug),
+    # and real alnum donor tokens still pass both gates.
+    assert all(ch.isalnum() for ch in "ĠĊĉ")
+    assert passes_alnum_gate(b"::", "std::", ["std", "::"], mode=1)
+    assert passes_alnum_gate(b"::", "using std::", ["using", "std", "::"], mode=2)
+
+
+def test_w8_8_p1_4_suffix_start_parse_safety() -> None:
+    """P1-4: `_parse_suffix_start` rejects bools BEFORE `int()` (a bool is
+    not a position) and absorbs non-finite floats (`int(inf)` raises
+    `OverflowError`, `nan` -> `ValueError`) into the `0` fallback."""
+    assert _parse_suffix_start(float("inf")) == 0
+    assert _parse_suffix_start(float("-inf")) == 0
+    assert _parse_suffix_start(float("nan")) == 0
+    assert _parse_suffix_start(True) == 0
+    assert _parse_suffix_start(False) == 0
+    # Regular values are 100% unchanged (regression guard).
+    assert _parse_suffix_start(1000) == 1000
+    assert _parse_suffix_start("64") == 64
+    assert _parse_suffix_start(2.9) == 2
+    assert _parse_suffix_start(0) == 0
+    assert _parse_suffix_start(-5) == 0
+    assert _parse_suffix_start("bogus") == 0
+    assert _parse_suffix_start(None) == 0
+
+    # add_request wiring: a bool can no longer arm a bogus 1-token window.
+    graft = _make_lifecycle_graft()
+    graft.add_request(
+        "r1",
+        SimpleNamespace(
+            extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": True}
+        ),
+        [1000],
+    )
+    assert graft._req_suffix_start["r1"] == 0
+
+
+def test_w8_8_p1_5_suppressed_eager_prefill_zero_work() -> None:
+    """P1-5: a 100%-suppressed eager prefill chunk (every position below
+    `engram_suffix_start_pos`) leaves `_prefill_active == False`, makes
+    ZERO store hashes / gathers, and `apply_after_layer0` is a bit-exact
+    identity (same tensor object). A partially-scored chunk re-arms the
+    eager path with the P0-1 alpha-buffer cleanup intact."""
+    graft = _make_lifecycle_graft(max_graph_tokens=8, prefill_chunk_tokens=64)
+    fake = graft.store
+    prompt_ids = _enc("abcdefghijklmnopqrst")  # 20 tokens > max_graph_tokens
+    graft.add_request(
+        "r1",
+        SimpleNamespace(
+            extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": 10_000}
+        ),
+        prompt_ids,
+    )
+    batch = _fake_batch(["r1"], [20], list(prompt_ids), [0])
+    graft.prepare_batch(batch, _fake_req_states([20]), padded_num_tokens=20)
+    assert not graft._prefill_active
+    assert fake.hash_calls == []
+    assert fake.gather_calls == []  # P1-5: ZERO wasted H2D / GEMMs
+    torch.manual_seed(0)
+    residual = torch.randn(20, 9216, dtype=torch.float32)
+    assert graft.apply_after_layer0(residual) is residual
+
+    # A partially-scored chunk (suffix_start=10) re-arms the eager path.
+    graft.add_request(
+        "r1",
+        SimpleNamespace(
+            extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": 10}
+        ),
+        prompt_ids,
+    )
+    fake.hash_calls.clear()
+    fake.gather_calls.clear()
+    batch = _fake_batch(["r1"], [20], list(prompt_ids), [0])
+    graft.prepare_batch(batch, _fake_req_states([20]), padded_num_tokens=20)
+    assert graft._prefill_active
+    assert len(fake.gather_calls) == 1
+    assert all(h is None for h in fake.gather_calls[0][:10])
+    assert all(h is not None for h in fake.gather_calls[0][10:])
+    assert np.all(graft._prefill_va_cpu[:10] == 0.0)
+    assert np.all(graft._prefill_va_cpu[10:20] > 0.0)
+    out = graft.apply_after_layer0(residual)
+    assert out.data_ptr() != residual.data_ptr()  # fresh out-of-place copy
+
+
+def test_w8_8_p2_5_suffix_start_clamped_to_prompt_len() -> None:
+    """P2-5: `suffix_start` is clamped to `prompt_len` (from
+    `req_states.prompt_len.np`) during `prepare_batch`, so a preemption-
+    resume prefill (`prefill_len = prompt_len + generated`) NEVER
+    suppresses already-generated output tokens."""
+    graft = _make_lifecycle_graft()
+    prompt12 = _enc("abcdefghijkl")
+    gen8 = _enc("mnopqrst")
+    full20 = prompt12 + gen8
+    assert len(full20) == 20
+    sp = SimpleNamespace(
+        extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": 15}
+    )
+    graft.add_request("r1", sp, full20)  # resume mirror: prefill_len == 20
+    assert graft._req_suffix_start["r1"] == 15
+
+    # Helper level: > prompt_len clamps; inside-prompt / disabled /
+    # no-source values pass through unchanged.
+    states = SimpleNamespace(
+        prompt_len=SimpleNamespace(np=np.asarray([12], dtype=np.int64))
+    )
+    assert graft._clamp_suffix_start(states, 0, 15) == 12
+    assert graft._clamp_suffix_start(states, 0, 5) == 5
+    assert graft._clamp_suffix_start(states, 0, 0) == 0
+    assert graft._clamp_suffix_start(SimpleNamespace(), 0, 15) == 15
+
+    # End-to-end resume prefill: prompt rows 0..11 suppressed, generated
+    # output tokens 12..19 all SCORE.
+    batch = _fake_batch(["r1"], [20], list(full20), [0])
+    graft.prepare_batch(batch, states, padded_num_tokens=20)
+    assert np.all(graft._va_cpu[:12] == 0.0)
+    assert np.all(graft._va_cpu[12:20] > 0.0)
+    assert graft._req_committed_len["r1"] == 20
+    gt = _ground_truth_bridge(full20, graft.id2b)
+    assert _bridge_bytes(graft._req_bridge["r1"]) == _bridge_bytes(gt)
+
+    # Without a prompt_len source (minimal doubles): unclamped, i.e. 100%
+    # identical to today (start=15 beyond the 8-token prompt: all lossless).
+    graft.add_request("r2", sp, _enc("abcdefgh"))
+    graft.store.gather_calls.clear()
+    batch = _fake_batch(["r2"], [8], list(_enc("abcdefgh")), [0])
+    graft.prepare_batch(batch, _fake_req_states([8]), padded_num_tokens=8)
+    assert np.all(graft._va_cpu[:8] == 0.0)
+    assert graft.store.gather_calls == []  # P1-5: nothing staged
+
+
+def test_w8_8_p2_5_suffix_start_chunked_prefix_hit() -> None:
+    """(e) Suffix-only groundwork across CHUNKED prefill with a prefix-
+    cache hit: the rebuilt bridge self-heals from the trailing window and
+    exactly the positions >= `engram_suffix_start_pos` fire, on exact
+    full-context bridge windows, across both chunks."""
+    graft = _make_lifecycle_graft()
+    fake = graft.store
+    prompt_ids = _enc("abcdefghijklmnop")  # 16 single-char tokens
+    sp = SimpleNamespace(
+        extra_args={"engram_alpha": 1.0, "engram_suffix_start_pos": 12}
+    )
+    graft.add_request("r1", sp, prompt_ids)
+    assert graft._req_suffix_start["r1"] == 12
+
+    # Prefix-cache hit chunk 1: num_computed=10 -> tokens 10..12; the
+    # bridge rebuilds from tokens [0:10], 10/11 suppressed, 12 fires.
+    batch = _fake_batch(["r1"], [3], list(prompt_ids[10:13]), [10])
+    graft.prepare_batch(batch, _fake_req_states([16]), padded_num_tokens=3)
+    assert np.all(graft._va_cpu[:3] == np.asarray([0.0, 0.0, 1.0]))
+    assert fake.hash_calls == ["abcdefghijklm"]  # exact 13-char window
+    assert graft._req_committed_len["r1"] == 13
+
+    # Chunk 2 (num_computed=13): tokens 13..15 all >= suffix start.
+    batch = _fake_batch(["r1"], [3], list(prompt_ids[13:16]), [13])
+    graft.prepare_batch(batch, _fake_req_states([16]), padded_num_tokens=3)
+    assert np.all(graft._va_cpu[:3] > 0.0)
+    assert fake.hash_calls == [
+        "abcdefghijklm",
+        "abcdefghijklmn",
+        "abcdefghijklmno",
+        "abcdefghijklmnop",
+    ]
+    assert graft._req_committed_len["r1"] == 16
+    gt = _ground_truth_bridge(prompt_ids, graft.id2b)
+    assert _bridge_bytes(graft._req_bridge["r1"]) == _bridge_bytes(gt)
+    # Two gather calls: exactly 1 staged row in chunk 1, 3 in chunk 2.
+    assert [sum(h is not None for h in g) for g in fake.gather_calls] == [1, 3]
+
+
+def _write_mini_engram_tables(
+    tables_dir: Path,
+    n_rows: int = 40,
+    scale_shape_rows: int | None = None,
+    scale_data_rows: int | None = None,
+) -> int:
+    """CPU-only production-shaped `Layer1EngramStore` directory: a real
+    safetensors-format mini table (`embed.weight` `[n_rows, 256]` U8 +
+    `embed.weight_scale_inv` `[scale_shape_rows, 8]` U8), an
+    `engram-L1.json` manifest and a real WordLevel donor `tokenizer.json`,
+    so `Layer1EngramStore.__init__` runs end-to-end (manifest -> donor
+    tokenizer -> fd -> header parse -> P2-2 geometry asserts ->
+    `_pin_scales_in_ram`) without the 2.86 GiB production table.
+    `scale_shape_rows` / `scale_data_rows` let tests corrupt ONLY the
+    header shape vs the actual scale payload span (P2-2). Returns the
+    absolute file offset of the scales slice."""
+    scale_shape_rows = n_rows if scale_shape_rows is None else scale_shape_rows
+    scale_data_rows = scale_shape_rows if scale_data_rows is None else scale_data_rows
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    w = bytearray()
+    s = bytearray()
+    for r in range(n_rows):
+        w += bytes([(r * 7 + 3) % 256]) * _ROW_BYTES
+    for r in range(scale_data_rows):
+        s += bytes([120 + (r % 7)]) * _SCALE_BYTES
+    header = {
+        "embed.weight": {
+            "dtype": "U8",
+            "shape": [n_rows, _ROW_BYTES],
+            "data_offsets": [0, n_rows * _ROW_BYTES],
+        },
+        "embed.weight_scale_inv": {
+            "dtype": "U8",
+            "shape": [scale_shape_rows, _SCALE_BYTES],
+            "data_offsets": [
+                n_rows * _ROW_BYTES,
+                n_rows * _ROW_BYTES + scale_data_rows * _SCALE_BYTES,
+            ],
+        },
+    }
+    hdr_bytes = json.dumps(header).encode("utf-8")
+    table = tables_dir / "engram-tables" / "engram-L1.safetensors"
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_bytes(
+        len(hdr_bytes).to_bytes(8, "little") + hdr_bytes + bytes(w) + bytes(s)
+    )
+    manifest = {
+        "pad_id": 0,
+        "primes": [1] * 24,  # offsets 0..24 <= n_rows
+        "multipliers": [1, 2, 3, 4],
+        "token_map": [0],
+    }
+    (tables_dir / "engram-L1.json").write_text(json.dumps(manifest))
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    donor = Tokenizer(WordLevel(vocab={"[UNK]": 0, "a": 1, "b": 2}, unk_token="[UNK]"))
+    donor.save(str(tables_dir / "tokenizer.json"))
+    return 8 + len(hdr_bytes) + n_rows * _ROW_BYTES
+
+
+def _spy_open_fd(monkeypatch, eg_mod) -> int:
+    """Return (via closure list) the LAST fd opened through `eg_mod.os.open`
+    so failure-path tests can prove `close()` ran (EBADF on fstat)."""
+    opened: list[int] = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(eg_mod.os, "open", spy_open)
+    return opened  # type: ignore[return-value]
+
+
+def test_w8_8_p2_2_pin_scales_geometry_asserts(tmp_path, monkeypatch) -> None:
+    """P2-2: `Layer1EngramStore.__init__` asserts the scales slice geometry
+    against the weight table BEFORE pinning - a mismatched header shape or
+    a short scale payload span raises (and the `__init__` failure path
+    closes the fd instead of leaking it)."""
+    import vllm.models.mistral.mistral5.nvidia.engram_graft as eg_mod
+
+    opened = _spy_open_fd(monkeypatch, eg_mod)
+
+    # Case 1: header scale shape[0] != weight rows.
+    tables_dir = tmp_path / "shape-mismatch"
+    _write_mini_engram_tables(tables_dir, n_rows=40, scale_shape_rows=32)
+    with pytest.raises(AssertionError, match="scale rows 32 != weight rows 40"):
+        Layer1EngramStore(tables_dir, cache_rows=8, io_threads=2, pin_scales=True)
+    with pytest.raises(OSError):
+        os.fstat(opened[-1])  # EBADF: __init__ failure closed the fd
+
+    # Case 2: shape matches but the scale payload span is short (39 rows
+    # of scale bytes behind a [40, 8] header).
+    tables_dir = tmp_path / "span-mismatch"
+    _write_mini_engram_tables(tables_dir, n_rows=40, scale_data_rows=39)
+    with pytest.raises(AssertionError, match="scale span 312 bytes != 320"):
+        Layer1EngramStore(tables_dir, cache_rows=8, io_threads=2, pin_scales=True)
+    with pytest.raises(OSError):
+        os.fstat(opened[-1])
+
+    # Sanity: a well-formed mini table passes both asserts and pins.
+    tables_dir = tmp_path / "well-formed"
+    _write_mini_engram_tables(tables_dir, n_rows=40)
+    store = Layer1EngramStore(tables_dir, cache_rows=8, io_threads=2, pin_scales=True)
+    try:
+        assert store._scales_ram is not None
+        assert store._scales_ram.shape == (40, _SCALE_BYTES)
+    finally:
+        store.close()
+
+
+def test_w8_8_p2_pin_scales_short_read_eof_cleanup(tmp_path, monkeypatch) -> None:
+    """(f) A short read / EOF inside the scales slice during
+    `_pin_scales_in_ram` raises `OSError` from `_pread_exact` and the
+    `__init__` failure path runs the full `close()` cleanup (fd closed,
+    pool shut down, atexit ref released) - never a silently truncated
+    pinned table."""
+    import vllm.models.mistral.mistral5.nvidia.engram_graft as eg_mod
+
+    opened = _spy_open_fd(monkeypatch, eg_mod)
+    tables_dir = tmp_path / "mini"
+    n_rows = 40
+    s_start = _write_mini_engram_tables(tables_dir, n_rows=n_rows)
+    real_pread = os.pread
+
+    def eof_pread(fd: int, size: int, offset: int) -> bytes:
+        if offset >= s_start:
+            return b""  # simulated EOF inside the scales slice
+        return real_pread(fd, size, offset)
+
+    monkeypatch.setattr(eg_mod.os, "pread", eof_pread)
+    with pytest.raises(OSError, match="Short preread"):
+        Layer1EngramStore(tables_dir, cache_rows=8, io_threads=2, pin_scales=True)
+    with pytest.raises(OSError):
+        os.fstat(opened[-1])  # EBADF: __init__ failure closed the fd
+
+
+def test_w8_8_pin_scales_io_threads4_batched_pool(tmp_path, monkeypatch) -> None:
+    """(g) `pin_scales=True` with `io_threads=4`: the batched
+    `ThreadPoolExecutor` fan-out path dequantizes bit-exactly vs the
+    unpinned store, with exactly ONE 256B weight pread per row and ZERO
+    8B scale preads."""
+    import vllm.models.mistral.mistral5.nvidia.engram_graft as eg_mod
+
+    tables_dir = tmp_path / "mini"
+    _write_mini_engram_tables(tables_dir, n_rows=40)
+    store_pin = Layer1EngramStore(
+        tables_dir, cache_rows=8, io_threads=4, pin_scales=True
+    )
+    store_raw = Layer1EngramStore(
+        tables_dir, cache_rows=8, io_threads=4, pin_scales=False
+    )
+    try:
+        assert store_pin._pool is not None
+        assert store_raw._pool is not None
+        assert store_pin._scales_ram is not None
+        assert store_raw._scales_ram is None
+
+        hids = tuple(range(16, 40))  # 24 valid row ids (fan-out chunks)
+        out_pin = np.zeros((1, 6144), dtype=np.float32)
+        out_raw = np.zeros((1, 6144), dtype=np.float32)
+
+        counts: dict[int, int] = {}
+        real_pread = os.pread
+
+        def spy(fd: int, size: int, offset: int) -> bytes:
+            counts[size] = counts.get(size, 0) + 1
+            return real_pread(fd, size, offset)
+
+        monkeypatch.setattr(eg_mod.os, "pread", spy)
+        store_pin.gather_batch_fp32([hids], out_pin)
+        pin_counts = dict(counts)
+        counts.clear()
+        store_raw.gather_batch_fp32([hids], out_raw)
+        raw_counts = dict(counts)
+
+        assert np.abs(out_raw).max() > 0.0  # sanity: rows really decoded
+        assert np.array_equal(out_pin, out_raw)  # bit-exact vs unpinned
+        assert pin_counts == {_ROW_BYTES: 24}  # ONE weight pread per row
+        assert raw_counts == {_ROW_BYTES: 24, _SCALE_BYTES: 24}
+    finally:
+        store_pin.close()
+        store_raw.close()
