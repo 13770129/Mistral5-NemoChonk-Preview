@@ -74,6 +74,7 @@ class Request:
         mm_features: list[MultiModalFeatureSpec] | None = None,
         lora_request: "LoRARequest | None" = None,
         cache_salt: str | None = None,
+        suffix_cache_salt: tuple[int, str] | None = None,
         priority: int = 0,
         trace_headers: Mapping[str, str] | None = None,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None = None,
@@ -197,6 +198,13 @@ class Request:
         self.spec_token_ids: list[int] = []
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
+        # Split-salt suffix isolation: `(start_token_idx, tag)`. Blocks
+        # strictly below `start_token_idx` hash identically to the base
+        # `cache_salt` (shared stock prefix); the first block containing
+        # `start_token_idx` injects `("suffix_salt", tag)` into the block
+        # hash, and SHA-256 chaining isolates every subsequent block.
+        # None (default) leaves block hashing 100% untouched.
+        self.suffix_cache_salt: tuple[int, str] | None = suffix_cache_salt
 
         # Multi-modal related
         self.mm_features = mm_features or []
@@ -282,6 +290,7 @@ class Request:
             arrival_time=request.arrival_time,
             lora_request=request.lora_request,
             cache_salt=request.cache_salt,
+            suffix_cache_salt=request.suffix_cache_salt,
             priority=request.priority,
             trace_headers=request.trace_headers,
             block_hasher=block_hasher,

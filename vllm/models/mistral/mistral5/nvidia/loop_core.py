@@ -93,6 +93,14 @@ class LoopCoreConfig:
     reuse_topk: bool = True
     moe_spec_gpu_only: bool = True
     moe_spec_allow_vault: bool = False
+    # W9-2: with `moe_spec_allow_vault`, unmask ONLY the primary-vault
+    # (Vault0) experts besides GPU0 — Vault1/peer experts (`vault_slot_of_dev0`
+    # values carrying `_VAULT_PEER_SLOT_FLAG`) and CPU-only experts stay
+    # masked, so the GUI vault GPU serves 0% of Pass-2 traffic.
+    # P2-1: `from_env` implies `moe_spec_allow_vault=True` whenever this is
+    # set, so `VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY=1` works alone and
+    # `cache._loop_pass2_gpu0_only` stays self-consistent.
+    moe_spec_vault0_only: bool = False
     pass2_top_k: int | None = None
     weights_path: str = ""
     # W8-5 Tier-1 & Tier-2 upgrades (all opt-in, default backward-compatible)
@@ -107,6 +115,10 @@ class LoopCoreConfig:
     # W8-5 Skip-GDP: GDP sublayers never re-run on Pass 2 (skip the whole
     # GDP attention sublayer + its conv/ssm snapshot & restore entirely).
     skip_gdp: bool = False
+    # W9-2 Pass-2 dense shared-experts skip: Core MoE layers return the
+    # routed-only contribution on Pass 2 without launching the dense
+    # `shared_experts` GEMMs (never on Pass 1 or the Coda layers).
+    skip_shared_pass2: bool = False
     # W8-5 Design C1 (`M_p2=k` Static Compact-Gather): on Skip-GDP Pass 2 all
     # M decode tokens are mutually independent (GDP skipped, SparseMQA KV
     # read-only), so only the top-`k` hardest tokens (by halt score) re-run
@@ -216,8 +228,15 @@ class LoopCoreConfig:
             name.strip() for name in raw_loop_names.split(",") if name.strip()
         )
         mtp_bridge_rank = max(0, _env_int("VLLM_MISTRAL5_LOOP_MTP_BRIDGE_RANK", 0))
-        dloop_tau = max(
-            0.0, min(1.0, _env_float("VLLM_MISTRAL5_LOOP_DLOOP_TAU", 0.0))
+        dloop_tau = max(0.0, min(1.0, _env_float("VLLM_MISTRAL5_LOOP_DLOOP_TAU", 0.0)))
+        # P2-1: `VAULT0_ONLY=1` implies `allow_vault` so the narrow knob
+        # works alone; `cache._loop_pass2_gpu0_only` (computed from
+        # `not moe_spec_allow_vault` at arm time) then consistently drops
+        # the GPU0-only residency guarantee, since Vault0 traffic is now
+        # part of the Pass-2 spec.
+        moe_spec_vault0_only = _env_flag("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY", "0")
+        moe_spec_allow_vault = (
+            _env_flag("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT", "0") or moe_spec_vault0_only
         )
         return cls(
             enabled=True,
@@ -238,7 +257,8 @@ class LoopCoreConfig:
             min_loop_rounds=max(0, _env_int("VLLM_MISTRAL5_LOOP_MIN_ROUNDS", 2)),
             reuse_topk=_env_flag("VLLM_MISTRAL5_LOOP_REUSE_TOPK", "1"),
             moe_spec_gpu_only=_env_flag("VLLM_MISTRAL5_LOOP_MOE_SPEC", "1"),
-            moe_spec_allow_vault=_env_flag("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT", "0"),
+            moe_spec_allow_vault=moe_spec_allow_vault,
+            moe_spec_vault0_only=moe_spec_vault0_only,
             pass2_top_k=p2_topk_raw if p2_topk_raw > 0 else None,
             weights_path=os.getenv("VLLM_MISTRAL5_LOOP_WEIGHTS", "").strip(),
             think_only=_env_flag("VLLM_MISTRAL5_LOOP_THINK_ONLY", "0"),
@@ -250,6 +270,7 @@ class LoopCoreConfig:
             cross_pass_mode=cross_pass_mode,
             cross_pass_layers=cp_layers,
             skip_gdp=_env_flag("VLLM_MISTRAL5_LOOP_SKIP_GDP", "0"),
+            skip_shared_pass2=_env_flag("VLLM_MISTRAL5_LOOP_SKIP_SHARED_PASS2", "0"),
             pass2_compact_k=max(0, _env_int("VLLM_MISTRAL5_LOOP_PASS2_COMPACT_K", 0)),
             pass2_compact_window=max(
                 0, _env_int("VLLM_MISTRAL5_LOOP_PASS2_COMPACT_WINDOW", 0)
@@ -1124,7 +1145,8 @@ class Mistral5LoopCoreController(nn.Module):
             "pass2_topk=%s reuse_topk=%s conditional=%s halt_mode=%s "
             "think_only=%s cd_omega=%.2f adapter_rank=%d router_bias=%s "
             "skip_gdp=%s compact_k=%d compact_win=%d compact_gate=%s attn_lora=%d "
-            "loop_models=%s mtp_bridge_rank=%d dloop_tau=%.2f",
+            "loop_models=%s mtp_bridge_rank=%d dloop_tau=%.2f "
+            "moe_spec_vault0_only=%s skip_shared_pass2=%s",
             cfg.mode,
             cfg.start_layer,
             cfg.end_layer - 1,
@@ -1150,6 +1172,8 @@ class Mistral5LoopCoreController(nn.Module):
             list(cfg.loop_model_names),
             cfg.mtp_bridge_rank,
             cfg.dloop_tau,
+            cfg.moe_spec_vault0_only,
+            cfg.skip_shared_pass2,
         )
 
     def load_adapters(self, path: str) -> None:
@@ -1768,6 +1792,10 @@ class Mistral5LoopCoreController(nn.Module):
                 mlp._loop_pass2_active = active
                 mlp._loop_pass2_moe_spec = active and self.cfg.moe_spec_gpu_only
                 mlp._loop_pass2_allow_vault = active and self.cfg.moe_spec_allow_vault
+                mlp._loop_pass2_vault0_only = active and self.cfg.moe_spec_vault0_only
+                # W9-2: consumed by `MistralLatentMoE._run_shared_experts`
+                # (routed-only Pass-2 contribution, no shared GEMMs).
+                mlp._loop_pass2_skip_shared = active and self.cfg.skip_shared_pass2
                 mlp._loop_pass2_top_k = self.cfg.pass2_top_k if active else None
                 mlp._loop_pass2_router_bias = (
                     self.router_biases[key]
@@ -2015,6 +2043,28 @@ class Mistral5LoopCoreController(nn.Module):
         return merged, None
 
 
+_VAULT_PEER_SLOT_FLAG_CACHE: int | None = None
+
+
+def _vault_peer_slot_flag() -> int:
+    """Bit marking Vault1/peer (GUI) slots inside `vault_slot_of_dev0`.
+
+    Primary-vault (Vault0) entries are plain `>= 0` slot ids; peer entries
+    carry `_VAULT_PEER_SLOT_FLAG` (0x10000). Slot ids are always strictly
+    below the flag (n_slots assert when the vaults are linked), so
+    `(slot & flag) != 0` identifies peer-resident experts exactly. Lazy
+    import: the vault module binds the CUDA vault library on first use.
+    """
+    global _VAULT_PEER_SLOT_FLAG_CACHE
+    if _VAULT_PEER_SLOT_FLAG_CACHE is None:
+        from vllm.models.mistral.mistral5.nvidia.humming_remote_vault import (
+            _VAULT_PEER_SLOT_FLAG,
+        )
+
+        _VAULT_PEER_SLOT_FLAG_CACHE = int(_VAULT_PEER_SLOT_FLAG)
+    return _VAULT_PEER_SLOT_FLAG_CACHE
+
+
 def get_loop_pass2_moe_spec_mask(mlp: nn.Module) -> torch.Tensor | None:
     """Return boolean `[E]` mask of disallowed experts for Pass-2 MoE-Spec,
     or None when MoE-Spec is inactive or the cache is unavailable.
@@ -2038,7 +2088,17 @@ def get_loop_pass2_moe_spec_mask(mlp: nn.Module) -> torch.Tensor | None:
         getattr(mlp, "_loop_pass2_allow_vault", False)
         and getattr(cache, "_remote_vault", None) is not None
     ):
-        v_mask = cache._remote_vault.vault_slot_of_dev0[base : base + e] >= 0
+        v_slot = cache._remote_vault.vault_slot_of_dev0[base : base + e]
+        if getattr(mlp, "_loop_pass2_vault0_only", False):
+            # W9-2 Vault0-only: unmask the PRIMARY vault besides GPU0; peer
+            # (Vault1/GUI) slots carry `_VAULT_PEER_SLOT_FLAG` and stay
+            # masked together with CPU-only experts, so the GUI vault GPU
+            # never sees Pass-2 traffic (keeps `99.67%` of Core route mass
+            # on GPU0 + Vault0 on 3x 3090).
+            peer = _vault_peer_slot_flag()
+            v_mask = (v_slot >= 0) & ((v_slot & peer) == 0)
+        else:
+            v_mask = v_slot >= 0
         allowed = gpu0_mask | v_mask
     else:
         allowed = gpu0_mask

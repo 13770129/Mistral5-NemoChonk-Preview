@@ -677,7 +677,11 @@ def _gen_prompt_embeds_extra_hash_keys(
 
 
 def generate_block_hash_extra_keys(
-    request: Request, start_token_idx: int, end_token_idx: int, start_mm_idx: int
+    request: Request,
+    start_token_idx: int,
+    end_token_idx: int,
+    start_mm_idx: int,
+    suffix_end_token_idx: int | None = None,
 ) -> tuple[tuple[Any, ...] | None, int]:
     """Generate extra keys for the block hash. The extra keys can come from
     the multi-modal inputs, request specific metadata (e.g., LoRA names), and
@@ -686,8 +690,13 @@ def generate_block_hash_extra_keys(
     Args:
         request: The request object.
         start_token_idx: The start token index of the block.
-        end_token_idx: The end token index of the block.
+        end_token_idx: The end token index of the hashed window (the block's
+            end, plus any lookahead tokens).
         start_mm_idx: The start multi-modal index of the block.
+        suffix_end_token_idx: Exclusive end used for the split-salt suffix
+            position check. Defaults to `end_token_idx`; lookahead callers
+            pass the BLOCK's true end here so lookahead tokens beyond the
+            block never trigger (over-salt) the suffix key (P1-1).
 
     Returns:
         A tuple of extra keys and the next multi-modal index.
@@ -703,6 +712,20 @@ def generate_block_hash_extra_keys(
         if (start_token_idx == 0 and request.cache_salt)
         else []
     )
+    # Split-salt suffix isolation (aLoRA-style): blocks strictly below
+    # `suffix_cache_salt[0]` carry no suffix key and hash identically to
+    # the base `cache_salt` (shared stock prefix); the first block whose
+    # span contains that position injects `("suffix_salt", tag)`, and
+    # SHA-256 parent chaining isolates every subsequent block. The range
+    # check handles any alignment (a block-aligned position matches
+    # `start_token_idx` exactly) and `suffix_pos == 0` lands on block 0.
+    if request.suffix_cache_salt is not None:
+        suffix_pos, suffix_tag = request.suffix_cache_salt
+        actual_end = (
+            end_token_idx if suffix_end_token_idx is None else suffix_end_token_idx
+        )
+        if start_token_idx <= suffix_pos < actual_end:
+            cache_salt_keys.append(("suffix_salt", suffix_tag))
     prompt_embeds_keys = _gen_prompt_embeds_extra_hash_keys(
         request, start_token_idx, end_token_idx
     )
@@ -1135,7 +1158,17 @@ def generate_lookahead_block_hash_extra_keys(
     Rewind the MM index to retain inputs overlapping the next block.
     """
     extra_keys, mm_idx = generate_block_hash_extra_keys(
-        request, start_token_idx, hash_end_token_idx, start_mm_idx
+        request,
+        start_token_idx,
+        hash_end_token_idx,
+        start_mm_idx,
+        # P1-1: gate the split-salt suffix key on the BLOCK's true end, not
+        # the lookahead-extended `hash_end_token_idx`. With
+        # `num_hash_lookahead_tokens=1` (MTP), the window of block
+        # `[P - B, P)` reaches token `P`; without this guard the suffix
+        # position check would fire there and over-salt a stock-shared
+        # prefix block, silently breaking prefix-cache parity with Stock.
+        suffix_end_token_idx=end_token_idx,
     )
     while mm_idx > 0:
         mm_position = request.mm_features[mm_idx - 1].mm_position

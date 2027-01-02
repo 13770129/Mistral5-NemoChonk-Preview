@@ -437,6 +437,22 @@ def _latent_up(lin: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _loop_skip_shared_zeros(
+    ffn_input: torch.Tensor | QuantizedActivation,
+) -> torch.Tensor:
+    """Routed-only shared-experts contribution for the W9-2 Pass-2
+    `skip_shared_pass2` knob: `[M, H]` zeros matching the dtype/shape/device
+    that `shared_experts(ffn_input)` would return, so callers can add it into
+    the wide-residual streams bit-exactly without launching any GEMMs."""
+    if isinstance(ffn_input, QuantizedActivation):
+        return torch.zeros(
+            ffn_input.orig_shape,
+            dtype=ffn_input.orig_dtype,
+            device=ffn_input.data.device,
+        )
+    return torch.zeros_like(ffn_input)
+
+
 @dataclass
 class _HummingAutoMoEConfig(FusedMoEConfig):
     """Select the Humming backend by default for MXFP4 Mistral 5 on SM80/SM90."""
@@ -514,6 +530,10 @@ class MistralLatentMoE(nn.Module):
         self._loop_pass2_active: bool = False
         self._loop_pass2_moe_spec: bool = False
         self._loop_pass2_allow_vault: bool = False
+        self._loop_pass2_vault0_only: bool = False
+        # W9-2 Pass-2 dense shared-experts skip (set/cleared by the loop
+        # core's `_set_pass2_flags` on Core MoE layers only).
+        self._loop_pass2_skip_shared: bool = False
         self._loop_pass2_top_k: int | None = None
         self._loop_pass2_router_bias: torch.Tensor | None = None
         # W8-7 S2: when the loop-aware router owns the Pass-2 bias+mask
@@ -936,6 +956,13 @@ class MistralLatentMoE(nn.Module):
     def _run_shared_experts(
         self, ffn_input: torch.Tensor | QuantizedActivation
     ) -> torch.Tensor:
+        if getattr(self, "_loop_pass2_skip_shared", False):
+            # W9-2 Pass-2 shared-experts skip: return the routed-only
+            # contribution without launching the dense w1/w2 GEMMs. The flag
+            # lives ONLY on Core MoE layers during Pass 2 (`_set_pass2_flags`),
+            # so Pass 1 and the Coda layers always run the GEMMs exactly as
+            # before.
+            return _loop_skip_shared_zeros(ffn_input)
         q = isinstance(ffn_input, QuantizedActivation)
         n = ffn_input.data.shape[0] if q else ffn_input.shape[0]
         if n <= 4096:

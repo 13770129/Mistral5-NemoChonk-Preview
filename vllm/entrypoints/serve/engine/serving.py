@@ -34,6 +34,11 @@ from vllm.utils import random_uuid
 # so lossless / non-Mistral serving has zero extra import cost.
 ENGRAM_SALT = "__engram_l1_v3__"
 
+# Track-4 split-salt: stock base-alias salt (shared prefix partition) and
+# the suffix-only uncensored freeweights isolation tag.
+FW_BASE_SALT = "__fw_base__"
+FW_UNCENS_SALT = "__fw_uncens__"
+
 # Truthy values for the `VLLM_MISTRAL5_ENGRAM_GRAFT` master switch (kept
 # in sync with `engram_graft._env_flag`).
 _ENGRAM_GRAFT_FLAGS = ("1", "true", "yes", "on")
@@ -79,6 +84,83 @@ def _parse_suffix_start(raw: object) -> int:
     except (TypeError, ValueError, OverflowError):
         return 0
     return val if val > 0 else 0
+
+
+def _env_flag_on(name: str, default: str = "0") -> bool:
+    """Truthy-env parsing mirroring `engram_graft._env_flag`."""
+    return os.getenv(name, default).strip().lower() in _ENGRAM_GRAFT_FLAGS
+
+
+def _parse_suffix_only_opt(raw: object) -> bool | None:
+    """Parse a per-request `engram_suffix_only` / `freeweights_suffix_only`
+    override. `None` (absent) means "fall back to the env flag"; bools pass
+    through; strings parse against `_ENGRAM_GRAFT_FLAGS`; any other object
+    coerces via `bool()`.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in _ENGRAM_GRAFT_FLAGS
+    return bool(raw)
+
+
+def _split_salt_block_size() -> int:
+    """Block size for the split-salt boundary `P` (default 1600, matching
+    the Mistral-5 hybrid block size); clamped to >= 16."""
+    try:
+        block_size = int(os.getenv("VLLM_SPLIT_SALT_BLOCK_SIZE", "1600"))
+    except ValueError:
+        block_size = 1600
+    return max(block_size, 16)
+
+
+def _suffix_only_prefix_pos(engine_input: EngineInput) -> int:
+    """Block-aligned split position `P = ((L - 1) // B) * B` for the prompt
+    length `L` (0 when no prompt tokens are available or the prompt fits a
+    single block, which falls back to the legacy full cache_salt path)."""
+    if not isinstance(engine_input, dict):
+        return 0
+    prompt_token_ids = engine_input.get("prompt_token_ids")
+    if prompt_token_ids is None:
+        return 0
+    prompt_len = len(prompt_token_ids)
+    if prompt_len < 1:
+        return 0
+    block_size = _split_salt_block_size()
+    return ((prompt_len - 1) // block_size) * block_size
+
+
+def _seed_split_salt_base(engine_input: EngineInput) -> None:
+    """Point the base `cache_salt` at the stock base-alias salt so blocks
+    below the split position hash identically to Stock. Idempotent (a salt
+    whose `|`-separated partition tags already carry `__fw_base__` is left
+    untouched, keeping any user salt composition intact)."""
+    if not isinstance(engine_input, dict):
+        return
+    salt = engine_input.get("cache_salt")
+    # P2-2: exact partition-tag membership (`a|__fw_base__c` must NOT count).
+    if salt and FW_BASE_SALT in salt.split("|"):
+        return
+    engine_input["cache_salt"] = f"{salt}|{FW_BASE_SALT}" if salt else FW_BASE_SALT
+
+
+def _append_split_salt_suffix(engine_input: EngineInput, pos: int, tag: str) -> None:
+    """Compose `suffix_cache_salt = (pos, tag)`; an existing suffix tag at
+    the same position composes as `existing|tag` (e.g.
+    `__fw_uncens__|__engram_l1_v3__`). A tag at a DIFFERENT position never
+    silently overwrites the existing guard: the earlier (smaller) position
+    wins - it masks strictly more rows - and both tags compose so both
+    isolations survive."""
+    if not isinstance(engine_input, dict):
+        return
+    current = engine_input.get("suffix_cache_salt")
+    if current is not None:
+        # P2-2: `min()` is a no-op when the positions already agree.
+        pos = min(current[0], pos)
+        tag = f"{current[1]}|{tag}"
+    engine_input["suffix_cache_salt"] = (pos, tag)
 
 
 class BaseServing:
@@ -298,25 +380,75 @@ class BaseServing:
         alias list (e.g. `mistral-5-nano,mistral-5-nano-loop`) so BOTH the
         lossless and the looped base aliases share strength-0.0 freeweights
         while other aliases (e.g. `mistral-5-nano-uncensored`) keep theirs.
+
+        Track-4 split-salt: on a non-base (uncensored) request with
+        `freeweights_suffix_only` active (per-request `extra_args` or
+        `VLLM_FREEWEIGHTS_SUFFIX_ONLY`), freeweights stay dormant on the
+        stock-shared prefix and activate on the block-aligned suffix
+        (worker-side masking via `freeweights_suffix_start_pos`). The base
+        `cache_salt` seeds to `__fw_base__` so blocks below the split
+        position share 100% with Stock, while the `__fw_uncens__`
+        `suffix_cache_salt` isolates the mutated suffix blocks.
+
+        With NO base aliases configured this is a 100% no-op (P0-2): the
+        suffix-only split is only meaningful against a live `__fw_base__`
+        stock partition, and seeding one would silently re-partition every
+        variant's prefix KV.
+
+        P1-2: on a NON-suffix-only request, a caller-armed manual
+        `freeweights_suffix_start_pos > 0` masks prefill rows below that
+        position worker-side, so the resulting prefix KV differs from
+        full-graft KV. It is isolated via the full `cache_salt`
+        (`__fw_uncens__|s=<pos>`), mirroring the Engram `|s=<pos>` guard.
         """
         base_aliases = {
             name.strip()
             for name in os.getenv("VLLM_FREEWEIGHTS_BASE_MODEL_NAME", "").split(",")
             if name.strip()
         }
-        if not base_aliases or request_model not in base_aliases:
+        if not base_aliases:
             return
-        if isinstance(sampling_params, SamplingParams):
-            extra = (
-                dict(sampling_params.extra_args) if sampling_params.extra_args else {}
-            )
-            extra.setdefault("freeweights_strength", 0.0)
-            sampling_params.extra_args = extra
-        if isinstance(engine_input, dict):
-            salt = engine_input.get("cache_salt")
-            engine_input["cache_salt"] = (
-                f"{salt}|__fw_base__" if salt else "__fw_base__"
-            )
+        if request_model in base_aliases:
+            if isinstance(sampling_params, SamplingParams):
+                extra = (
+                    dict(sampling_params.extra_args)
+                    if sampling_params.extra_args
+                    else {}
+                )
+                extra.setdefault("freeweights_strength", 0.0)
+                sampling_params.extra_args = extra
+            if isinstance(engine_input, dict):
+                salt = engine_input.get("cache_salt")
+                engine_input["cache_salt"] = (
+                    f"{salt}|{FW_BASE_SALT}" if salt else FW_BASE_SALT
+                )
+            return
+        if not isinstance(sampling_params, SamplingParams):
+            return
+        extra = dict(sampling_params.extra_args) if sampling_params.extra_args else {}
+        suffix_only = _parse_suffix_only_opt(extra.get("freeweights_suffix_only"))
+        if suffix_only is None:
+            suffix_only = _env_flag_on("VLLM_FREEWEIGHTS_SUFFIX_ONLY")
+        if not suffix_only:
+            # P1-2: manual worker-side suffix window WITHOUT the suffix-only
+            # flag. Rows below the manual position stay lossless while the
+            # rest gets freeweights, so that prefix KV differs from both
+            # Stock and full-graft KV - isolate via the cache salt (same
+            # `|s=<pos>` guard the Engram fallback path uses).
+            manual_pos = _parse_suffix_start(extra.get("freeweights_suffix_start_pos"))
+            if manual_pos > 0 and isinstance(engine_input, dict):
+                salt = engine_input.get("cache_salt")
+                tag = f"{FW_UNCENS_SALT}|s={manual_pos}"
+                engine_input["cache_salt"] = f"{salt}|{tag}" if salt else tag
+            return
+        split_pos = _suffix_only_prefix_pos(engine_input)
+        if split_pos <= 0:
+            # Short prompt: no shared prefix to split; identical to today.
+            return
+        extra["freeweights_suffix_start_pos"] = split_pos
+        sampling_params.extra_args = extra
+        _seed_split_salt_base(engine_input)
+        _append_split_salt_suffix(engine_input, split_pos, FW_UNCENS_SALT)
 
     def _apply_loop_core_model_routing(
         self,
@@ -359,6 +491,18 @@ class BaseServing:
         salt to `engine_input["cache_salt"]`: Layer-1 injection mutates the
         residual stream feeding ALL downstream layers (L1..L39), so sharing
         prefix KV blocks with lossless aliases would silently corrupt them.
+
+        Track-4 split-salt: with `engram_suffix_only` active (per-request
+        `extra_args` or `VLLM_MISTRAL5_ENGRAM_SUFFIX_ONLY`) and a prompt
+        longer than one split-salt block, the salt stays OUT of the base
+        `cache_salt` and moves to `engine_input["suffix_cache_salt"] =
+        (P, tag)` while `extra_args["engram_suffix_start_pos"] = P` arms
+        the worker-side suffix-only prefill window. Prompts within one
+        block fall back to the legacy full-salt path below. The base
+        partition tag (`__fw_base__`) is never seeded HERE (P0-1):
+        `_apply_freeweights_model_routing` always runs first at every
+        entrypoint, so `cache_salt` is already on the right prefix
+        partition.
 
         The salt is also added when a caller explicitly passes
         `engram_alpha > 0` on a NON-engram alias via `vllm_xargs` (even
@@ -408,6 +552,30 @@ class BaseServing:
         if is_alias and not explicit:
             extra.setdefault("engram_alpha", alpha)
             sampling_params.extra_args = extra
+        # Track-4 split-salt suffix-only: keep the Engram tag OUT of the
+        # base `cache_salt` entirely and move it into `suffix_cache_salt`,
+        # isolating only the mutated suffix blocks via the block-hash chain.
+        # The base partition tag is NOT seeded here (P0-1):
+        # `_apply_freeweights_model_routing` always runs BEFORE this hook at
+        # every entrypoint, so `cache_salt` already sits on the exact right
+        # prefix partition - `__fw_base__` when base aliases are configured
+        # (Stock + suffix-only uncensored), `None` otherwise (freeweights
+        # fully off: Stock and suffix-Engram share the un-salted pool).
+        # `engram_suffix_start_pos` doubles as the worker-side prefill
+        # store-suppression window (engram_graft suffix-only mode).
+        suffix_only = _parse_suffix_only_opt(extra.get("engram_suffix_only"))
+        if suffix_only is None:
+            suffix_only = _env_flag_on("VLLM_MISTRAL5_ENGRAM_SUFFIX_ONLY")
+        split_pos = _suffix_only_prefix_pos(engine_input) if suffix_only else 0
+        if split_pos > 0:
+            extra["engram_suffix_start_pos"] = split_pos
+            sampling_params.extra_args = extra
+            if abs(alpha - 1.0) < 1e-6:
+                tag = ENGRAM_SALT
+            else:
+                tag = f"{ENGRAM_SALT}|a={alpha:.4g}"
+            _append_split_salt_suffix(engine_input, split_pos, tag)
+            return
         if isinstance(engine_input, dict):
             if abs(alpha - 1.0) < 1e-6:
                 tag = ENGRAM_SALT

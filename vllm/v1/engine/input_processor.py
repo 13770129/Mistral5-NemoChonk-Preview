@@ -613,6 +613,7 @@ class InputProcessor:
             arrival_time=arrival_time,
             lora_request=lora_request,
             cache_salt=decoder_input.get("cache_salt"),
+            suffix_cache_salt=decoder_input.get("suffix_cache_salt"),
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             trace_headers=trace_headers,

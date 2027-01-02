@@ -16,6 +16,10 @@ Covers:
   gate fallback (exact PyTorch path on CPU).
 - Light S1: `finish_layer_hybrid` join-kernel skip under GPU0-only Pass 2
   with FULL expert residency (bit-exact), never on vault/fused paths.
+- W9-2 zero-retrain knobs: `VLLM_MISTRAL5_LOOP_SKIP_SHARED_PASS2` (dense
+  `shared_experts` GEMMs skipped on Core Pass 2 only, flag cleared even on
+  exception) and `VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY` (GPU0 + Vault0
+  stay unmasked; Vault1/peer & CPU-only experts stay masked).
 - AutoThink: disabled-by-default (zero impact), step-0 ban of token 34
   (prefill only, never decode), budget-forcing row-0 `[/THINK]` (rows 1..7
   untouched — no double emission), DEER/CORE confidence-plateau early exit,
@@ -25,11 +29,13 @@ Covers:
 from __future__ import annotations
 
 import inspect
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 
@@ -2181,3 +2187,325 @@ def test_r2_add_request_defers_staged_writes_to_batch_level() -> None:
     assert ctl._ban_dirty is False
     assert ctl.any_ban is True
     assert ctl.step0_ban_row_mask(np.array([0, 1])).tolist() == [True, True]
+
+
+# ---------------------------------------------------------------------------
+# W9-2: zero-retrain Loop Core knobs — Pass-2 shared-experts skip
+# (`VLLM_MISTRAL5_LOOP_SKIP_SHARED_PASS2`) and the Vault0-only Pass-2
+# MoE spec mask (`VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY`)
+# ---------------------------------------------------------------------------
+class _SharedCountingMoE(nn.Module):
+    """Core-MoE flag target that counts `shared_experts` launches.
+
+    Has an `experts` attribute so `_set_pass2_flags` treats it as a Core MoE
+    module; `_run_shared_experts` mirrors the real `MistralLatentMoE` skip
+    contract (flag set -> zeros WITHOUT launching `shared_experts`)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.experts = nn.Linear(4, 4, bias=False)
+        self.calls: list[torch.Tensor] = []
+        self.seen_skip_flags: list[bool] = []
+
+    def _run_shared_experts(self, ffn_input: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_loop_pass2_skip_shared", False):
+            return torch.zeros_like(ffn_input)
+        self.calls.append(ffn_input)
+        return ffn_input + 1.0
+
+
+class _SharedCountingLayer(nn.Module):
+    """Decoder-layer stand-in that runs the MLP shared path each forward."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.self_attn = None
+        self.mlp = _SharedCountingMoE()
+        self.boom = False
+
+    def forward(self, positions, residual_streams, block_input=None):
+        self.mlp.seen_skip_flags.append(
+            bool(getattr(self.mlp, "_loop_pass2_skip_shared", False))
+        )
+        if self.boom:
+            raise RuntimeError("boom")
+        self.mlp._run_shared_experts(residual_streams)
+        return residual_streams, None
+
+
+def _make_skip_shared_ctrl(skip_shared_pass2: bool) -> Mistral5LoopCoreController:
+    cfg = LoopCoreConfig(
+        enabled=True,
+        mode="gated",
+        start_layer=0,
+        end_layer=2,
+        midpoint_layer=0,
+        adapter_rank=0,
+        router_bias_enabled=False,
+        input_gate_mode="rms_skip",
+        skip_gdp=True,
+        decode_only=True,
+        max_decode_tokens=8,
+        skip_shared_pass2=skip_shared_pass2,
+    )
+    return Mistral5LoopCoreController(cfg, hidden_size=8, num_residual_streams=2)
+
+
+@contextmanager
+def _rng_transparent():
+    """Keep the global torch RNG stream bit-identical across the test.
+
+    Several suite tests draw UNSEEDED `torch.randn` (e.g. the W8-5
+    compact-gather bit-exact check) and are sensitive to any upstream shift
+    of the global generator stream; these W9-2 tests restore the captured
+    state on exit so they stay RNG-invisible to the rest of the suite."""
+    state = torch.get_rng_state()
+    try:
+        yield
+    finally:
+        torch.set_rng_state(state)
+
+
+def test_w9_2_new_knob_env_parsing_and_defaults(monkeypatch) -> None:
+    """Both W9-2 knobs default to False (also when `LOOP_CORE` is off) and
+    parse their env vars via the standard truthy-string rules."""
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_CORE", raising=False)
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_SKIP_SHARED_PASS2", raising=False)
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY", raising=False)
+
+    # Dataclass defaults.
+    assert LoopCoreConfig().skip_shared_pass2 is False
+    assert LoopCoreConfig().moe_spec_vault0_only is False
+
+    # LOOP_CORE disabled -> everything default regardless.
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_CORE", "0")
+    cfg_off = LoopCoreConfig.from_env(40)
+    assert cfg_off.enabled is False
+    assert cfg_off.skip_shared_pass2 is False
+    assert cfg_off.moe_spec_vault0_only is False
+
+    # LOOP_CORE enabled with nothing set -> both knobs stay off.
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_CORE", "1")
+    cfg = LoopCoreConfig.from_env(40)
+    assert cfg.enabled is True
+    assert cfg.skip_shared_pass2 is False
+    assert cfg.moe_spec_vault0_only is False
+
+    # Truthy values parse; explicit "0" stays off.
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_SKIP_SHARED_PASS2", "1")
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY", "true")
+    cfg_on = LoopCoreConfig.from_env(40)
+    assert cfg_on.skip_shared_pass2 is True
+    assert cfg_on.moe_spec_vault0_only is True
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_SKIP_SHARED_PASS2", "0")
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY", "0")
+    cfg_zero = LoopCoreConfig.from_env(40)
+    assert cfg_zero.skip_shared_pass2 is False
+    assert cfg_zero.moe_spec_vault0_only is False
+
+
+def test_w9_2_vault0_only_implies_allow_vault(monkeypatch) -> None:
+    """P2-1: `VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY=1` ALONE implies
+    `moe_spec_allow_vault=True` (clean single-knob opt-in), an explicit
+    `..._VAULT=0` cannot opt back out while `VAULT0_ONLY=1`, `..._VAULT=1`
+    alone keeps `vault0_only` off, and neither knob leaves both off (so the
+    GPU0-only `cache._loop_pass2_gpu0_only` fast path stays intact)."""
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_CORE", "1")
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_MOE_SPEC", raising=False)
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT", raising=False)
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY", raising=False)
+
+    # VAULT0_ONLY=1 alone: both flags on.
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY", "1")
+    cfg = LoopCoreConfig.from_env(40)
+    assert cfg.moe_spec_vault0_only is True
+    assert cfg.moe_spec_allow_vault is True
+
+    # Explicit VAULT=0 cannot opt back out while VAULT0_ONLY=1.
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT", "0")
+    cfg = LoopCoreConfig.from_env(40)
+    assert cfg.moe_spec_vault0_only is True
+    assert cfg.moe_spec_allow_vault is True
+
+    # VAULT=1 alone: allow_vault on, vault0_only off (legacy knob intact).
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT", "1")
+    monkeypatch.setenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY", "0")
+    cfg = LoopCoreConfig.from_env(40)
+    assert cfg.moe_spec_allow_vault is True
+    assert cfg.moe_spec_vault0_only is False
+
+    # Neither knob: both off (GPU0-only Pass-2 spec preserved).
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT", raising=False)
+    monkeypatch.delenv("VLLM_MISTRAL5_LOOP_MOE_SPEC_VAULT0_ONLY", raising=False)
+    cfg = LoopCoreConfig.from_env(40)
+    assert cfg.moe_spec_allow_vault is False
+    assert cfg.moe_spec_vault0_only is False
+
+
+def test_w9_2_skip_shared_pass2_pass1_runs_pass2_skips() -> None:
+    """`skip_shared_pass2=True`: `shared_experts` launches on Pass 1
+    (count=1), is SKIPPED on Pass 2 (count stays 1), the flag is visible
+    ONLY on Core MoE modules during Pass 2, and it is cleared even when a
+    Core layer raises mid-Pass-2."""
+    with _rng_transparent():
+        torch.manual_seed(0)
+        ctrl = _make_skip_shared_ctrl(skip_shared_pass2=True)
+        layers = nn.ModuleList([_SharedCountingLayer() for _ in range(2)])
+        positions = torch.arange(2)
+        entry = torch.randn(2, 16)
+        exit_p1 = torch.randn(2, 16)
+
+        # --- Pass 1 (flags idle): the dense shared GEMMs run normally. ---
+        for lyr in layers:
+            assert torch.equal(
+                lyr.mlp._run_shared_experts(torch.zeros(3, 4)), torch.ones(3, 4)
+            )
+            assert len(lyr.mlp.calls) == 1
+
+        # --- Pass 2: routed-only contribution, zero shared launches. ---
+        merged, block_out = ctrl.run_pass2(layers, positions, entry, exit_p1, None)
+        assert block_out is None and torch.isfinite(merged).all()
+        for lyr in layers:
+            assert lyr.mlp.seen_skip_flags == [True]
+            assert len(lyr.mlp.calls) == 1, "Pass 2 must not launch shared_experts"
+            assert lyr.mlp._loop_pass2_skip_shared is False
+            assert lyr.mlp._loop_pass2_active is False
+
+        # --- Exception mid-Pass-2: `finally` still clears every flag. ---
+        layers[1].boom = True
+        with pytest.raises(RuntimeError, match="boom"):
+            ctrl.run_pass2(layers, positions, entry, exit_p1, None)
+        for lyr in layers:
+            assert lyr.mlp._loop_pass2_skip_shared is False
+            assert lyr.mlp._loop_pass2_active is False
+
+
+def test_w9_2_skip_shared_default_off_pass2_still_runs_shared() -> None:
+    """Default-off lossless parity: with `skip_shared_pass2=False` the Pass-2
+    forwards observe the flag False and the shared path still launches."""
+    with _rng_transparent():
+        torch.manual_seed(1)
+        ctrl = _make_skip_shared_ctrl(skip_shared_pass2=False)
+        layers = nn.ModuleList([_SharedCountingLayer() for _ in range(2)])
+        ctrl.run_pass2(
+            layers, torch.arange(2), torch.randn(2, 16), torch.randn(2, 16), None
+        )
+        for lyr in layers:
+            assert lyr.mlp.seen_skip_flags == [False]
+            assert len(lyr.mlp.calls) == 1
+
+
+def test_w9_2_run_shared_experts_skip_returns_zeros(monkeypatch) -> None:
+    """The real `MistralLatentMoE._run_shared_experts` returns the routed-only
+    (zero) contribution under the flag without launching the dense GEMMs, for
+    plain and `QuantizedActivation` inputs alike."""
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+
+    mlp, _ = _build_loop_aware_mlp(monkeypatch)
+    with _rng_transparent():
+        x = torch.randn(3, 8)
+        mlp.shared_experts = MagicMock(return_value=x + 1.0)
+        mlp._loop_pass2_skip_shared = False
+        assert torch.equal(mlp._run_shared_experts(x), x + 1.0)
+        assert mlp.shared_experts.call_count == 1
+
+        # Flag on (Core Pass 2): zeros, no GEMM launch.
+        mlp._loop_pass2_skip_shared = True
+        assert torch.equal(mlp._run_shared_experts(x), torch.zeros_like(x))
+        assert mlp.shared_experts.call_count == 1
+
+        # QuantizedActivation input: orig dtype/shape zeros, still no GEMM.
+        mlp.shared_experts.call_count = 0
+        qa = QuantizedActivation(
+            data=torch.randn(3, 8, dtype=torch.bfloat16),
+            scale=torch.tensor(1.0, dtype=torch.float32),
+            orig_dtype=torch.bfloat16,
+            orig_shape=torch.Size((3, 8)),
+            quant_key=None,
+            scale_layout=None,
+        )
+        out_q = mlp._run_shared_experts(qa)
+        assert out_q.shape == (3, 8) and out_q.dtype == torch.bfloat16
+        assert torch.equal(out_q, torch.zeros(3, 8, dtype=torch.bfloat16))
+        assert mlp.shared_experts.call_count == 0
+
+
+def test_w9_2_vault0_only_pass2_mask() -> None:
+    """Vault0-only Pass-2 MoE spec: GPU0 & primary-Vault0 experts stay
+    UNMASKED while Vault1/peer (`_VAULT_PEER_SLOT_FLAG`) & CPU-only experts
+    stay MASKED; legacy `allow_vault` keeps unmasking peers; `vault0_only`
+    without `allow_vault` remains the plain GPU0-only spec; the
+    underfilled-cache guard still disables masking below `top_k`."""
+    from vllm.models.mistral.mistral5.nvidia.humming_remote_vault import (
+        _VAULT_PEER_SLOT_FLAG,
+    )
+
+    peer = int(_VAULT_PEER_SLOT_FLAG)
+    assert peer == 0x10000
+    assert lc_mod._vault_peer_slot_flag() == peer
+
+    #        exp0  exp1    exp2        exp3  exp4  exp5        exp6  exp7
+    slot_of = torch.tensor([0, -1, -1, 1, -1, -1, -1, 2], dtype=torch.int32)
+    vault_slot = torch.tensor(
+        [-1, 3, peer | 4, -1, 5, peer | 6, -1, -1], dtype=torch.int32
+    )
+    # exp0/exp3/exp7: GPU0-resident; exp1/exp4: Vault0; exp2/exp5:
+    # Vault1 (peer GUI GPU); exp6: CPU-only miss.
+    cache = SimpleNamespace(
+        num_experts=8,
+        slot_of=slot_of,
+        _remote_vault=SimpleNamespace(vault_slot_of_dev0=vault_slot),
+    )
+    fe = SimpleNamespace(_expert_cache=cache, _cache_layer_idx=0)
+
+    def _mlp(vault0_only: bool, allow_vault: bool = True, top_k: int = 4):
+        return SimpleNamespace(
+            _loop_pass2_moe_spec=True,
+            _loop_pass2_allow_vault=allow_vault,
+            _loop_pass2_vault0_only=vault0_only,
+            _get_humming_fe=lambda: fe,
+            experts=SimpleNamespace(top_k=top_k),
+        )
+
+    mask = lc_mod.get_loop_pass2_moe_spec_mask(_mlp(vault0_only=True))
+    assert mask is not None
+    # GPU0 {0,3,7} + Vault0 {1,4} unmasked; peer {2,5} & CPU {6} masked.
+    assert (~mask).tolist() == [True, True, False, True, True, False, False, True]
+
+    # Legacy allow_vault (vault0_only=False): peers stay unmasked too.
+    mask_all = lc_mod.get_loop_pass2_moe_spec_mask(_mlp(vault0_only=False))
+    assert (~mask_all).tolist() == [True, True, True, True, True, True, False, True]
+
+    # vault0_only WITHOUT allow_vault: plain GPU0-only spec (unchanged).
+    # (top_k=3 so the 3 GPU0-resident experts pass the underfilled guard.)
+    gpu0_allowed = [True, False, False, True, False, False, False, True]
+    mask_gpu0 = lc_mod.get_loop_pass2_moe_spec_mask(
+        _mlp(vault0_only=True, allow_vault=False, top_k=3)
+    )
+    assert (~mask_gpu0).tolist() == gpu0_allowed
+
+    # Underfilled guard: allowed.sum() < top_k -> no masking at all.
+    mask_guard = lc_mod.get_loop_pass2_moe_spec_mask(_mlp(vault0_only=True, top_k=10))
+    assert mask_guard is not None and not mask_guard.any()
+
+    # End-to-end: disallowed experts receive the -1e9 logit wall.
+    masked = apply_loop_pass2_moe_spec(torch.zeros(2, 8), _mlp(vault0_only=True))
+    assert (masked[:, [2, 5, 6]] == -1e9).all()
+    assert (masked[:, [0, 1, 3, 4, 7]] == 0.0).all()
+
+
+def test_w9_2_startup_log_and_overlap_opt_out_sources() -> None:
+    """The controller startup info line logs both knobs, and Core layers
+    under `skip_shared_pass2` opt out of `RoutedMoEOverlap` (TP > 1)."""
+    init_src = inspect.getsource(Mistral5LoopCoreController.__init__)
+    assert "moe_spec_vault0_only=%s" in init_src
+    assert "skip_shared_pass2=%s" in init_src
+    assert "cfg.moe_spec_vault0_only" in init_src
+    assert "cfg.skip_shared_pass2" in init_src
+
+    from vllm.models.mistral.mistral5.nvidia.model import Mistral5DecoderLayer
+
+    layer_init_src = inspect.getsource(Mistral5DecoderLayer.__init__)
+    assert "loop_cfg.skip_shared_pass2" in layer_init_src

@@ -280,6 +280,10 @@ class EngineCoreRequest(
     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
     block_hashes: list[bytes] | None = None
 
+    # Split-salt suffix isolation `(start_token_idx, tag)` (default None
+    # keeps msgpack encoding 100% identical to engines that never set it).
+    suffix_cache_salt: tuple[int, str] | None = None
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""

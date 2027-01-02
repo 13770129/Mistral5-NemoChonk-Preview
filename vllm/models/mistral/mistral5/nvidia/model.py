@@ -357,10 +357,18 @@ class Mistral5DecoderLayer(nn.Module):
                 # `self_attn`/`shared_experts.w2` `reduce_results=True`,
                 # `skip_final_all_reduce=False`. On TP = 1 the overlap stays
                 # 100% untouched (the bypass is a mathematical no-op there).
+                # W9-2 `skip_shared_pass2` joins the same list: the Pass-2
+                # join would carry an all-zero shared output (the dense
+                # shared GEMMs are skipped on Core layers), so keep the
+                # standard reduce paths instead.
                 skip_overlap = (
                     loop_cfg is not None
                     and loop_cfg.enabled
-                    and (loop_cfg.skip_gdp or loop_cfg.pass2_compact_k > 0)
+                    and (
+                        loop_cfg.skip_gdp
+                        or loop_cfg.pass2_compact_k > 0
+                        or loop_cfg.skip_shared_pass2
+                    )
                     and loop_cfg.start_layer <= layer_idx < loop_cfg.end_layer
                     and self._tp_size > 1
                 )

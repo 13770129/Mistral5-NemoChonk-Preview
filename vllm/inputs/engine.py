@@ -29,6 +29,16 @@ class _InputOptions(TypedDict):
     cache_salt: NotRequired[str]
     """Optional cache salt to be used for prefix caching."""
 
+    suffix_cache_salt: NotRequired[tuple[int, str]]
+    """Optional split-salt suffix isolation `(start_token_idx, tag)`.
+
+    Attached post-render by `BaseServing` split-salt routing: prompt blocks
+    strictly below `start_token_idx` keep hashing under the base
+    `cache_salt` (shared stock prefix), while the first block containing
+    `start_token_idx` and every later block (via SHA-256 chaining) are
+    isolated under `tag`.
+    """
+
 
 class TokensInput(_InputOptions):
     """Represents token-based input to the engine."""

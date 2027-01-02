@@ -37,6 +37,27 @@ def _freeweights_fast_enabled() -> bool:
     )
 
 
+def _parse_fw_suffix_start(raw: Any) -> int:
+    """Parse the optional per-request `freeweights_suffix_start_pos` value
+    (split-salt suffix-only mode): clamped to a non-negative int; invalid
+    values fall back to `0` (strength applied to every position - 100%
+    identical to today).
+
+    `True` / `False` are rejected BEFORE `int()` (a bool is not a position,
+    and `int(True) == 1` would otherwise silently arm a bogus 1-token
+    active window); non-finite floats raise inside `int()`
+    (`float("inf")` -> `OverflowError`, `nan` -> `ValueError`) and are
+    absorbed into the same `0` fallback.
+    """
+    if isinstance(raw, bool):
+        return 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return val if val > 0 else 0
+
+
 def get_freeweights_config() -> tuple[str, float, str]:
     path = os.getenv("VLLM_FREEWEIGHTS_PATH", "").strip()
     strength = float(os.getenv("VLLM_FREEWEIGHTS_STRENGTH", "1.0"))
@@ -302,6 +323,10 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
         self._req_fw_strength = np.full(self.max_num_reqs,
                                         self._fw_default_strength,
                                         dtype=np.float32)
+        # Split-salt suffix-only mode: absolute prompt position where the
+        # request's freeweights ACTIVATE (0 = unmasked / active everywhere
+        # = today).
+        self._req_fw_suffix_start = np.zeros(self.max_num_reqs, dtype=np.int64)
         buf_size = max(self.max_num_tokens, 64)
         self._fw_strength_buf = torch.full((buf_size,),
                                            self._fw_default_strength,
@@ -329,12 +354,143 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
         if extra and extra.get("freeweights_strength") is not None:
             s = float(extra["freeweights_strength"])
         self._req_fw_strength[req_index] = s
+        self._req_fw_suffix_start[req_index] = _parse_fw_suffix_start(
+            extra.get("freeweights_suffix_start_pos") if extra else None
+        )
 
     def prepare_dummy_inputs(self, *args: Any, **kwargs: Any) -> Any:
         # Ensure eager warmup runs prior to graph capture never skip kernels
         # due to a stale all-zero flag from a prior batch.
         self._fw_all_zero[0] = False
         return super().prepare_dummy_inputs(*args, **kwargs)
+
+    @staticmethod
+    def _fw_num_computed(
+        input_batch: Any, req_states: Any, batch_idx: int, req_idx: int
+    ) -> int:
+        """Absolute number of tokens already computed for the request at
+        `batch_idx` (so the first token of its local span sits at that
+        prompt position). CPU sources only; `0` when unavailable."""
+        arr = getattr(input_batch, "num_computed_tokens_np", None)
+        if arr is not None and batch_idx < arr.shape[0]:
+            return int(arr[batch_idx])
+        for name in ("num_computed_tokens_cpu", "num_computed_tokens_np"):
+            cand = getattr(req_states, name, None)
+            if cand is not None and req_idx < cand.shape[0]:
+                return int(cand[req_idx])
+        return 0
+
+    @staticmethod
+    def _clamp_fw_suffix_start(
+        req_states: Any, req_idx: int, suffix_start: int
+    ) -> int:
+        """Clamp `freeweights_suffix_start_pos` to the request's
+        `prompt_len` (mirrors `engram_graft._clamp_suffix_start`).
+
+        `suffix_start` is an absolute PROMPT position. On preemption-resume
+        `prefill_len = prompt_len + generated`, so an unclamped
+        `suffix_start > prompt_len` would also silence already-generated
+        OUTPUT tokens replayed inside the resume prefill. Only vLLM's
+        ground-truth `req_states.prompt_len.np` is consulted; when it is
+        unavailable the value is returned unchanged (100% identical to
+        today).
+        """
+        if suffix_start <= 0:
+            return suffix_start
+        pl = getattr(req_states, "prompt_len", None)
+        np_view = getattr(pl, "np", None) if pl is not None else None
+        if np_view is not None and req_idx < np_view.shape[0]:
+            prompt_len = int(np_view[req_idx])
+            if prompt_len > 0 and suffix_start > prompt_len:
+                return prompt_len
+        return suffix_start
+
+    def _fw_suffix_spans(
+        self,
+        input_batch: Any,
+        req_states: Any,
+        batch_idx: int,
+        req_idx: int,
+        q0: int,
+        q1: int,
+        s: float,
+    ) -> tuple[tuple[int, int, float], ...]:
+        """Per-token strength spans for one scheduled local span `[q0, q1)`.
+
+        Split-salt suffix-only mode: freeweights stay DORMANT (`0.0`) on
+        tokens strictly below the request's `freeweights_suffix_start_pos`
+        (the stock-shared prefix; its KV must stay bit-exact with the base
+        alias) and stay ACTIVE (`s`) from that position onward (query
+        suffix + all decode tokens). Existing kernels skip dormant rows via
+        the per-row `s == 0.0` early-return, and a fully-dormant span keeps
+        the eager `_fw_all_zero` skip. Requests without a suffix position
+        return the exact single active span of today.
+        """
+        suffix = (
+            int(self._req_fw_suffix_start[req_idx])
+            if 0 <= req_idx < self.max_num_reqs
+            else 0
+        )
+        if suffix <= 0:
+            return ((q0, q1, s),)
+        suffix = self._clamp_fw_suffix_start(req_states, req_idx, suffix)
+        num_computed = self._fw_num_computed(
+            input_batch, req_states, batch_idx, req_idx
+        )
+        split = q0 + (suffix - num_computed)
+        if split <= q0:
+            # Span starts at/after the activation position (suffix chunk
+            # or decode): identical to the unsplitted active span.
+            return ((q0, q1, s),)
+        if split >= q1:
+            # Whole span inside the shared stock prefix: fully dormant.
+            return ((q0, q1, 0.0),)
+        return ((q0, split, 0.0), (split, q1, s))
+
+    def _fw_prepare_inputs_masked(
+        self,
+        res: dict[str, Any],
+        input_batch: Any,
+        req_states: Any,
+        raw_n_pad: int,
+        n_tok: int,
+        n_pad: int,
+        clamped: bool,
+        masked_rows: list[tuple[int, int, int, int, float]],
+        plain_spans: list[tuple[int, int, float]],
+    ) -> dict[str, Any]:
+        """Strength upload for batches containing at least one suffix-armed
+        request (`masked_rows`), alongside the plain spans of the remaining
+        requests (`plain_spans`). Mirrors the unmasked fast path's
+        `_fw_last_state` caching; the state captures the exact masked layout
+        (order-independent: spans are disjoint), so a cache hit implies
+        identical buffer contents and identical CUDA-graph replay.
+        """
+        spans: list[tuple[int, int, float]] = []
+        all_zero = not clamped
+        for q0, q1, s in plain_spans:
+            spans.append((q0, q1, s))
+            if s != 0.0:
+                all_zero = False
+        for batch_idx, req_idx, q0, q1, s in masked_rows:
+            for a, b, v in self._fw_suffix_spans(
+                input_batch, req_states, batch_idx, req_idx, q0, q1, s
+            ):
+                spans.append((a, b, v))
+                if v != 0.0:
+                    all_zero = False
+        state = (raw_n_pad, n_tok, frozenset(spans))
+        self._fw_all_zero[0] = all_zero
+        if state == self._fw_last_state:
+            return res
+        if n_pad > 0:
+            self._fw_strength_cpu_np[:n_pad] = 0.0
+            for a, b, v in spans:
+                self._fw_strength_cpu_np[a:b] = v
+            self._fw_strength_buf[:n_pad].copy_(
+                self._fw_strength_cpu[:n_pad], non_blocking=True)
+        self._fw_last_state = state
+        return res
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         res = super().prepare_inputs(input_batch, req_states)
@@ -359,6 +515,16 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
                         if 0 <= ridx < self.max_num_reqs
                         else self._fw_default_strength
                     )
+                    suffix = (
+                        int(self._req_fw_suffix_start[ridx])
+                        if 0 <= ridx < self.max_num_reqs
+                        else 0
+                    )
+                    if suffix > 0:
+                        # Split-salt suffix-only: per-token masking.
+                        return self._fw_prepare_inputs_masked(
+                            res, input_batch, req_states, raw_n_pad, n_tok,
+                            n_pad, clamped, [(0, ridx, q0, q1, s)], [])
                     all_zero = (not clamped) and (s == 0.0)
                     state: tuple[Any, ...] = (raw_n_pad, n_tok, q0, q1, s)
                 else:
@@ -378,6 +544,7 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
                 return res
 
             spans: list[tuple[int, int, float]] = []
+            masked_rows: list[tuple[int, int, int, int, float]] = []
             all_zero = not clamped
             for i in range(num_reqs):
                 q0 = min(int(qsl[i]), n_tok)
@@ -389,9 +556,22 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
                         if 0 <= ridx < self.max_num_reqs
                         else self._fw_default_strength
                     )
-                    spans.append((q0, q1, s))
-                    if s != 0.0:
-                        all_zero = False
+                    suffix = (
+                        int(self._req_fw_suffix_start[ridx])
+                        if 0 <= ridx < self.max_num_reqs
+                        else 0
+                    )
+                    if suffix > 0:
+                        masked_rows.append((i, ridx, q0, q1, s))
+                    else:
+                        spans.append((q0, q1, s))
+                        if s != 0.0:
+                            all_zero = False
+            if masked_rows:
+                # Split-salt suffix-only: per-token masking (mixed batch).
+                return self._fw_prepare_inputs_masked(
+                    res, input_batch, req_states, raw_n_pad, n_tok,
+                    n_pad, clamped, masked_rows, spans)
             state = (raw_n_pad, n_tok, tuple(spans))
             self._fw_all_zero[0] = all_zero
             if state == self._fw_last_state:
@@ -419,7 +599,10 @@ class MistralLarge5FreeweightsModelState(MambaHybridModelState):
                     if 0 <= ridx < self.max_num_reqs
                     else self._fw_default_strength
                 )
-                self._fw_strength_cpu_np[q0:q1] = s
+                for a, b, v in self._fw_suffix_spans(
+                    input_batch, req_states, i, ridx, q0, q1, float(s)
+                ):
+                    self._fw_strength_cpu_np[a:b] = v
         if n_pad > 0:
             self._fw_strength_buf[:n_pad].copy_(
                 self._fw_strength_cpu[:n_pad], non_blocking=True)
